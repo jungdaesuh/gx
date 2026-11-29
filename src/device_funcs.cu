@@ -3378,6 +3378,120 @@ template __global__ void scatter_damp_linked<const float*>(cuComplex* const*, cu
                                                            const int*, const int*, const int*, int, bool, float,
                                                            const float*);
 
+__global__ void __launch_bounds__(256) linkedCopyBackAll_coalesced(cuComplex* const* G_linked,
+                                                                   cuComplex* __restrict__ G,
+                                                                   const int* __restrict__ p_map,
+                                                                   const int* __restrict__ n_map,
+                                                                   const int* __restrict__ c_map,
+                                                                   const int* __restrict__ nLinks_map,
+                                                                   const int* __restrict__ nChains_map,
+                                                                   int nMoms)
+{
+  const unsigned int k   = get_id1();
+  const unsigned int idz = get_id2();
+  const unsigned int nk  = static_cast<unsigned int>(naky * nakx);
+  if (k > 0u && k < nk && idz < static_cast<unsigned int>(nz)) {
+    const ChainLine line = chain_line(nz, p_map[k], nLinks_map[k], n_map[k], nChains_map[k]);
+    const cuComplex* __restrict__ chain = G_linked[c_map[k]] + line.offset;
+    const size_t idxyz = static_cast<size_t>(k) + static_cast<size_t>(nk) * idz;
+    const size_t grid_stride = static_cast<size_t>(nk) * nz;
+    for (const unsigned int idlm : grid_stride_range_z(nMoms)) {
+      G[idxyz + grid_stride * idlm] = chain[chain_word(line, idz, idlm)];
+    }
+  }
+}
+
+template <class Amp>
+__global__ void __launch_bounds__(256) scatter_damp_linked_coalesced(cuComplex* const* G_linked,
+                                                                     cuComplex* __restrict__ GRhs,
+                                                                     const cuComplex* __restrict__ G,
+                                                                     const cuComplex* __restrict__ phi,
+                                                                     const cuComplex* __restrict__ apar,
+                                                                     const cuComplex* __restrict__ bpar,
+                                                                     const float* __restrict__ kperp2,
+                                                                     const specie sp,
+                                                                     const int* __restrict__ p_map,
+                                                                     const int* __restrict__ n_map,
+                                                                     const int* __restrict__ c_map,
+                                                                     const int* __restrict__ nLinks_map,
+                                                                     const int* __restrict__ nChains_map,
+                                                                     int nMoms, bool accumulate, float widthfrac,
+                                                                     Amp amp_arg)
+{
+  const float amp = coef_value(amp_arg);
+  const unsigned int k   = get_id1();
+  const unsigned int idz = get_id2();
+  const unsigned int nk  = static_cast<unsigned int>(naky * nakx);
+  if (k > 0u && k < nk && idz < static_cast<unsigned int>(nz)) {
+    const unsigned int idy = k % naky;
+    const int p = p_map[k];
+    const int nLinks = nLinks_map[k];
+    const ChainLine line = chain_line(nz, p, nLinks, n_map[k], nChains_map[k]);
+    const cuComplex* __restrict__ chain = G_linked[c_map[k]] + line.offset;
+    const unsigned int idxyz = k + nk * idz;
+    const size_t grid_stride = static_cast<size_t>(nk) * nz;
+    // only the ends of non-zonal (ky > 0) chains are damped, and G and the fields are read only where nu != 0
+    const float nu = idy > 0u ? damp_ends_profile(idz + static_cast<unsigned int>(nz * p), nLinks, widthfrac) : 0.f;
+    const float nu_amp = nu * amp;
+    const bool has_damp = (nu != 0.f);
+    const int m0_end = m_lo == 0 ? nl : 0;
+    const int m1_end = m_lo <= 1 ? (2 - m_lo) * nl : 0;
+    for (const unsigned int idlm : grid_stride_range_z(nMoms)) {
+      const size_t globalIdx = static_cast<size_t>(idxyz) + grid_stride * idlm;
+      cuComplex v = chain[chain_word(line, idz, idlm)];
+      if (accumulate) v = GRhs[globalIdx] + v;
+      if (has_damp) {
+        cuComplex H_ = G[globalIdx];
+        if (static_cast<int>(idlm) < m1_end) {
+          const int m = static_cast<int>(idlm) < m0_end ? 0 : 1;
+          const int l = static_cast<int>(idlm) - (m - m_lo) * nl;
+          const float b_ = kperp2[idxyz] * sp.rho2;
+          // h = g' + phi*FM - vpar*Apar*FM, as chain_grid_tail
+          H_ = h_moment(H_, m, l, b_, idxyz, phi, apar, bpar, sp.zt, sp.vt);
+        }
+        v = v - nu_amp * H_;
+      }
+      GRhs[globalIdx] = v;
+    }
+  }
+}
+
+template __global__ void scatter_damp_linked_coalesced<float>(cuComplex* const*, cuComplex*, const cuComplex*,
+                                                              const cuComplex*, const cuComplex*, const cuComplex*,
+                                                              const float*, const specie, const int*, const int*,
+                                                              const int*, const int*, const int*, int, bool, float,
+                                                              float);
+template __global__ void scatter_damp_linked_coalesced<const float*>(cuComplex* const*, cuComplex*, const cuComplex*,
+                                                                     const cuComplex*, const cuComplex*,
+                                                                     const cuComplex*, const float*, const specie,
+                                                                     const int*, const int*, const int*, const int*,
+                                                                     const int*, int, bool, float, const float*);
+
+__global__ void __launch_bounds__(256) linkedAccumulateBackAll_coalesced(cuComplex* const* G_linked,
+                                                                         cuComplex* __restrict__ G,
+                                                                         const int* __restrict__ p_map,
+                                                                         const int* __restrict__ n_map,
+                                                                         const int* __restrict__ c_map,
+                                                                         const int* __restrict__ nLinks_map,
+                                                                         const int* __restrict__ nChains_map,
+                                                                         int nMoms,
+                                                                         float scale)
+{
+  const unsigned int k   = get_id1();
+  const unsigned int idz = get_id2();
+  const unsigned int nk  = static_cast<unsigned int>(naky * nakx);
+  if (k > 0u && k < nk && idz < static_cast<unsigned int>(nz)) {
+    const ChainLine line = chain_line(nz, p_map[k], nLinks_map[k], n_map[k], nChains_map[k]);
+    const cuComplex* __restrict__ chain = G_linked[c_map[k]] + line.offset;
+    const size_t idxyz = static_cast<size_t>(k) + static_cast<size_t>(nk) * idz;
+    const size_t grid_stride = static_cast<size_t>(nk) * nz;
+    for (const unsigned int idlm : grid_stride_range_z(nMoms)) {
+      const size_t globalIdx = idxyz + grid_stride * idlm;
+      G[globalIdx] = G[globalIdx] + scale * chain[chain_word(line, idz, idlm)];
+    }
+  }
+}
+
 __global__ void __launch_bounds__(512) linkedAccumulateBackAll(cuComplex* G_linked[],
                                      cuComplex* __restrict__ G,
                                      const int* __restrict__ p_map,
@@ -3609,6 +3723,83 @@ template __global__ void chain_grid_tail<ChainGridTail>(const ChainGridPoint*, c
 template __global__ void chain_grid_tail<ChainGridTailAt>(const ChainGridPoint*, const ChainGridTailAt, const cuComplex*,
                                                           const cuComplex*, const cuComplex*, const cuComplex*,
                                                           const float*, const specie, int, cuComplex*);
+
+template <class Tail>
+__global__ void __launch_bounds__(256) chain_grid_tail_coalesced(const ChainGridPoint* __restrict__ points,
+                                                                 const Tail tail,
+                                                                 const cuComplex* __restrict__ g,
+                                                                 const cuComplex* __restrict__ phi,
+                                                                 const cuComplex* __restrict__ apar,
+                                                                 const cuComplex* __restrict__ bpar,
+                                                                 const float* __restrict__ kperp2, const specie sp,
+                                                                 int nMoms, cuComplex* __restrict__ rhs)
+{
+  const ChainGridTail t = tail_value(tail);
+  const unsigned int k   = get_id1();
+  const unsigned int idz = get_id2();
+  const unsigned int nk  = static_cast<unsigned int>(naky * nakx);
+  if (k >= nk || idz >= static_cast<unsigned int>(nz)) return;
+  const unsigned int idy = k % naky;
+  const unsigned int idx = k / naky;
+  // the chain points: the unmasked (ky, kx) and (0, 0)
+  const bool unmasked_xy = (k > 0u);
+
+  // hyperdiff's coefficient, which depends on (kx, ky) only
+  const bool hyper = t.hyper && unmasked_xy;
+  float Dfac = 0.f;
+  if (hyper) Dfac = hyperdiff_coefficient(t.kx, t.ky, idx, idy, t.p_hyper, t.D_hyper);
+  // note: only damp ends of non-zonal (ky>0) modes, since ky=0 modes should be periodic
+  const bool damp = t.damp && idy > 0u;
+
+  const unsigned int idxyz = k + nk * idz;
+  const ChainGridPoint point = points[idxyz];
+  const bool has_line = point.line != nullptr;
+  if (!has_line && !hyper && !damp) return;
+
+  const float nu_amp = damp ? (point.damp_nu * t.amp) : 0.f;
+  const size_t grid_stride = static_cast<size_t>(nk) * nz;
+  const int m0_end = m_lo == 0 ? nl : 0;
+  const int m1_end = m_lo <= 1 ? (2 - m_lo) * nl : 0;
+
+  for (const unsigned int idlm : grid_stride_range_z(nMoms)) {
+    const bool chains = has_line && static_cast<int>(idlm) >= t.chains_first;
+    if (!chains && !hyper && !damp) continue;
+    const size_t globalIdx = static_cast<size_t>(idxyz) + grid_stride * idlm;
+
+    cuComplex v;
+    if (chains) {
+      if (t.accumulate) {
+        v = rhs[globalIdx] + t.scale * point.line[static_cast<size_t>(point.stride) * idlm];
+      } else {
+        v = point.line[static_cast<size_t>(point.stride) * idlm];
+      }
+    } else {
+      v = rhs[globalIdx];
+    }
+    if (hyper) v = v - Dfac * g[globalIdx];
+    if (damp) {
+      cuComplex H_ = g[globalIdx];
+      if (static_cast<int>(idlm) < m1_end) {
+        const int m = static_cast<int>(idlm) < m0_end ? 0 : 1;
+        const int l = static_cast<int>(idlm) - (m - m_lo) * nl;
+        const float b_ = kperp2[idxyz] * sp.rho2;
+        // the quantity we want to damp is h = g' + phi*FM - vpar*Apar*FM, so we need to adjust m=0 and m=1 with fields
+        H_ = h_moment(H_, m, l, b_, idxyz, phi, apar, bpar, sp.zt, sp.vt);
+      }
+      v = v - nu_amp * H_;
+    }
+    rhs[globalIdx] = v;
+  }
+}
+
+template __global__ void chain_grid_tail_coalesced<ChainGridTail>(const ChainGridPoint*, const ChainGridTail,
+                                                                  const cuComplex*, const cuComplex*,
+                                                                  const cuComplex*, const cuComplex*,
+                                                                  const float*, const specie, int, cuComplex*);
+template __global__ void chain_grid_tail_coalesced<ChainGridTailAt>(const ChainGridPoint*, const ChainGridTailAt,
+                                                                    const cuComplex*, const cuComplex*,
+                                                                    const cuComplex*, const cuComplex*,
+                                                                    const float*, const specie, int, cuComplex*);
 
 // rhs plus the parallel streaming term of global Hermite moment m at one (ky, kx, z, l): g_{m+1} and g_{m-1} at element
 // indices mp1 and mm1 of g (G() of the species; zero beyond the global moments), and the fields there for the m = 0, 1,

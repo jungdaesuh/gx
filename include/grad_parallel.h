@@ -87,6 +87,8 @@ class ChainGrid {
   ChainGridPoint* points_; // device, nakx naky nz
   dim3 grid_, block_;      // choose_kxky_stride_shape over (Naky, Nakx, Nz Nmoms), grid z cut by cut_kxky_stride_grid_z
                            // (chain_grid_tail_elements_per_thread)
+  dim3 coalesced_grid_, coalesced_block_; // chain_producer_launch (8 k x min(Nz, 4) z x 8 moments)
+  bool use_coalesced_;
   int n_moments_;          // Nmoms
 };
 
@@ -262,6 +264,12 @@ class GradParallelLinked : public GradParallel {
   dim3 dB_all;
   dim3 dG_abs_dz_all; // dG_all, dB_all over the abs_dz_range moments (set when there are any)
   dim3 dB_abs_dz_all;
+  dim3 dG_scatter;        // coalesced scatter launch over grids_->Nmoms (chain_producer_launch)
+  dim3 dB_scatter;
+  bool use_coalesced_scatter;
+  dim3 dG_abs_dz_scatter; // coalesced scatter launch over abs_dz_range.count
+  dim3 dB_abs_dz_scatter;
+  bool use_coalesced_abs_dz_scatter;
 };
 
 class GradParallelNTFT : public GradParallel {

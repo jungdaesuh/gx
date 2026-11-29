@@ -92,6 +92,11 @@ constexpr int streaming_rhs_linked_moments_per_thread = INT_MAX;
 constexpr int hypercollisions_kz_linked_moments_per_thread = 4;
 // h_gather_linked reads each word of g once, as hypercollisions_kz_linked does, so it takes that producer's bound.
 constexpr int h_gather_linked_moments_per_thread = 4;
+// Coalesced chain-to-grid scatters (scatter_damp_linked_coalesced, linkedCopyBackAll_coalesced,
+// linkedAccumulateBackAll_coalesced) and chain_grid_tail_coalesced read each chain word once and write each grid
+// element once, sharing the same 8 k x min(Nz, 4) z warp coalescing shape and 4-moment bound.
+constexpr int scatter_linked_moments_per_thread = 4;
+constexpr int chain_grid_tail_moments_per_thread = 4;
 
 inline ChainProducerLaunch chain_producer_launch(int n_points, int nz, int n_moments, int max_moments_per_thread,
                                                  int resident_threads, int max_grid_z)

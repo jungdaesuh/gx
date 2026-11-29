@@ -453,6 +453,15 @@ __global__ void chain_grid_tail(const ChainGridPoint* __restrict__ points, const
                                 const float* __restrict__ kperp2, const specie sp, int nMoms,
                                 cuComplex* __restrict__ rhs);
 
+// Coalesced chain-producer-shape (8 k x min(Nz, 4) z x 8 moments) counterpart of chain_grid_tail:
+// bitwise identical per element, hoisting ChainGridPoint, Dfac and damp_nu*amp per (k, z) and coalescing chain reads.
+template <class Tail>
+__global__ void chain_grid_tail_coalesced(const ChainGridPoint* __restrict__ points, const Tail tail,
+                                          const cuComplex* __restrict__ g, const cuComplex* __restrict__ phi,
+                                          const cuComplex* __restrict__ apar, const cuComplex* __restrict__ bpar,
+                                          const float* __restrict__ kperp2, const specie sp, int nMoms,
+                                          cuComplex* __restrict__ rhs);
+
 // damp_nu of the linked chain points with ky > 0 (unmasked): damp_ends_profile at z + nz p_map in a chain of nLinks_map
 // links. Launch: ky, kx, z on x, y, z, one thread per point of the z planes [z0, z0 + gridDim.z) (block z 1; points
 // with z >= Nz do nothing); damp_ends_nu_linked_launch (grad_parallel.h) covers every z in chunks of at most
@@ -543,6 +552,37 @@ __global__ void linkedAccumulateBackAll(cuComplex* G_linked[],
 			       const int* __restrict__ nLinks_map,
 			       const int* __restrict__ nChains_map,
 			       int nMoms, float scale);
+
+// Coalesced chain-producer-shape (8 k x min(Nz, 4) z x 8 moments) counterparts of linkedCopyBackAll,
+// scatter_damp_linked, and linkedAccumulateBackAll: bitwise identical per element with full 32-byte L2 sector
+// coalescing along z on G_linked and 64-byte coalescing along k on G/GRhs, hoisting per-(k, z) chain maps and nu.
+__global__ void linkedCopyBackAll_coalesced(cuComplex* const* G_linked,
+                                            cuComplex* __restrict__ G,
+                                            const int* __restrict__ p_map,
+                                            const int* __restrict__ n_map,
+                                            const int* __restrict__ c_map,
+                                            const int* __restrict__ nLinks_map,
+                                            const int* __restrict__ nChains_map,
+                                            int nMoms);
+
+template <class Amp>
+__global__ void scatter_damp_linked_coalesced(cuComplex* const* G_linked, cuComplex* __restrict__ GRhs,
+                                              const cuComplex* __restrict__ G, const cuComplex* __restrict__ phi,
+                                              const cuComplex* __restrict__ apar, const cuComplex* __restrict__ bpar,
+                                              const float* __restrict__ kperp2, const specie sp,
+                                              const int* __restrict__ p_map, const int* __restrict__ n_map,
+                                              const int* __restrict__ c_map, const int* __restrict__ nLinks_map,
+                                              const int* __restrict__ nChains_map, int nMoms, bool accumulate,
+                                              float widthfrac, Amp amp);
+
+__global__ void linkedAccumulateBackAll_coalesced(cuComplex* const* G_linked,
+                                                  cuComplex* __restrict__ G,
+                                                  const int* __restrict__ p_map,
+                                                  const int* __restrict__ n_map,
+                                                  const int* __restrict__ c_map,
+                                                  const int* __restrict__ nLinks_map,
+                                                  const int* __restrict__ nChains_map,
+                                                  int nMoms, float scale);
 
 __global__ void linkedCopyNTFT(const cuComplex* __restrict__ G, cuComplex* __restrict__ G_linked, int nLinks, int nChains,
 			   const int* __restrict__ ikx, const int* __restrict__ iky, int nMoms);
