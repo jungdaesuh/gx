@@ -89,16 +89,32 @@ class MomentsG {
 
   void reality();
 
-  void sync(bool sync = false, int m_ghost = -1);
-  void syncNCCL(bool sync, int m_ghost);
-  void syncMPI(int m_ghost);
+  void sync(bool sync = false, int m_ghost = -1, cudaStream_t stream = 0);
+  void syncNCCL(bool sync, int m_ghost, cudaStream_t stream = 0);
+  void syncMPI(int m_ghost, cudaStream_t stream = 0);
+  // Opt-out gate for async device-event wait_sync and Linear_GK interior/ghost overlap (GX_MGPU_OVERLAP=0 restores
+  // baseline host-blocking wait_sync and unsplit Linear_GK::rhs for A/B attribution; default enabled).
+  static bool overlap_enabled();
   // True when the Hermite index is split across ranks, i.e. when sync() exchanges ghost planes.
   // Otherwise sync() enqueues nothing on syncStream.
   inline bool exchanges_ghosts() const { return grids_->nprocs_m > 1; }
-  // Blocks the host until the ghost exchange started by sync() has finished; without an exchange
-  // there is nothing to wait for, and the step stays free of host synchronization.
-  inline void wait_sync() {
-    if (exchanges_ghosts()) cudaStreamSynchronize(syncStream);
+  // True after a non-blocking NCCL ghost exchange was started by sync() and not yet waited on / joined to the
+  // caller's stream. Linear_GK::rhs uses this to run ghost-free Phase 1 work before wait_sync(stream).
+  inline bool sync_pending() const { return sync_pending_; }
+  // Marks an in-flight ghost exchange as already transitively joined to the caller's stream (e.g. Nonlinear_GK::terms
+  // waited on finished_sync on G_stream and joined G_stream back to stream).
+  inline void mark_sync_joined() { sync_pending_ = false; }
+  // Orders work on `stream` after the ghost exchange started by sync(). Under NCCL with overlap enabled (or whenever
+  // capturing on a non-null stream) this uses a device-side cudaStreamWaitEvent(stream, finished_sync, 0) with zero
+  // host blocking; with GX_MGPU_OVERLAP=0 on stream 0 it falls back to host cudaStreamSynchronize(syncStream).
+  inline void wait_sync(cudaStream_t stream = 0) {
+    sync_pending_ = false;
+    if (!exchanges_ghosts() || !pars_->use_NCCL) return;
+    if (!grids_->mgpu_overlap_enabled && stream == 0) {
+      checkCuda(cudaStreamSynchronize(syncStream));
+    } else {
+      checkCuda(cudaStreamWaitEvent(stream, finished_sync, 0));
+    }
   }
   
   // Stream-ordered on the default stream, where the kernels that write and read G run.
@@ -128,4 +144,5 @@ class MomentsG {
   Grids      * grids_ ;
   Parameters * pars_  ;
   int is_glob_;
+  bool sync_pending_ = false;
 };

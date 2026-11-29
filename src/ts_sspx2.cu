@@ -59,11 +59,10 @@ void SSPx2::EulerStep(MomentsG** G1, MomentsG** G, MomentsG* GRhs, Fields* f, bo
       G1[is]->add_scaled(1., G[is], adt*dt_, GRhs);
     }
 
-    // compute and increment linear term
+    // compute and increment linear term; linear_->rhs overlaps ghost-free Phase 1 with syncStream before waiting
     GRhs->set_zero();
-    // finish Hermite ghost exchange before starting linear rhs
-    G[is]->wait_sync();
-    linear_->rhs(G[is], f, GRhs, dt_); 
+    linear_->rhs(G[is], f, GRhs, dt_);
+    if (G[is]->sync_pending()) G[is]->wait_sync();
 
     G1[is]->add_scaled(1., G1[is], adt*dt_, GRhs);
   }

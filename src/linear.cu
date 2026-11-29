@@ -297,6 +297,12 @@ Linear_GK::Linear_GK(Parameters* pars, Grids* grids, Geometry* geo, PhaseCursor*
     if (flows.base_streaming) {
       producer(grids_->Nmoms, streaming_rhs_linked_moments_per_thread, dGs_l, dBs_l);
       check_launch_grid(dGs_l, "Linear_GK dGs_l (linear.cu): streaming_rhs_linked", pars_->iproc, pars_->mpcom);
+      const HermiteInteriorRange range = hermite_interior_range(grids_->m_lo, grids_->Nm, grids_->Nm_glob, 1);
+      if (!range.empty() && range.count() < grids_->Nm) {
+        producer(range.count() * grids_->Nl, streaming_rhs_linked_moments_per_thread, dGs_l_int, dBs_l_int);
+        producer((grids_->Nm - range.count()) * grids_->Nl, streaming_rhs_linked_moments_per_thread,
+                 dGs_l_bnd, dBs_l_bnd);
+      }
     }
     if (flows.base_hyper_kz) {
       producer(linked_par->abs_dz_chains().count, hypercollisions_kz_linked_moments_per_thread, dGh_l, dBh_l);
@@ -341,6 +347,216 @@ __global__ void linear_dt_terms_kernel(const double* dt, float damp_ends_amp, fl
   *out = linear_dt_terms(damp_ends_amp, nu, *dt);
 }
 
+namespace {
+
+// Inline FP32 complex arithmetic matching device_funcs.cu's inlined operators so NVCC emits the exact same FMUL/FFMA
+// contraction as device_funcs.cu::streaming_term (0-ULP bit-identical, verified by GPU memcmp test).
+__device__ __forceinline__ cuComplex stream_cadd(cuComplex a, cuComplex b)
+{
+  return make_cuComplex(a.x + b.x, a.y + b.y);
+}
+
+__device__ __forceinline__ cuComplex stream_csub(cuComplex a, cuComplex b)
+{
+  return make_cuComplex(a.x - b.x, a.y - b.y);
+}
+
+__device__ __forceinline__ cuComplex stream_cmul(float s, cuComplex a)
+{
+  return make_cuComplex(s * a.x, s * a.y);
+}
+
+__device__ __forceinline__ cuComplex stream_cmul(cuComplex a, float s)
+{
+  return make_cuComplex(a.x * s, a.y * s);
+}
+
+__device__ __forceinline__ cuComplex streaming_term_exact(
+    cuComplex rhs, const cuComplex* __restrict__ g, int m, int nm_glob_val, std::ptrdiff_t mp1, std::ptrdiff_t mm1,
+    unsigned int l, cuComplex phi_, cuComplex apar_, cuComplex bpar_, float b_s, float zt_, float vt_, float gradpar)
+{
+  cuComplex gmp1 = make_cuComplex(0.f, 0.f);
+  cuComplex gmm1 = make_cuComplex(0.f, 0.f);
+  if (m > 0) gmm1 = g[mm1];
+  if (m < nm_glob_val - 1) gmp1 = g[mp1];
+
+  rhs = stream_csub(rhs, stream_cmul(stream_cmul(vt_, stream_cadd(stream_cmul(sqrtf(static_cast<float>(m + 1)), gmp1),
+                                                                  stream_cmul(sqrtf(static_cast<float>(m)), gmm1))),
+                                     gradpar));
+
+  if (m == 1) {
+    rhs = stream_csub(
+        stream_csub(rhs, stream_cmul(stream_cmul(stream_cmul(stream_cmul(Jflr(static_cast<int>(l), b_s), phi_), zt_), vt_), gradpar)),
+        stream_cmul(stream_cmul(stream_cmul(JflrB(static_cast<int>(l), b_s), bpar_), vt_), gradpar));
+  }
+  if (m == 0) {
+    rhs = stream_cadd(
+        rhs, stream_cmul(stream_cmul(stream_cmul(stream_cmul(stream_cmul(Jflr(static_cast<int>(l), b_s), apar_), zt_), vt_), vt_), gradpar));
+  }
+  if (m == 2) {
+    rhs = stream_cadd(
+        rhs, stream_cmul(stream_cmul(stream_cmul(stream_cmul(stream_cmul(sqrtf(2.f) * Jflr(static_cast<int>(l), b_s), apar_), zt_), vt_), vt_), gradpar));
+  }
+  return rhs;
+}
+
+}  // namespace
+
+__global__ void __launch_bounds__(256) streaming_rhs_linked_interior(
+    const cuComplex* __restrict__ g, const cuComplex* __restrict__ phi, const cuComplex* __restrict__ apar,
+    const cuComplex* __restrict__ bpar, const float* __restrict__ kperp2, float gradpar, specie sp,
+    LinkedChainsOut out, int naky, int nakx, int nz, int nl, int m_lo, int nm_glob, int m_local_lo, int m_local_hi)
+{
+  const unsigned int k = threadIdx.x + blockIdx.x * blockDim.x;
+  const unsigned int idz = threadIdx.y + blockIdx.y * blockDim.y;
+  if (k < static_cast<unsigned int>(naky * nakx) && idz < static_cast<unsigned int>(nz)) {
+    const unsigned int idy = k % static_cast<unsigned int>(naky);
+    const unsigned int idx = k / static_cast<unsigned int>(naky);
+    const ChainLine line = chain_line(nz, out.p_map[k], out.nLinks_map[k], out.n_map[k], out.nChains_map[k]);
+    cuComplex* __restrict__ chain = out.G_linked[out.c_map[k]] + line.offset;
+    const bool streams = !(idx == 0 && idy == 0);
+    const unsigned int idxyz = idy + static_cast<unsigned int>(naky) * (idx + static_cast<unsigned int>(nakx) * idz);
+    const cuComplex phi_ = phi[idxyz];
+    const cuComplex apar_ = apar[idxyz];
+    const cuComplex bpar_ = bpar[idxyz];
+    const float b_s = sp.rho2 * kperp2[idxyz];
+    const float zt_ = sp.zt;
+    const float vt_ = sp.vt;
+
+    const unsigned int n_moms = static_cast<unsigned int>((m_local_hi - m_local_lo) * nl);
+    const unsigned int idlm_base = static_cast<unsigned int>(m_local_lo * nl);
+    const std::ptrdiff_t mom_stride = static_cast<std::ptrdiff_t>(naky) * nakx * nz * nl;
+    for (unsigned int off = threadIdx.z + blockIdx.z * blockDim.z; off < n_moms; off += blockDim.z * gridDim.z) {
+      const unsigned int idlm = idlm_base + off;
+      const MomentLM lm = moment_lm(idlm, nl);
+      const unsigned int l = lm.l;
+      const int m_local = static_cast<int>(lm.m_local);
+      const int m = m_local + m_lo;
+      const unsigned int idzl = idz + static_cast<unsigned int>(nz) * l;
+      const std::ptrdiff_t base = static_cast<std::ptrdiff_t>(idy) +
+          static_cast<std::ptrdiff_t>(naky) * (static_cast<std::ptrdiff_t>(idx) +
+              static_cast<std::ptrdiff_t>(nakx) * static_cast<std::ptrdiff_t>(idzl));
+      const std::ptrdiff_t cur = base + mom_stride * m_local;
+      cuComplex rhs = make_cuComplex(0.f, 0.f);
+      if (streams) rhs = streaming_term_exact(rhs, g, m, nm_glob, cur + mom_stride, cur - mom_stride, l, phi_, apar_, bpar_, b_s, zt_, vt_, gradpar);
+      chain[chain_word(line, idz, idlm)] = rhs;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256) streaming_rhs_linked_boundary(
+    const cuComplex* __restrict__ g, const cuComplex* __restrict__ phi, const cuComplex* __restrict__ apar,
+    const cuComplex* __restrict__ bpar, const float* __restrict__ kperp2, float gradpar, specie sp,
+    LinkedChainsOut out, int naky, int nakx, int nz, int nl, int m_lo, int nm_glob,
+    int m_first, int m_second, int n_bnd)
+{
+  const unsigned int k = threadIdx.x + blockIdx.x * blockDim.x;
+  const unsigned int idz = threadIdx.y + blockIdx.y * blockDim.y;
+  if (k < static_cast<unsigned int>(naky * nakx) && idz < static_cast<unsigned int>(nz)) {
+    const unsigned int idy = k % static_cast<unsigned int>(naky);
+    const unsigned int idx = k / static_cast<unsigned int>(naky);
+    const ChainLine line = chain_line(nz, out.p_map[k], out.nLinks_map[k], out.n_map[k], out.nChains_map[k]);
+    cuComplex* __restrict__ chain = out.G_linked[out.c_map[k]] + line.offset;
+    const bool streams = !(idx == 0 && idy == 0);
+    const unsigned int idxyz = idy + static_cast<unsigned int>(naky) * (idx + static_cast<unsigned int>(nakx) * idz);
+    const cuComplex phi_ = phi[idxyz];
+    const cuComplex apar_ = apar[idxyz];
+    const cuComplex bpar_ = bpar[idxyz];
+    const float b_s = sp.rho2 * kperp2[idxyz];
+    const float zt_ = sp.zt;
+    const float vt_ = sp.vt;
+
+    const unsigned int unl = static_cast<unsigned int>(nl);
+    const unsigned int n_moms = static_cast<unsigned int>(n_bnd * nl);
+    const std::ptrdiff_t mom_stride = static_cast<std::ptrdiff_t>(naky) * nakx * nz * nl;
+    for (unsigned int off = threadIdx.z + blockIdx.z * blockDim.z; off < n_moms; off += blockDim.z * gridDim.z) {
+      const unsigned int l = off % unl;
+      const int m_local = (off < unl) ? m_first : m_second;
+      const unsigned int idlm = l + unl * static_cast<unsigned int>(m_local);
+      const int m = m_local + m_lo;
+      const unsigned int idzl = idz + static_cast<unsigned int>(nz) * l;
+      const std::ptrdiff_t base = static_cast<std::ptrdiff_t>(idy) +
+          static_cast<std::ptrdiff_t>(naky) * (static_cast<std::ptrdiff_t>(idx) +
+              static_cast<std::ptrdiff_t>(nakx) * static_cast<std::ptrdiff_t>(idzl));
+      const std::ptrdiff_t cur = base + mom_stride * m_local;
+      cuComplex rhs = make_cuComplex(0.f, 0.f);
+      if (streams) rhs = streaming_term_exact(rhs, g, m, nm_glob, cur + mom_stride, cur - mom_stride, l, phi_, apar_, bpar_, b_s, zt_, vt_, gradpar);
+      chain[chain_word(line, idz, idlm)] = rhs;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(512) streaming_rhs_interior(
+    const cuComplex* __restrict__ g, const cuComplex* __restrict__ phi, const cuComplex* __restrict__ apar,
+    const cuComplex* __restrict__ bpar, const float* __restrict__ kperp2, float gradpar, specie sp,
+    cuComplex* __restrict__ rhs_par, int naky, int nakx, int nz, int nl, int m_lo, int nm_glob,
+    int m_local_lo, int m_local_hi)
+{
+  const unsigned int idy = threadIdx.x + blockIdx.x * blockDim.x;
+  const unsigned int idx = threadIdx.y + blockIdx.y * blockDim.y;
+  if (idx < static_cast<unsigned int>(nakx) && idy < static_cast<unsigned int>(naky) && !(idx == 0 && idy == 0)) {
+    const unsigned int nzl = static_cast<unsigned int>(nz * nl);
+    const std::ptrdiff_t mom_stride = static_cast<std::ptrdiff_t>(naky) * nakx * nz * nl;
+    for (unsigned int idzl = threadIdx.z + blockIdx.z * blockDim.z; idzl < nzl; idzl += blockDim.z * gridDim.z) {
+      const unsigned int idz = idzl % static_cast<unsigned int>(nz);
+      const unsigned int l = idzl / static_cast<unsigned int>(nz);
+      const unsigned int idxyz = idy + static_cast<unsigned int>(naky) * (idx + static_cast<unsigned int>(nakx) * idz);
+
+      const cuComplex phi_ = phi[idxyz];
+      const cuComplex apar_ = apar[idxyz];
+      const cuComplex bpar_ = bpar[idxyz];
+      const float b_s = sp.rho2 * kperp2[idxyz];
+      const float zt_ = sp.zt;
+      const float vt_ = sp.vt;
+
+      const std::ptrdiff_t base = static_cast<std::ptrdiff_t>(idy) +
+          static_cast<std::ptrdiff_t>(naky) * (static_cast<std::ptrdiff_t>(idx) +
+              static_cast<std::ptrdiff_t>(nakx) * static_cast<std::ptrdiff_t>(idzl));
+      for (int m_local = m_local_lo; m_local < m_local_hi; ++m_local) {
+        const int m = m_local + m_lo;
+        const std::ptrdiff_t cur = base + mom_stride * m_local;
+        rhs_par[cur] = streaming_term_exact(rhs_par[cur], g, m, nm_glob, cur + mom_stride, cur - mom_stride, l, phi_, apar_, bpar_, b_s, zt_, vt_, gradpar);
+      }
+    }
+  }
+}
+
+__global__ void __launch_bounds__(512) streaming_rhs_boundary(
+    const cuComplex* __restrict__ g, const cuComplex* __restrict__ phi, const cuComplex* __restrict__ apar,
+    const cuComplex* __restrict__ bpar, const float* __restrict__ kperp2, float gradpar, specie sp,
+    cuComplex* __restrict__ rhs_par, int naky, int nakx, int nz, int nl, int m_lo, int nm_glob,
+    int m_first, int m_second, int n_bnd)
+{
+  const unsigned int idy = threadIdx.x + blockIdx.x * blockDim.x;
+  const unsigned int idx = threadIdx.y + blockIdx.y * blockDim.y;
+  if (idx < static_cast<unsigned int>(nakx) && idy < static_cast<unsigned int>(naky) && !(idx == 0 && idy == 0)) {
+    const unsigned int nzl = static_cast<unsigned int>(nz * nl);
+    const std::ptrdiff_t mom_stride = static_cast<std::ptrdiff_t>(naky) * nakx * nz * nl;
+    for (unsigned int idzl = threadIdx.z + blockIdx.z * blockDim.z; idzl < nzl; idzl += blockDim.z * gridDim.z) {
+      const unsigned int idz = idzl % static_cast<unsigned int>(nz);
+      const unsigned int l = idzl / static_cast<unsigned int>(nz);
+      const unsigned int idxyz = idy + static_cast<unsigned int>(naky) * (idx + static_cast<unsigned int>(nakx) * idz);
+
+      const cuComplex phi_ = phi[idxyz];
+      const cuComplex apar_ = apar[idxyz];
+      const cuComplex bpar_ = bpar[idxyz];
+      const float b_s = sp.rho2 * kperp2[idxyz];
+      const float zt_ = sp.zt;
+      const float vt_ = sp.vt;
+
+      const std::ptrdiff_t base = static_cast<std::ptrdiff_t>(idy) +
+          static_cast<std::ptrdiff_t>(naky) * (static_cast<std::ptrdiff_t>(idx) +
+              static_cast<std::ptrdiff_t>(nakx) * static_cast<std::ptrdiff_t>(idzl));
+      for (int b = 0; b < n_bnd; ++b) {
+        const int m_local = (b == 0) ? m_first : m_second;
+        const int m = m_local + m_lo;
+        const std::ptrdiff_t cur = base + mom_stride * m_local;
+        rhs_par[cur] = streaming_term_exact(rhs_par[cur], g, m, nm_glob, cur + mom_stride, cur - mom_stride, l, phi_, apar_, bpar_, b_s, zt_, vt_, gradpar);
+      }
+    }
+  }
+}
+
 // GRhs = the linear terms. Precondition: GRhs is zero on entry (the time steppers zero it right before the call); the
 // streaming term and its kz derivative start from that zero. With GradParallelLinked, a species that takes the k_z
 // operator (parallel_flows.h) gets the parallel terms from it, written without reading GRhs (order A) or, after a
@@ -356,13 +572,87 @@ void Linear_GK::rhs(MomentsG* G, Fields* f, MomentsG* GRhs, StepArg<double> dt, 
   const float nu_lm = G->species->vt/pars_->vtmax*pars_->nu_hyper_lm;
   const LinearDtTerms terms = dt.on_device() ? LinearDtTerms{} : linear_dt_terms(pars_->damp_ends_amp, nu_lm, dt.value);
   const LinearDtTerms* terms_at = dt.on_device() ? dt_terms_.get() : nullptr;
+
+  const bool streaming = grids_->Nz > 1;
+  const bool kz_species = kz_operator && kz_operator_species(G->species->vt, kz_main_ion);
+  const bool kz_after_closure = kz_species && kz_no_streaming != nullptr;
+  const bool chain_tail = (linked_par || ntft_par) && !kz_species;
+  const bool hyper_kz = pars_->hypercollisions_kz && !kz_species;
+
+  // Bit-identical interior/ghost overlap: when an async NCCL ghost exchange is still in flight on G->syncStream and
+  // overlap is enabled, issue all ghost-free work (Phase 1) before waiting on G->finished_sync on `stream` (zero host
+  // blocking, graph-capturable), then issue boundary and ghost-dependent work (Phase 2). When GX_MGPU_OVERLAP=0, wait
+  // immediately before any linear work so the kernel order matches baseline identically.
+  const bool overlap_pending = G->sync_pending();
+  const bool overlap_active = overlap_pending && grids_->mgpu_overlap_enabled;
+  if (overlap_pending && !overlap_active) {
+    G->wait_sync(stream);
+  }
+
+  // Phase 1 (ghost-free): dt terms
   if (terms_at && (damp_ends || pars_->hypercollisions_const))
     linear_dt_terms_kernel <<< 1, 1, 0, stream >>> (dt.at, pars_->damp_ends_amp, nu_lm, dt_terms_.get());
 
-  // calculate conservation terms for collision operator
+  // Phase 1 (ghost-free) or Phase 2 (deferred if conservation_terms reads ghost slabs): conservation terms
   int nn1 = grids_->NakyNakxNz;  int nt1 = min(nn1, 256);  int nb1 = 1 + (nn1-1)/nt1;
-  if (pars_->collisions && pars_->coll_conservation)  conservation_terms <<< nb1, nt1, 0, stream >>>
-			    (upar_bar, uperp_bar, t_bar, G->G(), f->phi, f->apar, f->bpar, geo_->kperp2, *(G->species));
+  const bool do_conservation = pars_->collisions && pars_->coll_conservation;
+  const bool defer_conservation = do_conservation && overlap_active
+      && conservation_terms_reads_ghosts(grids_->m_lo, grids_->Nm, grids_->m_ghost, grids_->Nl);
+  if (do_conservation && !defer_conservation)
+    conservation_terms <<< nb1, nt1, 0, stream >>>
+        (upar_bar, uperp_bar, t_bar, G->G(), f->phi, f->apar, f->bpar, geo_->kperp2, *(G->species));
+
+  // Phase 1 (ghost-free): HB_hyper field-only precompute (reads f->phi only; writes Linear_GK's own buffers)
+  bool hb_precomputed = false;
+  if (pars_->HB_hyper && overlap_active) {
+    int nt_hb = min(128, grids_->Nakx);
+    int nb_hb = 1 + (grids_->NakyNakx - 1) / nt_hb;
+    fieldlineaverage <<< nb_hb, nt_hb, 0, stream >>> (favg, df, f->phi, vol_fac);
+    get_s01 <<< 1, 1, 0, stream >>> (s01, favg, grids_->kx, pars_->w_osc);
+    nt_hb = min(128, grids_->Nz);
+    nb_hb = 1 + (grids_->Nz - 1) / nt_hb;
+    get_s1 <<< nb_hb, nt_hb, 0, stream >>> (s10, s11, grids_->kx, grids_->ky, df, pars_->w_osc);
+    hb_precomputed = true;
+  }
+
+  // Phase 1 (ghost-free): interior Hermite moments of free-streaming (radius 1 stencil strictly inside [0, Nm))
+  const HermiteInteriorRange stream_interior =
+      (overlap_active && !kz_species && streaming)
+          ? hermite_interior_range(grids_->m_lo, grids_->Nm, grids_->Nm_glob, 1)
+          : HermiteInteriorRange{0, 0};
+  const bool split_streaming = !stream_interior.empty() && stream_interior.count() < grids_->Nm;
+  if (split_streaming) {
+    if (linked_par) {
+      streaming_rhs_linked_interior <<< dGs_l_int, dBs_l_int, 0, stream >>> (
+          G->G(), f->phi, f->apar, f->bpar, geo_->kperp2, geo_->gradpar, *(G->species),
+          linked_par->dz_chains(), grids_->Naky, grids_->Nakx, grids_->Nz, grids_->Nl,
+          grids_->m_lo, grids_->Nm_glob, stream_interior.lo, stream_interior.hi);
+    } else {
+      streaming_rhs_interior <<< dGs, dBs, 0, stream >>> (
+          G->G(), f->phi, f->apar, f->bpar, geo_->kperp2, geo_->gradpar, *(G->species),
+          GRhs->G(), grids_->Naky, grids_->Nakx, grids_->Nz, grids_->Nl,
+          grids_->m_lo, grids_->Nm_glob, stream_interior.lo, stream_interior.hi);
+    }
+  }
+
+  // Phase 1 (ghost-free): !linked_par hypercollisions_kz reads interior G only and writes dedicated tmpG
+  bool hyper_kz_precomputed = false;
+  if (hyper_kz && !linked_par && overlap_active) {
+    const float p = static_cast<float>(pars_->p_hyper_m);
+    const float nu_hyp_m = nu_hyper_kz(G->species->vt);
+    hypercollisions_kz <<< dimGridh, dimBlockh, 0, stream >>> (G->G(), nu_hyp_m, p, tmpG->G());
+    hyper_kz_precomputed = true;
+  }
+
+  // Device-side event wait joining syncStream into `stream` before any ghost-dependent Phase 2 kernel runs
+  if (overlap_active) {
+    G->wait_sync(stream);
+  }
+
+  // Phase 2 (ghost-dependent): deferred conservation_terms
+  if (defer_conservation)
+    conservation_terms <<< nb1, nt1, 0, stream >>>
+        (upar_bar, uperp_bar, t_bar, G->G(), f->phi, f->apar, f->bpar, geo_->kperp2, *(G->species));
 
   // Free-streaming requires parallel FFTs, so do that first. With GradParallelLinked, for a species that takes it
   // (kz_species), the streaming term and the kz hypercollision term are one k_z-space operator (one transform pair per
@@ -372,9 +662,6 @@ void Linear_GK::rhs(MomentsG* G, Fields* f, MomentsG* GRhs, StepArg<double> dt, 
   // their kz hypercollision term and end damping survive, as in the base, which added both after the closure. Every
   // other species takes the base's path: the term goes straight into the chains that dz transforms, with no
   // grid-layout copy, and the dissipation tail damps the ends at the end.
-  const bool streaming = grids_->Nz > 1;
-  const bool kz_species = kz_operator && kz_operator_species(G->species->vt, kz_main_ion);
-  const bool kz_after_closure = kz_species && kz_no_streaming != nullptr;
   const auto kz_parallel_terms = [&](bool accumulate) {
     const float vt = G->species->vt;
     // amp as the dissipation tail takes it (LinearDtTerms)
@@ -387,7 +674,26 @@ void Linear_GK::rhs(MomentsG* G, Fields* f, MomentsG* GRhs, StepArg<double> dt, 
   if (kz_species) {
     if (!kz_after_closure) kz_parallel_terms(false);
   } else if(streaming) {
-    if (linked_par) {
+    if (split_streaming) {
+      const bool has_lo = stream_interior.lo > 0;
+      const bool has_hi = stream_interior.hi < grids_->Nm;
+      const int m_first = has_lo ? 0 : (grids_->Nm - 1);
+      const int m_second = has_hi ? (grids_->Nm - 1) : 0;
+      const int n_bnd = (has_lo ? 1 : 0) + (has_hi ? 1 : 0);
+      if (linked_par) {
+        streaming_rhs_linked_boundary <<< dGs_l_bnd, dBs_l_bnd, 0, stream >>> (
+            G->G(), f->phi, f->apar, f->bpar, geo_->kperp2, geo_->gradpar, *(G->species),
+            linked_par->dz_chains(), grids_->Naky, grids_->Nakx, grids_->Nz, grids_->Nl,
+            grids_->m_lo, grids_->Nm_glob, m_first, m_second, n_bnd);
+        linked_par->dz_from_chains(GRhs, false, stream);
+      } else {
+        streaming_rhs_boundary <<< dGs, dBs, 0, stream >>> (
+            G->G(), f->phi, f->apar, f->bpar, geo_->kperp2, geo_->gradpar, *(G->species),
+            GRhs->G(), grids_->Naky, grids_->Nakx, grids_->Nz, grids_->Nl,
+            grids_->m_lo, grids_->Nm_glob, m_first, m_second, n_bnd);
+        grad_par->dz(GRhs, GRhs, false);
+      }
+    } else if (linked_par) {
       streaming_rhs_linked <<< dGs_l, dBs_l, 0, stream >>> (G->G(), f->phi, f->apar, f->bpar, geo_->kperp2, geo_->gradpar,
                                                             *(G->species), linked_par->dz_chains());
       linked_par->dz_from_chains(GRhs, false, stream);
@@ -405,8 +711,6 @@ void Linear_GK::rhs(MomentsG* G, Fields* f, MomentsG* GRhs, StepArg<double> dt, 
   // Fuse k-space hyperdiffusion directly into the end of rhs_linear (bit-for-bit identical order) whenever nothing
   // writes GRhs between rhs_linear and the trailing hyperdiff pass: no HB_hyper, no closures (which also rules out
   // kz_after_closure), no hypercollisions_const, no chain_tail (which already fuses hyperdiff), and no local abs_dz.
-  const bool chain_tail = (linked_par || ntft_par) && !kz_species;
-  const bool hyper_kz = pars_->hypercollisions_kz && !kz_species;
   const bool fuse_hyper = pars_->hyper && !pars_->HB_hyper && pars_->closure_model_opt == Closure::none
                           && !pars_->hypercollisions_const && !chain_tail && !hyper_kz;
 
@@ -444,21 +748,17 @@ void Linear_GK::rhs(MomentsG* G, Fields* f, MomentsG* GRhs, StepArg<double> dt, 
 
   // hyper model by Hammett and Belli
   if (pars_->HB_hyper) {
-    
-    int nt1 = min(128, grids_->Nakx);
-    int nb1 = 1 + (grids_->NakyNakx-1)/nt1;
-    
-    fieldlineaverage <<< nb1, nt1, 0, stream >>> (favg, df, f->phi, vol_fac);
-
-    get_s01 <<< 1, 1, 0, stream >>> (s01, favg, grids_->kx, pars_->w_osc);
-    nt1 = min(128, grids_->Nz);
-    nb1 = 1 + (grids_->Nz-1)/nt1;
-    
-    get_s1 <<< nb1, nt1, 0, stream >>> (s10, s11, grids_->kx, grids_->ky, df, pars_->w_osc);
-    
+    if (!hb_precomputed) {
+      int nt_hb = min(128, grids_->Nakx);
+      int nb_hb = 1 + (grids_->NakyNakx-1)/nt_hb;
+      fieldlineaverage <<< nb_hb, nt_hb, 0, stream >>> (favg, df, f->phi, vol_fac);
+      get_s01 <<< 1, 1, 0, stream >>> (s01, favg, grids_->kx, pars_->w_osc);
+      nt_hb = min(128, grids_->Nz);
+      nb_hb = 1 + (grids_->Nz-1)/nt_hb;
+      get_s1 <<< nb_hb, nt_hb, 0, stream >>> (s10, s11, grids_->kx, grids_->ky, df, pars_->w_osc);
+    }
     HB_hyper <<< dG_all, dB_all, 0, stream >>> (G->G(), s01, s10, s11,
 				     grids_->kx, grids_->ky, pars_->D_HB, pars_->p_HB, GRhs->G());
-    
   }
   
   // closures
@@ -496,7 +796,9 @@ void Linear_GK::rhs(MomentsG* G, Fields* f, MomentsG* GRhs, StepArg<double> dt, 
     } else {
       // hypercollisions_kz overwrites every element of the moments m >= abs_dz_m_min and nothing else writes tmpG, so
       // its lower moments (and ghosts) keep the zeros of its construction, which GradParallelNTFT's abs_dz reads
-      hypercollisions_kz<<<dimGridh, dimBlockh, 0, stream>>>(G->G(), nu_hyp_m, p, tmpG->G());
+      if (!hyper_kz_precomputed) {
+        hypercollisions_kz<<<dimGridh, dimBlockh, 0, stream>>>(G->G(), nu_hyp_m, p, tmpG->G());
+      }
       if (ntft_par) ntft_par->abs_dz_transform(tmpG);
       else grad_par->abs_dz(tmpG, GRhs);
     }
@@ -642,10 +944,12 @@ Linear_KREHM::~Linear_KREHM()
   if (grad_par) delete grad_par;
 }
 
-void Linear_KREHM::rhs(MomentsG* G, Fields* f, MomentsG* GRhs, StepArg<double> dt_arg, cudaStream_t) {
+void Linear_KREHM::rhs(MomentsG* G, Fields* f, MomentsG* GRhs, StepArg<double> dt_arg, cudaStream_t stream) {
   // a value: rhs_capturable() is false (Linear's default), so step_parts_capturable() is false and no StepDt exists to
   // pass a device dt (with one, this would read value's zero)
   const double dt = dt_arg.value;
+
+  if (G->sync_pending()) G->wait_sync(stream);
 
   if(grids_->Nz>1) {
     rhs_linear_krehm <<< dGs, dBs >>> (G->G(), f->phi, f->apar, f->apar_ext, nu_ei, rho_s, d_e, geo_->gradpar, GRhs->G());

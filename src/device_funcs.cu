@@ -1884,9 +1884,9 @@ __global__ void nl_flutter(cuComplex* __restrict__ rhs, const cuComplex* __restr
     const ptrdiff_t slab = static_cast<ptrdiff_t>(nakx)*naky*nz;
     for (int m = m_lo; m < m_up; m++) {
       int m_local = m - m_lo;
-      ptrdiff_t globalIdx = static_cast<ptrdiff_t>(idxyz) + slab*(idl + nl*(m_local));
-      ptrdiff_t mp1 = static_cast<ptrdiff_t>(idxyz) + slab*(idl + nl*(m_local+1));
-      ptrdiff_t mm1 = static_cast<ptrdiff_t>(idxyz) + slab*(idl + nl*(m_local-1));
+      ptrdiff_t globalIdx = static_cast<ptrdiff_t>(idxyz) + slab*(static_cast<ptrdiff_t>(idl) + static_cast<ptrdiff_t>(nl)*(m_local));
+      ptrdiff_t mp1 = static_cast<ptrdiff_t>(idxyz) + slab*(static_cast<ptrdiff_t>(idl) + static_cast<ptrdiff_t>(nl)*(m_local+1));
+      ptrdiff_t mm1 = static_cast<ptrdiff_t>(idxyz) + slab*(static_cast<ptrdiff_t>(idl) + static_cast<ptrdiff_t>(nl)*(m_local-1));
       cuComplex NLmp1 = make_cuComplex(0.f,0.f);
       cuComplex NLmm1 = make_cuComplex(0.f,0.f);
       if(m>0) NLmm1 = NL[mm1];

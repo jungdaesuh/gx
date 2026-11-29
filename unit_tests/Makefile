@@ -81,7 +81,7 @@ STANDALONE_TESTS = test_nccl_gate test_jflr_window test_real_space_moments test_
                    test_fs51r_ky0 test_fs61_forcing test_fs61_forcing_dt_host \
                    test_fs63_fixed_dt test_fs63_fixed_dt_host test_fs69_exb_tie \
                    test_stop_file test_fs59_g_old_ghost test_fs27_mpi_field_solve test_guards test_guards_leaks \
-                   test_bgrad_option
+                   test_bgrad_option test_mgpu_opt test_mgpu_opt_host
 SHARED_RT_FLAG = $(if $(findstring hipcc,$(NVCC)),,-cudart shared)
 WRAP_RAND_FLAG = $(if $(findstring hipcc,$(NVCC)),,-Xlinker --wrap=rand)
 TESTS = $(UNIT_TESTS) $(REGRESSION_TESTS) $(CPU_TESTS) $(STANDALONE_TESTS)
@@ -459,4 +459,20 @@ test_mem_opt: obj/test_mem_opt.o obj/gtest.a $(GX_LIB)
 obj/test_bgrad_option.o: src/test_bgrad_option.cu $(GX_HEADERS)
 	$(NVCC) -c -o $@ $< -I $(GX_DIR)/include $(HIP_CFLAGS) $(CFLAGS) $(NVCCFLAGS) $(GTEST_FLAGS)
 test_bgrad_option: obj/test_bgrad_option.o obj/gtest.a $(GX_LIB)
+	$(NVCC) $(HIP_LINK_FLAGS) -o $@ $^ $(HIP_CFLAGS) $(CFLAGS) $(NVCCFLAGS) $(LDFLAGS)
+
+# Standalone host contract test for Track 1B (multi-GPU overlap + NCCL CUDA Graph capture, APP-10): interposes
+# CUDA runtime and NCCL entry points to verify ThreadLocal capture, syncStream fork/join, collective fallback,
+# opt-out gates, and exhaustive Hermite interior / conservation ghost predicates without a GPU.
+obj/test_mgpu_opt_host.o: src/test_mgpu_opt_host.cu $(GX_HEADERS)
+	$(NVCC) $(SHARED_RT_FLAG) -c -o $@ $< -I $(GX_DIR)/include $(HIP_CFLAGS) $(CFLAGS) $(NVCCFLAGS) $(GTEST_FLAGS)
+test_mgpu_opt_host: obj/test_mgpu_opt_host.o obj/gtest.a $(GX_LIB)
+	$(NVCC) $(SHARED_RT_FLAG) $(HIP_LINK_FLAGS) -o $@ $^ $(HIP_CFLAGS) $(CFLAGS) $(NVCCFLAGS) $(LDFLAGS)
+
+# Standalone GPU + multi-rank MPI/NCCL bit-identity test for Track 1B: 1-GPU split-streaming 0-ULP + real CUDA
+# capture-failure fallback tests run everywhere; 2/4-GPU delayed-sync overlap and captured vs uncaptured RK3/RK4
+# tests run under srun/mpirun -np 2 or -np 4.
+obj/test_mgpu_opt.o: src/test_mgpu_opt.cu $(GX_HEADERS)
+	$(NVCC) -c -o $@ $< -I $(GX_DIR)/include $(HIP_CFLAGS) $(CFLAGS) $(NVCCFLAGS) $(GTEST_FLAGS)
+test_mgpu_opt: obj/test_mgpu_opt.o obj/gtest.a $(GX_LIB)
 	$(NVCC) $(HIP_LINK_FLAGS) -o $@ $^ $(HIP_CFLAGS) $(CFLAGS) $(NVCCFLAGS) $(LDFLAGS)

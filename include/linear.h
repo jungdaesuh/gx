@@ -15,6 +15,64 @@ struct LinearDtTerms {
   float damp_amp, nu_hyper_lm;
 };
 
+// Exact local Hermite moment range [lo, hi) whose stencil (m - radius .. m + radius) stays strictly inside the local
+// non-ghost slab [0, nm), accounting for global Hermite boundaries m_lo == 0 and m_lo + nm == nm_glob where
+// out-of-domain terms are zero rather than ghost reads.
+struct HermiteInteriorRange {
+  int lo;
+  int hi;
+  bool empty() const { return lo >= hi; }
+  int count() const { return hi > lo ? hi - lo : 0; }
+};
+
+inline HermiteInteriorRange hermite_interior_range(int m_lo, int nm, int nm_glob, int radius)
+{
+  if (nm <= 0) return {0, 0};
+  if (radius <= 0) return {0, nm};
+  const int lo = (m_lo > 0) ? (radius < nm ? radius : nm) : 0;
+  const int hi = (m_lo + nm < nm_glob) ? (nm - radius > 0 ? nm - radius : 0) : nm;
+  return lo < hi ? HermiteInteriorRange{lo, hi} : HermiteInteriorRange{0, 0};
+}
+
+// Exact predicate matching device_funcs.cu::conservation_terms: true iff conservation_terms reads any ghost moment of G
+// (local Hermite index < 0 or >= nm).
+inline bool conservation_terms_reads_ghosts(int m_lo, int nm, int m_ghost, int nl)
+{
+  if (m_ghost <= 0) return false;
+  if (m_lo == 0) {
+    if (nm < 2) return true;
+    const bool reads_m2 = (nl == 1) || (nl > 1 && 2 < nm + m_ghost);
+    return reads_m2 && nm < 3;
+  }
+  const int m0 = -m_lo;
+  const int m2 = 2 - m_lo;
+  return (nl > 1) && (m0 >= -m_ghost) && (m2 < nm + m_ghost);
+}
+
+// Interior / boundary split streaming kernels for bit-identical overlap with MomentsG::syncNCCL (defined in linear.cu).
+__global__ void __launch_bounds__(256) streaming_rhs_linked_interior(
+    const cuComplex* __restrict__ g, const cuComplex* __restrict__ phi, const cuComplex* __restrict__ apar,
+    const cuComplex* __restrict__ bpar, const float* __restrict__ kperp2, float gradpar, specie sp,
+    LinkedChainsOut out, int naky, int nakx, int nz, int nl, int m_lo, int nm_glob, int m_local_lo, int m_local_hi);
+
+__global__ void __launch_bounds__(256) streaming_rhs_linked_boundary(
+    const cuComplex* __restrict__ g, const cuComplex* __restrict__ phi, const cuComplex* __restrict__ apar,
+    const cuComplex* __restrict__ bpar, const float* __restrict__ kperp2, float gradpar, specie sp,
+    LinkedChainsOut out, int naky, int nakx, int nz, int nl, int m_lo, int nm_glob,
+    int m_first, int m_second, int n_bnd);
+
+__global__ void __launch_bounds__(512) streaming_rhs_interior(
+    const cuComplex* __restrict__ g, const cuComplex* __restrict__ phi, const cuComplex* __restrict__ apar,
+    const cuComplex* __restrict__ bpar, const float* __restrict__ kperp2, float gradpar, specie sp,
+    cuComplex* __restrict__ rhs_par, int naky, int nakx, int nz, int nl, int m_lo, int nm_glob,
+    int m_local_lo, int m_local_hi);
+
+__global__ void __launch_bounds__(512) streaming_rhs_boundary(
+    const cuComplex* __restrict__ g, const cuComplex* __restrict__ phi, const cuComplex* __restrict__ apar,
+    const cuComplex* __restrict__ bpar, const float* __restrict__ kperp2, float gradpar, specie sp,
+    cuComplex* __restrict__ rhs_par, int naky, int nakx, int nz, int nl, int m_lo, int nm_glob,
+    int m_first, int m_second, int n_bnd);
+
 GX_RK_HD inline LinearDtTerms linear_dt_terms(float damp_ends_amp, float nu, double dt)
 {
   using namespace rk_arith;
@@ -66,6 +124,7 @@ public:
   dim3 dimGrid, dimBlock, dG, dB, dGs, dBs, dimGridh, dimBlockh, dB_all, dG_all;
   dim3 dimGrid_hyper, dimBlock_hyper;
   dim3 dGs_l, dBs_l, dGh_l, dBh_l; // with GradParallelLinked: streaming_rhs_linked, hypercollisions_kz_linked
+  dim3 dGs_l_int, dBs_l_int, dGs_l_bnd, dBs_l_bnd; // interior / boundary split of streaming_rhs_linked for m-split overlap
   size_t sharedSize;
   size_t sharedSize_hyper = 0;
   bool rhs_linear_use_occ4_ = false;

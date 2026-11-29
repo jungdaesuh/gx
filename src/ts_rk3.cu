@@ -76,7 +76,7 @@ void RungeKutta3::partial(MomentsG** G, MomentsG** Gt, Fields *f, MomentsG** Rhs
 {
   for(int is=0; is<grids_->Nspecies; is++) {
     // start sync first, so that we can overlap it with computation below
-    Gt[is]->sync();
+    Gt[is]->sync(false, -1, stream);
 
     // compute timestep (if necessary): on the host here, unless the step computed it on the device (step_dt_) or, with
     // ExB shear, before the shear (step)
@@ -114,11 +114,10 @@ void RungeKutta3::partial(MomentsG** G, MomentsG** Gt, Fields *f, MomentsG** Rhs
       Gnew[is]->add_scaled(add, G[is], Rhs[is], stream);
     }
 
-    // compute and increment linear term
+    // compute and increment linear term; linear_->rhs overlaps ghost-free Phase 1 with syncStream before waiting
     Rhs[is]->set_zero(stream);
-    // finish Hermite ghost exchange before starting linear rhs
-    Gt[is]->wait_sync();
     linear_->rhs(Gt[is], f, Rhs[is], dt_arg(), stream);
+    if (Gt[is]->sync_pending()) Gt[is]->wait_sync(stream);
     switch (stage) {
       case Stage::first:
         Gnew[is]->add_scaled_rebuild(MomentsG::StageX::self, coefs(add_c, &Rk3Coefs::rebuild1), Rhs[is], G[is],
@@ -140,6 +139,7 @@ bool RungeKutta3::advance(double *t, MomentsG** G, Fields* f)
   if (step_capturable()) {
     // never refused: without ExB shear nothing in the step decides on the host. With dt on the device the step takes
     // no dt by value: the key holds 0 for it
+    step_graph_.configure_multi_rank(grids_->nprocs > 1, pars_->mpcom);
     step_graph_.run({step_dt_ ? 0. : dt_, G, f}, [&](cudaStream_t stream) { step(G, f, stream); });
   } else if (!step(G, f, 0)) {
     return false;

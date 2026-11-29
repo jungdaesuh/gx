@@ -3,8 +3,20 @@
 #include "kernel_limits_stop.h"
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #define GALL <<< dG_all, dB_all >>>
 #define GALL_ON(stream) <<< dG_all, dB_all, 0, stream >>>
+
+bool MomentsG::overlap_enabled()
+{
+  const char* val = std::getenv("GX_MGPU_OVERLAP");
+  if (!val || val[0] == '\0') return true;
+  if (std::strcmp(val, "0") == 0 || std::strcmp(val, "false") == 0 || std::strcmp(val, "FALSE") == 0 ||
+      std::strcmp(val, "off") == 0 || std::strcmp(val, "OFF") == 0) {
+    return false;
+  }
+  return true;
+}
 
 MomentsG::MomentsG(Parameters* pars, Grids* grids, int is_glob) : 
   species(is_glob>=0? &(pars->species_h[is_glob]) : nullptr), grids_(grids), pars_(pars), is_glob_(is_glob)
@@ -377,11 +389,11 @@ void MomentsG::reality()
   reality_kernel <<< dG, dB >>> (G(), ngz);
 }
 
-void MomentsG::sync(bool blocking, int m_ghost)
+void MomentsG::sync(bool blocking, int m_ghost, cudaStream_t stream)
 {
   if (m_ghost < 0) m_ghost = grids_->m_ghost; // default
-  if(pars_->use_NCCL) syncNCCL(blocking, m_ghost);
-  else syncMPI(m_ghost);
+  if(pars_->use_NCCL) syncNCCL(blocking, m_ghost, stream);
+  else syncMPI(m_ghost, stream);
 }
 
 namespace {
@@ -415,8 +427,9 @@ void mpi_recv_bytes(void* buf, size_t total_bytes, int source, int tag, MPI_Comm
 
 }  // namespace
 
-void MomentsG::syncMPI(int m_ghost)
+void MomentsG::syncMPI(int m_ghost, cudaStream_t stream)
 {
+  sync_pending_ = false;
   if(!exchanges_ghosts()) return;
 
   // MPI_Send and MPI_Recv below run on the host over G's device memory, so the host first waits for all earlier work
@@ -425,8 +438,8 @@ void MomentsG::syncMPI(int m_ghost)
   // NL_apar's R2C), as in syncNCCL. On HIP that null-stream record semantics is stated only in hipEventElapsedTime's
   // documentation and is not verified at run time (FOLLOWUPS HIP-a). KREHM's work before this sync (the stage updates
   // of G, the broadcast, the field kernels) is all on stream 0 and does not rely on it.
-  cudaEventRecord(exchange_ready, 0);
-  cudaEventSynchronize(exchange_ready);
+  checkCuda(cudaEventRecord(exchange_ready, stream));
+  checkCuda(cudaEventSynchronize(exchange_ready));
 
   // handle special case of nprocs_m == Nm_glob && m_ghost == 2
   if(grids_->Nm_glob == grids_->nprocs_m && m_ghost == 2) {
@@ -491,16 +504,42 @@ void MomentsG::syncMPI(int m_ghost)
   cudaDeviceSynchronize();
 }
 
-void MomentsG::syncNCCL(bool blocking, int m_ghost)
+void MomentsG::syncNCCL(bool blocking, int m_ghost, cudaStream_t stream)
 {
-  if(!exchanges_ghosts()) return;
+  sync_pending_ = false;
+  if(!exchanges_ghosts()) {
+    return;
+  }
 
-  // syncStream is non-blocking, so order the exchange after all earlier work on G on the device: the
+  // Ensures ncclGroupEnd() always balances ncclGroupStart() if a capture-time checkCuda() unwinds early.
+  struct NcclGroupGuard {
+    bool active = false;
+    void start() {
+      checkCuda(ncclGroupStart());
+      active = true;
+    }
+    void end() {
+      if (!active) return;
+      active = false;
+      checkCuda(ncclGroupEnd());
+    }
+    ~NcclGroupGuard() {
+      if (active) {
+        const ncclResult_t err = ncclGroupEnd();
+        if (err != ncclSuccess) {
+          gx_capture_detail::mark_unwind_nccl_failure(err);
+        }
+      }
+    }
+  };
+
+  // syncStream is non-blocking, so order the exchange after all earlier work on G on `stream`: the
   // ncclSend reads after the last writes, the ncclRecv writes to the ghost planes after earlier reads.
-  // A record on the legacy stream also covers writes on G_stream/f_stream (e.g. NL_apar by R2C), as
-  // those are blocking (cudaStreamDefault) streams and no build uses --default-stream per-thread.
-  cudaEventRecord(exchange_ready, 0);
-  cudaStreamWaitEvent(syncStream, exchange_ready, 0);
+  // When stream == 0, recording on the legacy stream also covers writes on G_stream/f_stream (blocking streams);
+  // when capturing on a non-null stream, recording on `stream` forks syncStream into the CUDA Graph capture, and
+  // wait_sync(stream) joins syncStream back before capture ends.
+  checkCuda(cudaEventRecord(exchange_ready, stream));
+  checkCuda(cudaStreamWaitEvent(syncStream, exchange_ready, 0));
 
   // handle special case of nprocs_m == Nm_glob && m_ghost == 2
   if(grids_->Nm_glob == grids_->nprocs_m && m_ghost == 2) {
@@ -508,75 +547,85 @@ void MomentsG::syncNCCL(bool blocking, int m_ghost)
     // factor of 2 here is for real and imag part of cuComplex
     size_t count = element_count(2, grids_->NakyNakxNz, grids_->Nl);
 
-    ncclGroupStart();
-    // send one to right
-    if(grids_->iproc_m+1 < grids_->nprocs_m) {
-      ncclSend(Gm(0), count, ncclFloat, grids_->procRight(), grids_->ncclComm, syncStream);
-    }
-    // receive from one to left
-    if(grids_->iproc_m-1 >= 0) {
-      ncclRecv(Gm(-1),           count, ncclFloat, grids_->procLeft(), grids_->ncclComm, syncStream);
+    {
+      NcclGroupGuard group;
+      group.start();
+      // send one to right
+      if(grids_->iproc_m+1 < grids_->nprocs_m) {
+        checkCuda(ncclSend(Gm(0), count, ncclFloat, grids_->procRight(), grids_->ncclComm, syncStream));
+      }
+      // receive from one to left
+      if(grids_->iproc_m-1 >= 0) {
+        checkCuda(ncclRecv(Gm(-1),           count, ncclFloat, grids_->procLeft(), grids_->ncclComm, syncStream));
+      }
+
+      // send one to left
+      if(grids_->iproc_m-1 >= 0) {
+        checkCuda(ncclSend(Gm(0),          count, ncclFloat, grids_->procLeft(), grids_->ncclComm, syncStream));
+      }
+      // receive from one to right
+      if(grids_->iproc_m+1 < grids_->nprocs_m) {
+        checkCuda(ncclRecv(Gm(1), count, ncclFloat, grids_->procRight(), grids_->ncclComm, syncStream));
+      }
+      group.end();
     }
 
-    // send one to left
-    if(grids_->iproc_m-1 >= 0) {
-      ncclSend(Gm(0),          count, ncclFloat, grids_->procLeft(), grids_->ncclComm, syncStream);
-    }
-    // receive from one to right
-    if(grids_->iproc_m+1 < grids_->nprocs_m) {
-      ncclRecv(Gm(1), count, ncclFloat, grids_->procRight(), grids_->ncclComm, syncStream);
-    }
-    ncclGroupEnd();
+    {
+      NcclGroupGuard group;
+      group.start();
+      // send two to right
+      if(grids_->iproc_m+2 < grids_->nprocs_m) {
+        checkCuda(ncclSend(Gm(0), count, ncclFloat, grids_->procRight2(), grids_->ncclComm, syncStream));
+      }
+      // receive from two to left
+      if(grids_->iproc_m-2 >= 0) {
+        checkCuda(ncclRecv(Gm(-2),           count, ncclFloat, grids_->procLeft2(), grids_->ncclComm, syncStream));
+      }
 
-    ncclGroupStart();
-    // send two to right
-    if(grids_->iproc_m+2 < grids_->nprocs_m) {
-      ncclSend(Gm(0), count, ncclFloat, grids_->procRight2(), grids_->ncclComm, syncStream);
+      // send two to left
+      if(grids_->iproc_m-2 >= 0) {
+        checkCuda(ncclSend(Gm(0),          count, ncclFloat, grids_->procLeft2(), grids_->ncclComm, syncStream));
+      }
+      // receive from two to right
+      if(grids_->iproc_m+2 < grids_->nprocs_m) {
+        checkCuda(ncclRecv(Gm(2), count, ncclFloat, grids_->procRight2(), grids_->ncclComm, syncStream));
+      }
+      group.end();
     }
-    // receive from two to left
-    if(grids_->iproc_m-2 >= 0) {
-      ncclRecv(Gm(-2),           count, ncclFloat, grids_->procLeft2(), grids_->ncclComm, syncStream);
-    }
-
-    // send two to left
-    if(grids_->iproc_m-2 >= 0) {
-      ncclSend(Gm(0),          count, ncclFloat, grids_->procLeft2(), grids_->ncclComm, syncStream);
-    }
-    // receive from two to right
-    if(grids_->iproc_m+2 < grids_->nprocs_m) {
-      ncclRecv(Gm(2), count, ncclFloat, grids_->procRight2(), grids_->ncclComm, syncStream);
-    }
-    ncclGroupEnd();
     
   } else {
     // since nccl does not support cuComplex directly, we will use float type
     // factor of 2 here is for real and imag part of cuComplex
     size_t count = element_count(2, grids_->NakyNakxNz, grids_->Nl, m_ghost);
 
-    ncclGroupStart();
+    NcclGroupGuard group;
+    group.start();
     // send to right
     if(grids_->iproc_m+1 < grids_->nprocs_m) {
-      ncclSend(Gm(grids_->Nm-m_ghost), count, ncclFloat, grids_->procRight(), grids_->ncclComm, syncStream);
+      checkCuda(ncclSend(Gm(grids_->Nm-m_ghost), count, ncclFloat, grids_->procRight(), grids_->ncclComm, syncStream));
     }
     // receive from left
     if(grids_->iproc_m-1 >= 0) {
-      ncclRecv(Gm(-m_ghost),           count, ncclFloat, grids_->procLeft(), grids_->ncclComm, syncStream);
+      checkCuda(ncclRecv(Gm(-m_ghost),           count, ncclFloat, grids_->procLeft(), grids_->ncclComm, syncStream));
     }
 
     // send to left
     if(grids_->iproc_m-1 >= 0) {
-      ncclSend(Gm(0),          count, ncclFloat, grids_->procLeft(), grids_->ncclComm, syncStream);
+      checkCuda(ncclSend(Gm(0),          count, ncclFloat, grids_->procLeft(), grids_->ncclComm, syncStream));
     }
     // receive from right
     if(grids_->iproc_m+1 < grids_->nprocs_m) {
-      ncclRecv(Gm(grids_->Nm), count, ncclFloat, grids_->procRight(), grids_->ncclComm, syncStream);
+      checkCuda(ncclRecv(Gm(grids_->Nm), count, ncclFloat, grids_->procRight(), grids_->ncclComm, syncStream));
     }
-    ncclGroupEnd();
+    group.end();
   }
-  cudaEventRecord(finished_sync, syncStream);
+  checkCuda(cudaEventRecord(finished_sync, syncStream));
 
   if(blocking) {
-    cudaStreamSynchronize(syncStream);
+    checkCuda(cudaStreamSynchronize(syncStream));
+    sync_pending_ = false;
+  } else {
+    sync_pending_ = true;
   }
 }
 

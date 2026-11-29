@@ -1,4 +1,5 @@
 #include "solver.h"
+#include "step_graph.h"
 #include "hermite_planes_m0.h" // field_solve_writes_apar
 #include "kernel_limits_stop.h"
 #include "element_count.h"
@@ -162,8 +163,9 @@ Solver_GK::~Solver_GK()
 }
 
 void Solver_GK::fieldSolve(MomentsG** G, Fields* fields, cudaStream_t stream)
-// Calculates all the fields, i.e., phi, apar, bpar. The reduction over ranks stays on the legacy default stream
-// (field_solve_capturable() is false there).
+// Calculates all the fields, i.e., phi, apar, bpar. With use_NCCL (nbar in device memory) the multi-rank NCCL
+// collectives run on `stream` so multi-rank steps can be captured as CUDA graphs; with use_NCCL = false the host
+// MPI_Allreduce stays uncaptured (field_solve_capturable() is false).
 {
 
   // phi alone, with its own size: zero() clears count elements, the packed nbar of up to three fields (FS-57)
@@ -203,20 +205,21 @@ void Solver_GK::fieldSolve(MomentsG** G, Fields* fields, cudaStream_t stream)
     if(!nbar_pinned_) {
       // do AllReduce only across procs with m=0
       if(grids_->iproc_m==0) {
-        checkCuda(ncclAllReduce((void*) nbar, (void*) nbar_tmp, count*2, ncclFloat, ncclSum, grids_->ncclComm_m0, 0));
+        checkCuda(ncclAllReduce((void*) nbar, (void*) nbar_tmp, count*2, ncclFloat, ncclSum, grids_->ncclComm_m0, stream));
       }
       // broadcast result to all procs
-      checkCuda(ncclBroadcast((void*) nbar_tmp, (void*) nbar, count*2, ncclFloat, 0, grids_->ncclComm_s, 0));
+      checkCuda(ncclBroadcast((void*) nbar_tmp, (void*) nbar, count*2, ncclFloat, 0, grids_->ncclComm_s, stream));
       // No host wait after the collectives (the reason for every multi-rank field solve): the field kernels below and
-      // every later collective follow them on stream 0 (stream is 0 on more than one rank); the next ghost exchange
-      // starts after MomentsG's exchange_ready event, which sync() records on stream 0 later and then has syncStream
-      // wait for (syncNCCL) or waits for on the host before its host MPI (syncMPI); and nothing on the host reads nbar.
+      // every later collective follow them on `stream`; the next ghost exchange starts after MomentsG's exchange_ready
+      // event, which sync(..., stream) records on `stream` later and then has syncStream wait for (syncNCCL); and
+      // nothing on the host reads nbar.
     } else {
       // use_NCCL = false (FS-27): the sum over all ranks, on the host and in place over pinned nbar. Each rank's nbar
       // holds only the moments it computed above and zero elsewhere, so every rank gets every species' density and
       // currents. The host first waits for the stream that wrote nbar (zero(nbar) and the kernels above); the field
       // kernels below read the sum after the host returns.
       checkCuda(cudaStreamSynchronize(stream));
+      gx_capture_detail::mark_non_replayable();
       MPI_Allreduce(MPI_IN_PLACE, (void*) nbar, static_cast<int>(count*2), MPI_FLOAT, MPI_SUM, pars_->mpcom);
     }
   }
@@ -270,7 +273,7 @@ void Solver_GK::svar (float* f, int N)
 
 bool Solver_GK::field_solve_capturable() const
 {
-  return grids_->nprocs == 1 && !nbar_pinned_;
+  return !nbar_pinned_ && (grids_->nprocs == 1 || grids_->mgpu_graph_enabled);
 }
 
 void Solver_GK::zero (cuComplex* f, cudaStream_t stream)

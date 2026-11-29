@@ -1,4 +1,5 @@
 #include "nonlinear.h"
+#include "step_graph.h"
 #include "get_error.h"
 #include "element_count.h"
 #include "kernel_limits_stop.h"
@@ -274,7 +275,7 @@ void Nonlinear_GK::nlps_stage_end(MomentsG* G, Fields* f, const StepArgSet<rk_ar
 
 bool Nonlinear_GK::nlps_capturable() const
 {
-  if (grids_->nprocs_m > 1) return false;
+  if (grids_->nprocs_m > 1 && !(pars_->use_NCCL && grids_->mgpu_graph_enabled)) return false;
   return fused || (!pars_->nonTwist && !pars_->ExBshear_phase && !pars_->use_fft_callbacks);
 }
 
@@ -333,18 +334,24 @@ void Nonlinear_GK::terms(MomentsG* G, Fields* f, MomentsG* G_res, FusedStore&& f
   // so the caller does not zero it (nlps's contract, nonlinear.h). Ghost planes are not written. On the fused path the
   // store is fused_store's, and a stage store writes no G_res: nlps_add's writes Gnew = c1 G0 + c2 NL; nlps_stage_end's
   // keeps that value in a register and writes the stage end's outputs (FusedNL::StageEnd: out, and R1 in stage 1).
+  const bool em_exchange = pars_->fapar > 0. && G->exchanges_ghosts();
   if (fused) {
     // the A_par term reads G's ghost moments m_lo - 1 and m_up, which the stepper's G->sync() exchanges: wait_sync()'s
     // condition in stream order (NCCL records finished_sync after the exchange; the MPI exchange is blocking and
     // never records it). brackets() makes G_stream wait for it only after the kxstar conversion and the interior
     // moments' x transforms, so the host does not block and the exchange overlaps those and f_stream's J0 transforms
-    const bool exchange = pars_->fapar > 0. && G->exchanges_ghosts();
-    fused->brackets(G->G(), J0phi, J0apar, pars_->kxfac, vts, exchange ? G->finished_sync : nullptr);
+    fused->brackets(G->G(), J0phi, J0apar, pars_->kxfac, vts, em_exchange ? G->finished_sync : nullptr);
     fused_store(*fused);
   } else {
     brackets_real_space(G, G_res);
   }
   join_streams(stream);
+  // On both EM paths (fused: brackets waited on G->finished_sync; real-space: brackets_real_space waited on
+  // G->finished_sync before NL_apar->sync to serialize ncclComm P2P), G->syncStream is now transitively joined
+  // into `stream` via G_stream.
+  if (em_exchange && G->sync_pending() && (grids_->mgpu_overlap_enabled || stream != 0)) {
+    G->mark_sync_joined();
+  }
 }
 
 void Nonlinear_GK::brackets_real_space(MomentsG* G, MomentsG* G_res)
@@ -378,7 +385,7 @@ void Nonlinear_GK::brackets_real_space(MomentsG* G, MomentsG* G_res)
   // dG <- {G_m, J0 chi} and, with A_par, dG_dy <- {G_m, J0 Apar}, both on the l grid (one fused kernel: Laguerre
   // l -> j, the brackets on the j grid, j -> l)
   checkCuda(cudaEventRecord(grad_perp_f_finished, f_stream));
-  cudaStreamWaitEvent(G_stream, grad_perp_f_finished);
+  checkCuda(cudaStreamWaitEvent(G_stream, grad_perp_f_finished, 0));
   // (dJ0apar_dx, dJ0apar_dy are allocated only with A_par: nullptr selects the electrostatic kernel)
   laguerre_bracket(dG, dG_dy, dJ0phi_dx, dJ0phi_dy, dJ0apar_dx, dJ0apar_dy, laguerre->get_toGrid(),
                    laguerre->get_toSpectral(), pars_->kxfac, grids_->Nl, grids_->Nj, grids_->NxNyNz, grids_->Nm, G_stream);
@@ -386,7 +393,13 @@ void Nonlinear_GK::brackets_real_space(MomentsG* G, MomentsG* G_res)
   if (pars_->fapar > 0.) {
     if (pars_->nonTwist || pars_->ExBshear_phase) grad_perp_G -> phase_mult(dG_dy, pars_->nonTwist, pars_->ExBshear_phase, false);
     grad_perp_G->R2C(dG_dy, NL_apar->G(), R2CStore::assign);
-    NL_apar->sync(false, 1); // non-blocking sync, only m+/-1
+    // Serialize NL_apar->sync (m_ghost=1) strictly after G->sync (m_ghost=2) on the shared grids_->ncclComm:
+    // NCCL P2P has no tags, so concurrent ncclSend/ncclRecv on two unordered non-blocking streams can cross-match
+    // mismatched slab counts across ranks and cause illegal memory access (code=700).
+    if (G->sync_pending() && G->exchanges_ghosts() && pars_->use_NCCL) {
+      checkCuda(cudaStreamWaitEvent(G_stream, G->finished_sync, 0));
+    }
+    NL_apar->sync(false, 1, G_stream); // non-blocking sync, only m+/-1, forked from G_stream
   }
 
   if (pars_->nonTwist || pars_->ExBshear_phase) grad_perp_G -> phase_mult(dG, pars_->nonTwist, pars_->ExBshear_phase, false);
@@ -394,7 +407,7 @@ void Nonlinear_GK::brackets_real_space(MomentsG* G, MomentsG* G_res)
 
   // finish Apar NL term after ghost sync completes
   if (pars_->fapar > 0.) {
-    if(NL_apar->exchanges_ghosts()) cudaStreamWaitEvent(G_stream, NL_apar->finished_sync);
+    if (NL_apar->exchanges_ghosts()) NL_apar->wait_sync(G_stream);
 
     // NL_m += -vt*sqrt(m)*{G_{m-1}, J0 Apar} - vt*sqrt(m+1)*{G_{m+1}, J0 Apar}
     // NL_apar(m) == {G_m, J0 Apar}, so
@@ -445,7 +458,8 @@ void Nonlinear_GK::get_max_frequency(Fields *f, double *omega_max)
 
 bool Nonlinear_GK::cfl_capturable() const
 {
-  return grids_->nprocs_m == 1 && !pars_->use_fft_callbacks;
+  if (grids_->nprocs_m > 1 && !(pars_->use_NCCL && grids_->mgpu_graph_enabled)) return false;
+  return !pars_->use_fft_callbacks;
 }
 
 CflMaxima Nonlinear_GK::reduce_cfl_maxima(Fields* f, cudaStream_t stream)
