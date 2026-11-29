@@ -14,6 +14,8 @@
 #include <functional>
 #include <vector>
 
+class ZfftFused;
+
 class GradParallel {
  public:
   GradParallel() {};
@@ -195,6 +197,7 @@ class GradParallelLinked : public GradParallel {
 
   void linkPrint();
   void identity(MomentsG* G); // for testing
+  const ZfftFused* zfft_fused() const { return zfft_fused_; }
 
  private:
   Parameters * pars_;
@@ -210,8 +213,11 @@ class GradParallelLinked : public GradParallel {
   // legacy default stream (0), with which they synchronise implicitly (stream contract above)
   void fork_classes(cudaStream_t main_stream);
   void join_classes(cudaStream_t main_stream);
+  void fork_class_list(const std::vector<int>& classes, cudaStream_t main_stream);
+  void join_class_list(const std::vector<int>& classes, cudaStream_t main_stream);
   cudaEvent_t main_ready_;  // fork_classes' record on main_stream
   cudaEvent_t class_done_;  // join_classes' record on each class stream in turn (each waited on before the next)
+  ZfftFused* zfft_fused_ = nullptr; // fused on-chip SMEM z-FFT engine (KZ-06), nullptr when disabled
 
   int nClasses;
   int * nLinks  ;
