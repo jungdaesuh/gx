@@ -65,8 +65,10 @@ LDFLAGS = -dlink
 
 ifeq ($(debug),on)
   NVCCFLAGS += -g -G
+  CFLAGS += -g
 else
   NVCCFLAGS += -O3
+  CFLAGS += -O3
 endif
 
 GS2_PATH = /global/homes/n/nmandell/gs2
