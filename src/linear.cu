@@ -226,6 +226,41 @@ Linear_GK::Linear_GK(Parameters* pars, Grids* grids, Geometry* geo, PhaseCursor*
            shape.i_share, shape.block_y, shape.block_z, shape.grid_x, sharedSize/1024., shape.blocks_per_sm,
            rhs_linear_use_occ4_ ? " (occ4)" : "");
 
+  // Launch shape for the fused rhs_linear + hyperdiff specialization (used when hyperdiffusion follows rhs_linear
+  // with no intervening write to GRhs).
+  if (pars_->hyper) {
+    cudaFuncAttributes hyper_attr, hyper_occ4_attr;
+    checkCuda( cudaFuncGetAttributes(&hyper_attr, reinterpret_cast<const void*>(rhs_linear_hyper)) );
+    checkCuda( cudaFuncGetAttributes(&hyper_occ4_attr, reinterpret_cast<const void*>(rhs_linear_occ4_hyper)) );
+    const RhsLinearLimits lim_h = {prop.multiProcessorCount, prop.warpSize, prop.maxThreadsPerMultiProcessor,
+      prop.maxBlocksPerMultiProcessor, prop.regsPerMultiprocessor, prop.sharedMemPerMultiprocessor,
+      prop.sharedMemPerBlockOptin, prop.reservedSharedMemPerBlock, hyper_attr.numRegs, hyper_attr.maxThreadsPerBlock};
+    const RhsLinearLimits lim_h_occ4 = {prop.multiProcessorCount, prop.warpSize, prop.maxThreadsPerMultiProcessor,
+      prop.maxBlocksPerMultiProcessor, prop.regsPerMultiprocessor, prop.sharedMemPerMultiprocessor,
+      prop.sharedMemPerBlockOptin, prop.reservedSharedMemPerBlock, hyper_occ4_attr.numRegs,
+      hyper_occ4_attr.maxThreadsPerBlock};
+    const RhsLinearDispatch h_dispatch = choose_rhs_linear_dispatch(lim_h, lim_h_occ4, problem, pars_->i_share);
+    const RhsLinearShape h_shape = h_dispatch.shape;
+    if (h_shape.i_share == 0) {
+      printf("Error: no launch shape of the fused hyperdiff linear kernel keeps a block resident on this GPU.\n");
+      exit(1);
+    }
+    rhs_linear_hyper_use_occ4_ = h_dispatch.use_occ4;
+    dimBlock_hyper = dim3(h_shape.i_share, h_shape.block_y, h_shape.block_z);
+    dimGrid_hyper  = dim3(h_shape.grid_x, 1, 1);
+    check_launch_grid(dimGrid_hyper, "Linear_GK dimGrid_hyper (linear.cu): rhs_linear_hyper", pars_->iproc, pars_->mpcom);
+    sharedSize_hyper = h_shape.shared_bytes;
+#ifdef __CUDACC__
+    if (rhs_linear_hyper_use_occ4_) {
+      checkCuda( cudaFuncSetAttribute(rhs_linear_occ4_hyper, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      std::max(hyper_occ4_attr.maxDynamicSharedSizeBytes, static_cast<int>(sharedSize_hyper))) );
+    } else {
+      checkCuda( cudaFuncSetAttribute(rhs_linear_hyper, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      std::max(hyper_attr.maxDynamicSharedSizeBytes, static_cast<int>(sharedSize_hyper))) );
+    }
+#endif
+  }
+
   // launch shape of streaming_rhs: (ky, kx) on threads x and y, its grid-stride loop over (z, l) split over z
   const KxKyStrideShape s_shape = choose_kxky_stride_shape(
     {prop.multiProcessorCount, prop.warpSize, prop.maxThreadsDim[2], MAX_BLOCK_DIM_YZ},
@@ -367,8 +402,33 @@ void Linear_GK::rhs(MomentsG* G, Fields* f, MomentsG* GRhs, StepArg<double> dt, 
   const bool has_main_ion = pars_->main_ion >= 0;
   const specie& sp_i = pars_->species_h[has_main_ion ? pars_->main_ion : 0];
 
+  // Fuse k-space hyperdiffusion directly into the end of rhs_linear (bit-for-bit identical order) whenever nothing
+  // writes GRhs between rhs_linear and the trailing hyperdiff pass: no HB_hyper, no closures (which also rules out
+  // kz_after_closure), no hypercollisions_const, no chain_tail (which already fuses hyperdiff), and no local abs_dz.
+  const bool chain_tail = (linked_par || ntft_par) && !kz_species;
+  const bool hyper_kz = pars_->hypercollisions_kz && !kz_species;
+  const bool fuse_hyper = pars_->hyper && !pars_->HB_hyper && pars_->closure_model_opt == Closure::none
+                          && !pars_->hypercollisions_const && !chain_tail && !hyper_kz;
+
   // calculate most of the RHS
-  if (rhs_linear_use_occ4_) {
+  if (fuse_hyper) {
+    const float nu_hyper = static_cast<float>(pars_->p_hyper);
+    if (rhs_linear_hyper_use_occ4_) {
+      rhs_linear_occ4_hyper<<<dimGrid_hyper, dimBlock_hyper, sharedSize_hyper, stream>>>
+          (G->G(), f->phi, f->apar, f->bpar, upar_bar, uperp_bar, t_bar,
+           geo_->kperp2, geo_->cv_d, geo_->gb_d, geo_->bmag, geo_->bgrad,
+           grids_->ky, *(G->species), sp_i, has_main_ion, GRhs->G(), pars_->ei_colls,
+           pars_->rhoc, pars_->g_pvg(), geo_->RBzeta, geo_->qsf,
+           grids_->kx, nu_hyper, pars_->D_hyper);
+    } else {
+      rhs_linear_hyper<<<dimGrid_hyper, dimBlock_hyper, sharedSize_hyper, stream>>>
+          (G->G(), f->phi, f->apar, f->bpar, upar_bar, uperp_bar, t_bar,
+           geo_->kperp2, geo_->cv_d, geo_->gb_d, geo_->bmag, geo_->bgrad,
+           grids_->ky, *(G->species), sp_i, has_main_ion, GRhs->G(), pars_->ei_colls,
+           pars_->rhoc, pars_->g_pvg(), geo_->RBzeta, geo_->qsf,
+           grids_->kx, nu_hyper, pars_->D_hyper);
+    }
+  } else if (rhs_linear_use_occ4_) {
     rhs_linear_occ4<<<dimGrid, dimBlock, sharedSize, stream>>>
         (G->G(), f->phi, f->apar, f->bpar, upar_bar, uperp_bar, t_bar,
          geo_->kperp2, geo_->cv_d, geo_->gb_d, geo_->bmag, geo_->bgrad,
@@ -423,13 +483,8 @@ void Linear_GK::rhs(MomentsG* G, Fields* f, MomentsG* GRhs, StepArg<double> dt, 
   // order B: the k_z operator after the closure, added to GRhs
   if (kz_after_closure) kz_parallel_terms(true);
 
-  // the dissipation tail in one pass over GRhs, with the chains (linked or NTFT) for a species not on the k_z operator
-  // (tail_grid is built for every rank that has one: ParallelFlows::tail)
-  const bool chain_tail = (linked_par || ntft_par) && !kz_species;
-
   // hypercollisions with coefficient propto kz (for a species that takes the k_z operator: in it, above). With
   // chain_tail, |d/dz| of the source stays in the chains, and the dissipation tail adds it to GRhs.
-  const bool hyper_kz = pars_->hypercollisions_kz && !kz_species;
   if(hyper_kz) {
     float p = (float) pars_->p_hyper_m;
     float nu_hyp_m = nu_hyper_kz(G->species->vt);
@@ -474,9 +529,9 @@ void Linear_GK::rhs(MomentsG* G, Fields* f, MomentsG* GRhs, StepArg<double> dt, 
     }
   } else {
     // a species on the k_z operator (its |d/dz| and end damping are in parallel_terms, above) or the local limit (no
-    // chains, no end damping): hyper in k-space
-    if(pars_->hyper) hyperdiff <<<dimGridh,dimBlockh,0,stream>>>(G->G(), grids_->kx, grids_->ky,
-                                                                 pars_->p_hyper, pars_->D_hyper, GRhs->G());
+    // chains, no end damping): hyper in k-space (already fused into rhs_linear when fuse_hyper is true)
+    if(pars_->hyper && !fuse_hyper) hyperdiff <<<dimGridh,dimBlockh,0,stream>>>(G->G(), grids_->kx, grids_->ky,
+                                                                                pars_->p_hyper, pars_->D_hyper, GRhs->G());
 
     if(pars_->hyperz) grad_par->hyperz(G, GRhs, pars_->nu_hyper_z, true);
   }

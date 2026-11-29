@@ -3717,7 +3717,7 @@ __global__ void __launch_bounds__(256) streaming_rhs_linked(const cuComplex* __r
 //   rhs_linear_occ4: __launch_bounds__(256, 4), 2 elements in flight -> 64 registers (32 warps/SM on multi-wave
 //                    nonlinear grids; B5 part 2 measured -8.4% on cyc and -12.3% on w7x on A100).
 # define S_H(L, M) s_h[sidxyz + (sDimx)*(L) + (sDimx)*(sDimy)*(M)]
-template <int ElementsInFlight, bool LazyBars>
+template <int ElementsInFlight, bool LazyBars, bool FuseHyper>
 __device__ __forceinline__ void rhs_linear_body(const cuComplex* __restrict__ g,
                                                 const cuComplex* __restrict__ phi,
                                                 const cuComplex* __restrict__ apar,
@@ -3739,7 +3739,10 @@ __device__ __forceinline__ void rhs_linear_body(const cuComplex* __restrict__ g,
                                                 float rhoc,
                                                 float g_pvg,
                                                 float RBzeta,
-                                                float qsf)
+                                                float qsf,
+                                                const float* __restrict__ kx,
+                                                float nu_hyper,
+                                                float D_hyper)
 {
   extern __shared__ cuComplex s_h[]; // aliased below by macro S_H, defined above
   
@@ -3857,6 +3860,11 @@ __device__ __forceinline__ void rhs_linear_body(const cuComplex* __restrict__ g,
     }
      
     __syncthreads();
+
+    float Dfac = 0.f;
+    if constexpr (FuseHyper) {
+      Dfac = hyperdiff_coefficient(kx, ky, idx, idy, nu_hyper, D_hyper);
+    }
     
     // stencil (on non-ghost cells): this thread's elements (l, m) = (threadIdx.y + i blockDim.y,
     // m_lo + threadIdx.z + j blockDim.z), l fastest, are computed one at a time in that order, while the rhs loads of
@@ -3955,6 +3963,11 @@ __device__ __forceinline__ void rhs_linear_body(const cuComplex* __restrict__ g,
 	  if (m==1) rhs[globalIdx] = rhs[globalIdx] - iky_P * ( Jw.J * phi_ + Jw.JB() / zt_ * (LazyBars ? bpar[idxyz] : bpar_) );
 	  if (m==2) rhs[globalIdx] = rhs[globalIdx] + iky_P * sqrtf(2.f) * vt_ * Jw.J * apar_;
 	}
+	if constexpr (FuseHyper) {
+	  // For m >= 2, S_H(sl, sm) holds unmodified g[globalIdx] from the tile fill (only m == 0, 1 add field terms).
+	  const cuComplex g_val = (m <= 1) ? g[globalIdx] : S_H(sl, sm);
+	  rhs[globalIdx] = rhs[globalIdx] - Dfac * g_val;
+	}
       l += blockDim.y;
       if (l >= nl) { l = threadIdx.y; m += blockDim.z; }
     }
@@ -3984,9 +3997,9 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
                            float RBzeta,
                            float qsf)
 {
-  rhs_linear_body<rhs_linear_elements_in_flight, false>(g, phi, apar, bpar, upar_bar, uperp_bar, t_bar, kperp2, cv_d,
-                                                        gb_d, bmag, bgrad, ky, sp, sp_i, has_main_ion, rhs, ei_colls,
-                                                        rhoc, g_pvg, RBzeta, qsf);
+  rhs_linear_body<rhs_linear_elements_in_flight, false, false>(g, phi, apar, bpar, upar_bar, uperp_bar, t_bar, kperp2,
+                                                               cv_d, gb_d, bmag, bgrad, ky, sp, sp_i, has_main_ion, rhs,
+                                                               ei_colls, rhoc, g_pvg, RBzeta, qsf, nullptr, 0.f, 0.f);
 }
 
 __global__ void __launch_bounds__(256, 4) rhs_linear_occ4(const cuComplex* __restrict__ g,
@@ -4012,9 +4025,74 @@ __global__ void __launch_bounds__(256, 4) rhs_linear_occ4(const cuComplex* __res
                                 float RBzeta,
                                 float qsf)
 {
-  rhs_linear_body<rhs_linear_occ4_elements_in_flight, true>(g, phi, apar, bpar, upar_bar, uperp_bar, t_bar, kperp2,
-                                                            cv_d, gb_d, bmag, bgrad, ky, sp, sp_i, has_main_ion, rhs,
-                                                            ei_colls, rhoc, g_pvg, RBzeta, qsf);
+  rhs_linear_body<rhs_linear_occ4_elements_in_flight, true, false>(g, phi, apar, bpar, upar_bar, uperp_bar, t_bar,
+                                                                   kperp2, cv_d, gb_d, bmag, bgrad, ky, sp, sp_i,
+                                                                   has_main_ion, rhs, ei_colls, rhoc, g_pvg, RBzeta,
+                                                                   qsf, nullptr, 0.f, 0.f);
+}
+
+__global__ void __launch_bounds__(256, 3) rhs_linear_hyper(const cuComplex* __restrict__ g,
+                                 const cuComplex* __restrict__ phi,
+                                 const cuComplex* __restrict__ apar,
+                                 const cuComplex* __restrict__ bpar,
+                                 const cuComplex* __restrict__ upar_bar,
+                                 const cuComplex* __restrict__ uperp_bar,
+                                 const cuComplex* __restrict__ t_bar,
+                                 const float* __restrict__ kperp2,
+                                 const float* __restrict__ cv_d,
+                                 const float* __restrict__ gb_d,
+                                 const float* __restrict__ bmag,
+                                 const float* __restrict__ bgrad,
+                                 const float* __restrict__ ky,
+                                 const specie sp,
+                                 const specie sp_i,
+                                 const bool has_main_ion,
+                                 cuComplex* __restrict__ rhs,
+                                 bool ei_colls,
+                                 float rhoc,
+                                 float g_pvg,
+                                 float RBzeta,
+                                 float qsf,
+                                 const float* __restrict__ kx,
+                                 float nu_hyper,
+                                 float D_hyper)
+{
+  rhs_linear_body<rhs_linear_elements_in_flight, false, true>(g, phi, apar, bpar, upar_bar, uperp_bar, t_bar, kperp2,
+                                                              cv_d, gb_d, bmag, bgrad, ky, sp, sp_i, has_main_ion, rhs,
+                                                              ei_colls, rhoc, g_pvg, RBzeta, qsf, kx, nu_hyper,
+                                                              D_hyper);
+}
+
+__global__ void __launch_bounds__(256, 4) rhs_linear_occ4_hyper(const cuComplex* __restrict__ g,
+                                      const cuComplex* __restrict__ phi,
+                                      const cuComplex* __restrict__ apar,
+                                      const cuComplex* __restrict__ bpar,
+                                      const cuComplex* __restrict__ upar_bar,
+                                      const cuComplex* __restrict__ uperp_bar,
+                                      const cuComplex* __restrict__ t_bar,
+                                      const float* __restrict__ kperp2,
+                                      const float* __restrict__ cv_d,
+                                      const float* __restrict__ gb_d,
+                                      const float* __restrict__ bmag,
+                                      const float* __restrict__ bgrad,
+                                      const float* __restrict__ ky,
+                                      const specie sp,
+                                      const specie sp_i,
+                                      const bool has_main_ion,
+                                      cuComplex* __restrict__ rhs,
+                                      bool ei_colls,
+                                      float rhoc,
+                                      float g_pvg,
+                                      float RBzeta,
+                                      float qsf,
+                                      const float* __restrict__ kx,
+                                      float nu_hyper,
+                                      float D_hyper)
+{
+  rhs_linear_body<rhs_linear_occ4_elements_in_flight, true, true>(g, phi, apar, bpar, upar_bar, uperp_bar, t_bar,
+                                                                  kperp2, cv_d, gb_d, bmag, bgrad, ky, sp, sp_i,
+                                                                  has_main_ion, rhs, ei_colls, rhoc, g_pvg, RBzeta, qsf,
+                                                                  kx, nu_hyper, D_hyper);
 }
 
 __global__ void rhs_linear_krehm(const cuComplex* g,

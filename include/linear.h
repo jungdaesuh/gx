@@ -64,9 +64,12 @@ public:
   //  int zderiv(MomentsG *G);
 
   dim3 dimGrid, dimBlock, dG, dB, dGs, dBs, dimGridh, dimBlockh, dB_all, dG_all;
+  dim3 dimGrid_hyper, dimBlock_hyper;
   dim3 dGs_l, dBs_l, dGh_l, dBh_l; // with GradParallelLinked: streaming_rhs_linked, hypercollisions_kz_linked
   size_t sharedSize;
+  size_t sharedSize_hyper = 0;
   bool rhs_linear_use_occ4_ = false;
+  bool rhs_linear_hyper_use_occ4_ = false;
   
  private:
   bool ks;
