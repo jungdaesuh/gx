@@ -17,16 +17,21 @@
 
 using namespace std;
 
+struct EigensolverReport;
+
 class Diagnostics {
  public:
   virtual ~Diagnostics() {};
   virtual bool loop(MomentsG** G, Fields* fields, double dt, int counter, double time) = 0 ;
+  virtual void write_eigenvalues(MomentsG** G, Fields* fields, const EigensolverReport& report, double time) {}
   virtual void finish(MomentsG** G, Fields* fields, double time) = 0;  
   void restart_write(MomentsG** G, double *time);
+  bool restart_write_partial(MomentsG** G, double *time);
   void restart_check_writable();
   bool checkstop();
 
  protected:
+  void restart_write_to(MomentsG** G, double *time, const std::string& raw_target, bool use_exclusive_temp = false);
   Parameters   * pars_         ;
   Grids        * grids_        ;
   char stopfilename_[2000];
@@ -45,6 +50,7 @@ class Diagnostics_GK : public Diagnostics {
   ~Diagnostics_GK();
 
   bool loop(MomentsG** G, Fields* fields, double dt, int counter, double time) ;
+  void write_eigenvalues(MomentsG** G, Fields* fields, const EigensolverReport& report, double time) override;
   void finish(MomentsG** G, Fields* fields, double time);  
 
 private:
@@ -53,6 +59,13 @@ private:
   cuComplex * tmpC;
   float * tmpG;
   bool scratch_owned_ = false;
+  int eig_status_varid_ = -1;
+  int eig_conv_varid_ = -1;
+  int eig_roundoff_varid_ = -1;
+  int eig_prop_conv_varid_ = -1;
+  int eig_abs_res_varid_ = -1;
+  int eig_rel_res_varid_ = -1;
+  int eig_ritz_res_varid_ = -1;
   Geometry     * geo_          ;
   GradPerp     * grad_perp     ; 
   GradParallel * grad_par      ;

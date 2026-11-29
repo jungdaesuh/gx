@@ -94,6 +94,9 @@ GTEST_HEADERS = $(GTEST_DIR)/include/gtest/*.h \
 
 GX_HEADERS = $(wildcard $(GX_DIR)/include/*.h $(GX_DIR)/include/*.cuh)
 
+CPU_TESTS += test_eigensolver_host
+STANDALONE_TESTS += test_eigensolver
+
 VPATH=.:src
 
 # House-keeping build targets.
@@ -269,6 +272,16 @@ test_guards_host: src/test_guards_host.cpp src/guards_fs69b_grid.h $(GX_DIR)/inc
 # bit for bit (B2). -ffp-contract=off: the host path must not contract the multiplies it emulates.
 test_rk_stage_arith: src/test_rk_stage_arith.cpp $(GX_DIR)/include/rk_stage_arith.h
 	$(CXX) -std=c++17 -O2 -ffp-contract=off -Wall -Wextra -I $(GX_DIR)/include -o $@ $<
+
+# Host-only ASan+UBSan test of Krylov-Schur / complex Schur algebra and the exact 3x3 electrostatic slab benchmark
+test_eigensolver_host: src/test_eigensolver_host.cpp $(GX_DIR)/include/eigensolver_core.h
+	$(CXX) -std=c++17 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I $(GX_DIR)/include -o $@ $<
+
+# Standalone GPU test for LinearEigensolver (3x3 uniform ES slab batched per ky + linear s-alpha ITG vs RK4)
+obj/test_eigensolver.o: src/test_eigensolver.cu $(GX_HEADERS)
+	$(NVCC) -c -o $@ $< -I $(GX_DIR)/include $(HIP_CFLAGS) $(CFLAGS) $(NVCCFLAGS) $(GTEST_FLAGS)
+test_eigensolver: obj/test_eigensolver.o obj/gtest.a $(GX_LIB)
+	$(NVCC) $(HIP_LINK_FLAGS) -o $@ $^ $(HIP_CFLAGS) $(CFLAGS) $(NVCCFLAGS) $(LDFLAGS)
 
 # Host-runnable M3 scratch-sharing contract test (links shared cudart on CUDA and preserves --hip-link/-fgpu-rdc on HIP
 # so runtime entry points are interposed and the real production RungeKutta3/RungeKutta4/MomentsG constructors and

@@ -1,4 +1,5 @@
 #include "diagnostics.h"
+#include "eigensolver.h"
 #include "netcdf.h"
 #include <sys/stat.h>
 #include <cerrno>
@@ -6,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <unistd.h>
 #include <vector>
 #include <linux/capability.h>
@@ -44,7 +46,8 @@ void Diagnostics_GK::reserve_scratch(const Parameters* pars, const Grids* grids,
 Diagnostics_GK::Diagnostics_GK(Parameters* pars, Grids* grids, Geometry* geo, Linear* linear, Nonlinear* nonlinear,
                                PhaseCursor* scratch) :
   tmpf(nullptr), tmpC(nullptr), tmpG(nullptr), scratch_owned_(scratch != nullptr),
-  geo_(geo), fields_old(nullptr), G_old(nullptr), ncdf_(nullptr), ncdf_big_(nullptr), linear_(linear), nonlinear_(nonlinear)
+  geo_(geo), fields_old(nullptr), G_old(nullptr), ncdf_(nullptr), ncdf_big_(nullptr), linear_(linear), nonlinear_(nonlinear),
+  growthRateDiagnostic(nullptr), fieldsDiagnostic(nullptr), fieldsXYDiagnostic(nullptr)
 {
   pars_ = pars;
   grids_ = grids;
@@ -67,8 +70,9 @@ Diagnostics_GK::Diagnostics_GK(Parameters* pars, Grids* grids, Geometry* geo, Li
     tmpC = alloc_scratch_or_device<cuComplex>(scratch, sc.tmpf_elems);
   }
 
-  // The previous-write state G_old is read only by TurbulentHeatingDiagnostic (m = 0, 1 on m_lo == 0), which exists only with write_fluxes.
-  if(pars_->write_fluxes) {
+  // The previous-write state G_old is read only by TurbulentHeatingDiagnostic (m = 0, 1 on m_lo == 0),
+  // which exists only with write_fluxes on time-marching runs (suppressed in single-snapshot eigensolver mode).
+  if(pars_->write_fluxes && pars_->scheme_opt != Tmethod::eigensolver) {
     G_old = std::make_unique<GOldMoments>(grids_);
   }
 
@@ -100,13 +104,39 @@ Diagnostics_GK::Diagnostics_GK(Parameters* pars, Grids* grids, Geometry* geo, Li
     spectraDiagnosticList.push_back(std::make_unique<ParticleFluxESDiagnostic>(pars_, grids_, geo_, ncdf_, allSpectra_));
     spectraDiagnosticList.push_back(std::make_unique<ParticleFluxAparDiagnostic>(pars_, grids_, geo_, ncdf_, allSpectra_));
     spectraDiagnosticList.push_back(std::make_unique<ParticleFluxBparDiagnostic>(pars_, grids_, geo_, ncdf_, allSpectra_));
-    spectraDiagnosticList.push_back(std::make_unique<TurbulentHeatingDiagnostic>(pars_, grids_, geo_, linear_, ncdf_, allSpectra_));
+    // TurbulentHeatingDiagnostic computes a finite-difference time derivative against G_old/fields_old,
+    // which is undefined for a single-snapshot eigensolver output.
+    if (pars_->scheme_opt != Tmethod::eigensolver) {
+      spectraDiagnosticList.push_back(std::make_unique<TurbulentHeatingDiagnostic>(pars_, grids_, geo_, linear_, ncdf_, allSpectra_));
+    }
 
   }
   
-  // initialize growth rate diagnostic
-  if(pars_->write_omega) {
+  // initialize growth rate diagnostic (always enabled in eigensolver mode so omega_kxkyt is populated)
+  if(pars_->write_omega || pars_->scheme_opt == Tmethod::eigensolver) {
     growthRateDiagnostic = new GrowthRateDiagnostic(pars_, grids_, ncdf_);
+  }
+
+  // Eigensolver-only per-ky status and direct residual arrays (never defined for default time-marching runs).
+  // Use inq-or-def so resuming with restart=true, append_on_restart=true reuses existing variables cleanly.
+  if(pars_->scheme_opt == Tmethod::eigensolver) {
+    const int diag_grp = ncdf_->nc_diagnostics->diagnostics_id;
+    const int ky_dim = ncdf_->nc_dims->ky;
+    auto def_or_inq_eig_var = [&](const char* name, nc_type xtype, int* varid) {
+      int rc = nc_inq_varid(diag_grp, name, varid);
+      if (rc == NC_ENOTVAR) {
+        rc = nc_def_var(diag_grp, name, xtype, 1, &ky_dim, varid);
+      }
+      if (rc) ERR(rc);
+      if ((rc = gx_set_collective(ncdf_->parallel, diag_grp, *varid))) ERR(rc);
+    };
+    def_or_inq_eig_var("eig_status",           NC_INT,   &eig_status_varid_);
+    def_or_inq_eig_var("eig_converged",        NC_INT,   &eig_conv_varid_);
+    def_or_inq_eig_var("eig_roundoff_limited", NC_INT,   &eig_roundoff_varid_);
+    def_or_inq_eig_var("eig_prop_converged",   NC_INT,   &eig_prop_conv_varid_);
+    def_or_inq_eig_var("eig_abs_res",          NC_FLOAT, &eig_abs_res_varid_);
+    def_or_inq_eig_var("eig_rel_res",          NC_FLOAT, &eig_rel_res_varid_);
+    def_or_inq_eig_var("eig_ritz_res",         NC_FLOAT, &eig_ritz_res_varid_);
   }
 
   // initialize fields diagnostics
@@ -139,7 +169,7 @@ Diagnostics_GK::Diagnostics_GK(Parameters* pars, Grids* grids, Geometry* geo, Li
 
 Diagnostics_GK::~Diagnostics_GK()
 {
-  if(pars_->write_omega) {
+  if(growthRateDiagnostic) {
     delete growthRateDiagnostic;
   }
   if(pars_->write_free_energy || pars_->write_fluxes) {
@@ -223,6 +253,72 @@ bool Diagnostics_GK::loop(MomentsG** G, Fields* fields, double dt, int counter, 
   // check to see if we should stop simulation
   stop = checkstop();
   return stop;
+}
+
+void Diagnostics_GK::write_eigenvalues(MomentsG** G, Fields* fields, const EigensolverReport& report, double time)
+{
+  if (scratch_owned_) {
+    const DiagnosticsScratchCounts sc = diagnostics_scratch_counts(pars_, grids_);
+    checkCuda(cudaMemsetAsync(tmpf, 0, sizeof(float) * sc.tmpf_elems, 0));
+  }
+  for (auto& diagnostic : spectraDiagnosticList) {
+    diagnostic->calculate_and_write(G, fields, tmpG, tmpf);
+  }
+
+  const int Naky = grids_->Naky;
+  std::vector<cuComplex> omega_ky(static_cast<size_t>(Naky), make_cuComplex(0.0f, 0.0f));
+  std::vector<int> status_ky(static_cast<size_t>(Naky), static_cast<int>(gx_eig::EigenModeStatus::INACTIVE));
+  std::vector<int> conv_ky(static_cast<size_t>(Naky), 0);
+  std::vector<int> roundoff_ky(static_cast<size_t>(Naky), 0);
+  std::vector<int> prop_conv_ky(static_cast<size_t>(Naky), 0);
+  std::vector<float> abs_res_ky(static_cast<size_t>(Naky), 0.0f);
+  std::vector<float> rel_res_ky(static_cast<size_t>(Naky), 0.0f);
+  std::vector<float> ritz_res_ky(static_cast<size_t>(Naky), 0.0f);
+  for (int iky = 0; iky < Naky && iky < static_cast<int>(report.modes.size()); ++iky) {
+    const auto& m = report.modes[iky];
+    status_ky[iky] = static_cast<int>(m.status);
+    if (m.active) {
+      omega_ky[iky] = make_cuComplex(static_cast<float>(m.omega), static_cast<float>(m.gamma));
+      conv_ky[iky] = m.converged ? 1 : 0;
+      roundoff_ky[iky] = m.roundoff_limited ? 1 : 0;
+      prop_conv_ky[iky] = m.prop_converged ? 1 : 0;
+      abs_res_ky[iky] = static_cast<float>(m.abs_residual);
+      rel_res_ky[iky] = static_cast<float>(m.rel_residual);
+      ritz_res_ky[iky] = static_cast<float>(m.ritz_residual);
+    }
+  }
+  if (growthRateDiagnostic) {
+    growthRateDiagnostic->write_direct(omega_ky.data());
+  }
+  if (eig_status_varid_ >= 0) {
+    int retval;
+    const int diag_grp = ncdf_->nc_diagnostics->diagnostics_id;
+    const size_t start = 0;
+    const size_t count = static_cast<size_t>(Naky);
+    if (retval = nc_put_vara(diag_grp, eig_status_varid_,    &start, &count, status_ky.data()))    ERR(retval);
+    if (retval = nc_put_vara(diag_grp, eig_conv_varid_,      &start, &count, conv_ky.data()))      ERR(retval);
+    if (retval = nc_put_vara(diag_grp, eig_roundoff_varid_,  &start, &count, roundoff_ky.data()))  ERR(retval);
+    if (retval = nc_put_vara(diag_grp, eig_prop_conv_varid_, &start, &count, prop_conv_ky.data())) ERR(retval);
+    if (retval = nc_put_vara(diag_grp, eig_abs_res_varid_,   &start, &count, abs_res_ky.data()))   ERR(retval);
+    if (retval = nc_put_vara(diag_grp, eig_rel_res_varid_,   &start, &count, rel_res_ky.data()))   ERR(retval);
+    if (retval = nc_put_vara(diag_grp, eig_ritz_res_varid_,  &start, &count, ritz_res_ky.data()))  ERR(retval);
+  }
+
+  ncdf_->nc_grids->write_time(time);
+  ncdf_->sync();
+  if (grids_->iproc_m == 0) printf("\n");
+  fflush(NULL);
+
+  if (pars_->write_moms || pars_->write_fields) {
+    if (pars_->write_fields) {
+      fieldsDiagnostic->calculate_and_write(fields);
+    }
+    for (auto& diagnostic : momentsDiagnosticList) {
+      diagnostic->calculate_and_write(G, fields, tmpC);
+    }
+    ncdf_big_->nc_grids->write_time(time);
+    ncdf_big_->sync();
+  }
 }
 
 void Diagnostics_GK::finish(MomentsG** G, Fields* fields, double time)
@@ -475,15 +571,110 @@ void Diagnostics::restart_check_writable()
 
 void Diagnostics::restart_write(MomentsG** G, double *time)
 {
+  restart_write_to(G, time, pars_->restart_to_file, false);
+}
+
+namespace {
+bool restart_paths_alias(const std::string& raw_a, const std::string& raw_b)
+{
+  if (raw_a.empty() || raw_b.empty()) return false;
+  if (raw_a == raw_b) return true;
+  const std::string tgt_a = checkpoint_target(raw_a);
+  const std::string tgt_b = checkpoint_target(raw_b);
+  if (tgt_a == tgt_b || raw_a == tgt_b || tgt_a == raw_b) return true;
+
+  std::error_code ec1, ec2;
+  const auto ca = std::filesystem::weakly_canonical(std::filesystem::path(tgt_a), ec1);
+  const auto cb = std::filesystem::weakly_canonical(std::filesystem::path(tgt_b), ec2);
+  if (!ec1 && !ec2 && ca == cb) return true;
+
+  const auto rca = std::filesystem::weakly_canonical(std::filesystem::path(raw_a), ec1);
+  const auto rcb = std::filesystem::weakly_canonical(std::filesystem::path(raw_b), ec2);
+  if (!ec1 && !ec2 && rca == rcb) return true;
+
+  struct stat sa, sb, lsa, lsb;
+  const bool has_sa = (stat(raw_a.c_str(), &sa) == 0);
+  const bool has_sb = (stat(raw_b.c_str(), &sb) == 0);
+  const bool has_lsa = (lstat(raw_a.c_str(), &lsa) == 0);
+  const bool has_lsb = (lstat(raw_b.c_str(), &lsb) == 0);
+  if (has_sa && has_sb && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino) return true;
+  if (has_lsa && has_lsb && lsa.st_dev == lsb.st_dev && lsa.st_ino == lsb.st_ino) return true;
+  if (has_sa && has_lsb && sa.st_dev == lsb.st_dev && sa.st_ino == lsb.st_ino) return true;
+  if (has_lsa && has_sb && lsa.st_dev == sb.st_dev && lsa.st_ino == sb.st_ino) return true;
+  return false;
+}
+} // namespace
+
+bool Diagnostics::restart_write_partial(MomentsG** G, double *time)
+{
+  const std::string partial_raw = std::string(pars_->run_name) + ".partial.restart.nc";
+  int alias_flag = 0;
+  if (pars_->iproc == 0) {
+    if (restart_paths_alias(partial_raw, pars_->restart_to_file)) {
+      printf("Error: partial restart destination %s aliases ordinary checkpoint %s; "
+             "refusing to overwrite ordinary checkpoint.\n",
+             partial_raw.c_str(), pars_->restart_to_file.c_str());
+      fflush(stdout);
+      alias_flag = 1;
+    } else if (pars_->restart && !pars_->restart_from_file.empty() &&
+               restart_paths_alias(partial_raw, pars_->restart_from_file)) {
+      printf("Error: partial restart destination %s aliases active restart input %s; "
+             "refusing to overwrite active restart input.\n",
+             partial_raw.c_str(), pars_->restart_from_file.c_str());
+      fflush(stdout);
+      alias_flag = 1;
+    } else {
+      struct stat lst;
+      if (lstat(partial_raw.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) {
+        printf("Error: partial restart destination %s is an existing symlink; "
+               "refusing to follow or replace symlink.\n",
+               partial_raw.c_str());
+        fflush(stdout);
+        alias_flag = 1;
+      }
+    }
+  }
+  MPI_Bcast(&alias_flag, 1, MPI_INT, 0, pars_->mpcom);
+  if (alias_flag != 0) return false;
+  restart_write_to(G, time, partial_raw, /*use_exclusive_temp=*/true);
+  return true;
+}
+
+void Diagnostics::restart_write_to(MomentsG** G, double *time, const std::string& raw_target, bool use_exclusive_temp)
+{
   // Write a complete file next to the restart file and rename it over the restart file only when it is complete and
   // on disk, so that a crash or an error while writing never destroys the previous checkpoint.
   // resolved once, on rank 0, so that every rank creates the same file collectively
-  std::string restart_file = pars_->iproc == 0 ? checkpoint_target(pars_->restart_to_file) : std::string();
+  std::string restart_file = pars_->iproc == 0 ? checkpoint_target(raw_target) : std::string();
   int restart_file_size = restart_file.size();
   MPI_Bcast(&restart_file_size, 1, MPI_INT, 0, pars_->mpcom);
   restart_file.resize(restart_file_size);
   MPI_Bcast(&restart_file[0], restart_file_size, MPI_CHAR, 0, pars_->mpcom);
-  const std::string partial_file = restart_file + ".partial";
+
+  std::string partial_file;
+  if (use_exclusive_temp) {
+    if (pars_->iproc == 0) {
+      const size_t slash = restart_file.find_last_of('/');
+      const std::string dir = slash == std::string::npos ? "." : restart_file.substr(0, slash == 0 ? 1 : slash);
+      std::string tmpl = dir + "/.gx_partial_restart_XXXXXX";
+      std::vector<char> buf(tmpl.begin(), tmpl.end());
+      buf.push_back('\0');
+      const int fd = mkstemp(buf.data());
+      if (fd < 0) {
+        printf("Error: mkstemp(%s) failed for partial restart: %s\n", tmpl.c_str(), std::strerror(errno));
+        fflush(stdout);
+        MPI_Abort(pars_->mpcom, 2);
+      }
+      close(fd);
+      partial_file.assign(buf.data());
+    }
+    int partial_file_size = static_cast<int>(partial_file.size());
+    MPI_Bcast(&partial_file_size, 1, MPI_INT, 0, pars_->mpcom);
+    partial_file.resize(static_cast<size_t>(partial_file_size));
+    MPI_Bcast(&partial_file[0], partial_file_size, MPI_CHAR, 0, pars_->mpcom);
+  } else {
+    partial_file = restart_file + ".partial";
+  }
   int retval;
   int ncres;
   const bool parallel = pars_->parallel_io;

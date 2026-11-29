@@ -639,6 +639,22 @@ void GrowthRateDiagnostic::calculate_and_write(Fields* fields, Fields* fields_ol
 
 }
 
+void GrowthRateDiagnostic::write_direct(const cuComplex* omega_ky)
+{
+  const int Naky = grids_->Naky;
+  const int Nakx = grids_->Nakx;
+  for (int iakx = 0; iakx < Nakx; ++iakx) {
+    for (int iky = 0; iky < Naky; ++iky) {
+      const int idx = iky + Naky * iakx;
+      omg_h[idx] = (iky == 0 && iakx == 0) ? make_cuComplex(0.0f, 0.0f) : omega_ky[iky];
+    }
+  }
+  dealias_and_reorder(omg_h, cpu);
+  int retval;
+  start[0] = ncdf_->nc_grids->time_index;
+  if (retval = nc_put_vara(nc_group, varid, start, count, cpu)) ERR(retval);
+}
+
 void GrowthRateDiagnostic::dealias_and_reorder(cuComplex* fold, float* fnew)
 {
   int Nakx = grids_->Nakx;

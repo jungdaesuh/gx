@@ -38,7 +38,7 @@
 
 enum class inits {density, upar, tpar, tperp, qpar, qperp, all};
 enum class stirs {density, upar, tpar, tperp, qpar, qperp, ppar, pperp};
-enum class Tmethod {sspx2, sspx3, rk3, rk4, k10};
+enum class Tmethod {sspx2, sspx3, rk3, rk4, k10, eigensolver};
 enum class Closure {none, beer42, smithperp, smithpar};
 // How file-based geometries obtain bgrad = gradpar dln(B)/dz: "spectral" (default, stock GX periodic FFT
 // of bmag) or "analytic" (file-supplied bgrad when present, else Geometry's per-source BgradFallback).
@@ -134,6 +134,15 @@ class Parameters {
   float grhoavg = std::numeric_limits<float>::quiet_NaN(), surfarea = std::numeric_limits<float>::quiet_NaN();
   float t_max, t_add;
   float zero_shat_threshold;
+
+  // Opt-in direct matrix-free linear eigensolver ([Eigensolver] section; used only when scheme == "eigensolver").
+  float eig_tol = 1.0e-5f;
+  float eig_tau = 0.0f;       // 0 => auto-computed from RK4 CFL dt
+  int eig_krylov_dim = 0;     // 0 => auto (up to 32)
+  int eig_keep_dim = 0;       // 0 => auto
+  int eig_max_restarts = 20;
+  int eig_nev = 1;
+  bool eig_allow_partial_restart = false;
 
   unsigned int random_seed;
 

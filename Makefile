@@ -101,6 +101,8 @@ VMEC_GEO_HEADERS = $(wildcard geometry_modules/vmec/include/*.h)
 obj/geo/%.o: %.cpp $(VMEC_GEO_HEADERS)
 	$(CXX) -c -o $@ $< $(CFLAGS) $(INCS) -I. -I geometry_modules/vmec/include
 
+OBJS += eigensolver.o
+
 # main program
 ifeq ($(NVCC), hipcc)
 gx: libgx.a obj/main.o 
