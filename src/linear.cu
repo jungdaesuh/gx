@@ -165,19 +165,26 @@ Linear_GK::Linear_GK(Parameters* pars, Grids* grids, Geometry* geo, PhaseCursor*
   dG_all = dim3(nb1, nb2, nb3);	 
   if (pars_->HB_hyper) check_launch_grid(dG_all, "Linear_GK dG_all (linear.cu): HB_hyper", pars_->iproc, pars_->mpcom);
 
-  // launch shape of the main linear kernel, chosen for this device (see choose_rhs_linear_shape)
+  // launch shape of the main linear kernel, chosen for this device (see choose_rhs_linear_dispatch)
   int dev;
   cudaDeviceProp prop;
-  cudaFuncAttributes rhs_linear_attr;
+  cudaFuncAttributes rhs_linear_attr, rhs_linear_occ4_attr;
   checkCuda( cudaGetDevice(&dev) );
   checkCuda( cudaGetDeviceProperties(&prop, dev) );
   checkCuda( cudaFuncGetAttributes(&rhs_linear_attr, reinterpret_cast<const void*>(rhs_linear)) );
+  checkCuda( cudaFuncGetAttributes(&rhs_linear_occ4_attr, reinterpret_cast<const void*>(rhs_linear_occ4)) );
   const RhsLinearLimits limits = {prop.multiProcessorCount, prop.warpSize, prop.maxThreadsPerMultiProcessor,
     prop.maxBlocksPerMultiProcessor, prop.regsPerMultiprocessor, prop.sharedMemPerMultiprocessor,
     prop.sharedMemPerBlockOptin, prop.reservedSharedMemPerBlock, rhs_linear_attr.numRegs,
     rhs_linear_attr.maxThreadsPerBlock};
+  const RhsLinearLimits limits_occ4 = {prop.multiProcessorCount, prop.warpSize, prop.maxThreadsPerMultiProcessor,
+    prop.maxBlocksPerMultiProcessor, prop.regsPerMultiprocessor, prop.sharedMemPerMultiprocessor,
+    prop.sharedMemPerBlockOptin, prop.reservedSharedMemPerBlock, rhs_linear_occ4_attr.numRegs,
+    rhs_linear_occ4_attr.maxThreadsPerBlock};
   const RhsLinearProblem problem = {grids_->NakyNakxNz, grids_->Nl, grids_->Nm, grids_->m_ghost};
-  const RhsLinearShape shape = choose_rhs_linear_shape(limits, problem, pars_->i_share);
+  const RhsLinearDispatch dispatch = choose_rhs_linear_dispatch(limits, limits_occ4, problem, pars_->i_share);
+  const RhsLinearShape shape = dispatch.shape;
+  rhs_linear_use_occ4_ = dispatch.use_occ4;
 
   if (shape.i_share == 0) {
     const int m_pad = rhs_linear_hermite_pad(problem);
@@ -205,13 +212,19 @@ Linear_GK::Linear_GK(Parameters* pars, Grids* grids, Geometry* geo, PhaseCursor*
   sharedSize = shape.shared_bytes;
 #ifdef __CUDACC__
   // function-wide limit: raise only, so the launch of every other Linear_GK instance stays legal
-  checkCuda( cudaFuncSetAttribute(rhs_linear, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                  std::max(rhs_linear_attr.maxDynamicSharedSizeBytes, static_cast<int>(sharedSize))) );
+  if (rhs_linear_use_occ4_) {
+    checkCuda( cudaFuncSetAttribute(rhs_linear_occ4, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    std::max(rhs_linear_occ4_attr.maxDynamicSharedSizeBytes, static_cast<int>(sharedSize))) );
+  } else {
+    checkCuda( cudaFuncSetAttribute(rhs_linear, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    std::max(rhs_linear_attr.maxDynamicSharedSizeBytes, static_cast<int>(sharedSize))) );
+  }
 #endif
 
   if (pars_->iproc == 0)
-    printf("Linear kernel launch shape: block (%d, %d, %d), %d blocks, %.1f KB of shared memory per block, %d blocks per SM\n",
-           shape.i_share, shape.block_y, shape.block_z, shape.grid_x, sharedSize/1024., shape.blocks_per_sm);
+    printf("Linear kernel launch shape: block (%d, %d, %d), %d blocks, %.1f KB of shared memory per block, %d blocks per SM%s\n",
+           shape.i_share, shape.block_y, shape.block_z, shape.grid_x, sharedSize/1024., shape.blocks_per_sm,
+           rhs_linear_use_occ4_ ? " (occ4)" : "");
 
   // launch shape of streaming_rhs: (ky, kx) on threads x and y, its grid-stride loop over (z, l) split over z
   const KxKyStrideShape s_shape = choose_kxky_stride_shape(
@@ -355,11 +368,19 @@ void Linear_GK::rhs(MomentsG* G, Fields* f, MomentsG* GRhs, StepArg<double> dt, 
   const specie& sp_i = pars_->species_h[has_main_ion ? pars_->main_ion : 0];
 
   // calculate most of the RHS
-  rhs_linear<<<dimGrid, dimBlock, sharedSize, stream>>>
-      	(G->G(), f->phi, f->apar, f-> bpar, upar_bar, uperp_bar, t_bar,
-        geo_->kperp2, geo_->cv_d, geo_->gb_d, geo_->bmag, geo_->bgrad, 
-	grids_->ky, *(G->species), sp_i, has_main_ion, GRhs->G(), pars_->ei_colls,
-	pars_->rhoc, pars_->g_pvg(), geo_->RBzeta, geo_->qsf);
+  if (rhs_linear_use_occ4_) {
+    rhs_linear_occ4<<<dimGrid, dimBlock, sharedSize, stream>>>
+        (G->G(), f->phi, f->apar, f->bpar, upar_bar, uperp_bar, t_bar,
+         geo_->kperp2, geo_->cv_d, geo_->gb_d, geo_->bmag, geo_->bgrad,
+         grids_->ky, *(G->species), sp_i, has_main_ion, GRhs->G(), pars_->ei_colls,
+         pars_->rhoc, pars_->g_pvg(), geo_->RBzeta, geo_->qsf);
+  } else {
+    rhs_linear<<<dimGrid, dimBlock, sharedSize, stream>>>
+        (G->G(), f->phi, f->apar, f->bpar, upar_bar, uperp_bar, t_bar,
+         geo_->kperp2, geo_->cv_d, geo_->gb_d, geo_->bmag, geo_->bgrad,
+         grids_->ky, *(G->species), sp_i, has_main_ion, GRhs->G(), pars_->ei_colls,
+         pars_->rhoc, pars_->g_pvg(), geo_->RBzeta, geo_->qsf);
+  }
 
   // hyper model by Hammett and Belli
   if (pars_->HB_hyper) {

@@ -103,8 +103,8 @@ template <class T> T* to_device(const std::vector<T>& h)
   return d;
 }
 
-// The kernel a launch runs: libgx's rhs_linear, or the reference rhs_linear_8d3f196b
-enum class Kernel { libgx, reference };
+// The kernel a launch runs: libgx's rhs_linear, libgx's 64-reg rhs_linear_occ4, or the reference rhs_linear_8d3f196b
+enum class Kernel { libgx, libgx_occ4, reference };
 
 template <class T> std::vector<T> pack_compact_slabs(const Case& c, const std::vector<T>& padded, int nslabs)
 {
@@ -148,7 +148,7 @@ void run_shape(const Case& c, const Inputs& in, Kernel kernel, int i_share, int 
 {
   setdev_constants(c.nx, c.ny, nyc_of(c), c.nz, 1, c.nm, c.nl, 1, 1, 0, 1, c.m_lo, c.m_lo + c.nm, c.m_ghost, c.nm_glob);
   ASSERT_CUDA(cudaGetLastError());
-  if (kernel == Kernel::libgx) {
+  if (kernel == Kernel::libgx || kernel == Kernel::libgx_occ4) {
     const int g_slabs = c.nl*(c.nm + 2*c.m_ghost), rhs_slabs = c.nl*c.nm;
     const size_t nr_comp = nr_compact_of(c);
     const std::vector<float2> g_c = pack_compact_slabs(c, in.g, g_slabs);
@@ -168,10 +168,17 @@ void run_shape(const Case& c, const Inputs& in, Kernel kernel, int i_share, int 
     const size_t smem = static_cast<size_t>(i_share)*rhs_linear_column_bytes(p);
     const dim3 grid(1 + (static_cast<int>(nr_comp) - 1)/i_share), block(i_share, by, bz);
     const float2* g0 = g + static_cast<size_t>(c.m_ghost)*c.nl*nr_comp;
-    ASSERT_CUDA(cudaFuncSetAttribute(reinterpret_cast<const void*>(rhs_linear), cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                     static_cast<int>(smem)));
-    rhs_linear<<<grid, block, smem>>>(g0, phi, apar, bpar, upar, uperp, tbar, kperp2, cv, gb, bmag, bgrad, ky, in.sp,
-                                      in.sp_i, true, rhs, true, kRhoc, kGpvg, kRBzeta, kQsf);
+    if (kernel == Kernel::libgx_occ4) {
+      ASSERT_CUDA(cudaFuncSetAttribute(reinterpret_cast<const void*>(rhs_linear_occ4),
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+      rhs_linear_occ4<<<grid, block, smem>>>(g0, phi, apar, bpar, upar, uperp, tbar, kperp2, cv, gb, bmag, bgrad, ky,
+                                             in.sp, in.sp_i, true, rhs, true, kRhoc, kGpvg, kRBzeta, kQsf);
+    } else {
+      ASSERT_CUDA(cudaFuncSetAttribute(reinterpret_cast<const void*>(rhs_linear),
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+      rhs_linear<<<grid, block, smem>>>(g0, phi, apar, bpar, upar, uperp, tbar, kperp2, cv, gb, bmag, bgrad, ky, in.sp,
+                                        in.sp_i, true, rhs, true, kRhoc, kGpvg, kRBzeta, kQsf);
+    }
     ASSERT_CUDA(cudaGetLastError());
     ASSERT_CUDA(cudaDeviceSynchronize());
     std::vector<float2> rhs_c(rhs0_c.size());
@@ -222,14 +229,14 @@ long mismatches(const std::vector<float2>& a, const std::vector<float2>& b, std:
   return n;
 }
 
-RhsLinearLimits device_limits()
+RhsLinearLimits device_limits(const void* fn = reinterpret_cast<const void*>(rhs_linear))
 {
   int dev = 0;
   cudaDeviceProp prop;
   cudaFuncAttributes attr;
   cudaGetDevice(&dev);
   cudaGetDeviceProperties(&prop, dev);
-  cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(rhs_linear));
+  cudaFuncGetAttributes(&attr, fn);
   return {prop.multiProcessorCount, prop.warpSize, prop.maxThreadsPerMultiProcessor, prop.maxBlocksPerMultiProcessor,
           prop.regsPerMultiprocessor, prop.sharedMemPerMultiprocessor, prop.sharedMemPerBlockOptin,
           prop.reservedSharedMemPerBlock, attr.numRegs, attr.maxThreadsPerBlock};
@@ -262,8 +269,11 @@ TEST(RhsLinearBits, MatchesReference)
     std::string first;
     EXPECT_GT(mismatches(ref, in.rhs0, first), static_cast<long>(ref.size()/4)) << c.name << ": rhs_linear_8d3f196b changed at most a quarter of rhs";
     const RhsLinearProblem p_compact = {static_cast<int>(nr_compact_of(c)), c.nl, c.nm, c.m_ghost};
+    const RhsLinearLimits lim_occ4 = device_limits(reinterpret_cast<const void*>(rhs_linear_occ4));
     const RhsLinearShape chosen = choose_rhs_linear_shape(lim, p_compact, 0);
+    const RhsLinearShape chosen_occ4 = choose_rhs_linear_shape(lim_occ4, p_compact, 0);
     ASSERT_GT(chosen.i_share, 0) << c.name << ": a shape fits";
+    ASSERT_GT(chosen_occ4.i_share, 0) << c.name << ": an occ4 shape fits";
     const int shapes[2][3] = {{chosen.i_share, chosen.block_y, chosen.block_z}, {r, by, 1}};
     for (int k = 0; k < 2; k++) {
       run_shape(c, in, Kernel::libgx, shapes[k][0], shapes[k][1], shapes[k][2], out);
@@ -271,6 +281,14 @@ TEST(RhsLinearBits, MatchesReference)
       EXPECT_EQ(mismatches(out, ref, first), 0) << c.name << ": rhs_linear in (" << shapes[k][0] << ", " << shapes[k][1]
         << ", " << shapes[k][2] << ")" << (k == 0 ? " [chosen]" : "") << " differs from rhs_linear_8d3f196b in (" << r
         << ", " << by << ", 1), first at " << first;
+    }
+    const int shapes_occ4[2][3] = {{chosen_occ4.i_share, chosen_occ4.block_y, chosen_occ4.block_z}, {r, by, 1}};
+    for (int k = 0; k < 2; k++) {
+      run_shape(c, in, Kernel::libgx_occ4, shapes_occ4[k][0], shapes_occ4[k][1], shapes_occ4[k][2], out);
+      if (HasFatalFailure()) return;
+      EXPECT_EQ(mismatches(out, ref, first), 0) << c.name << ": rhs_linear_occ4 in (" << shapes_occ4[k][0] << ", "
+        << shapes_occ4[k][1] << ", " << shapes_occ4[k][2] << ")" << (k == 0 ? " [chosen]" : "")
+        << " differs from rhs_linear_8d3f196b in (" << r << ", " << by << ", 1), first at " << first;
     }
     run++;
   }
@@ -321,6 +339,9 @@ TEST(RhsLinearBits, MatchesBase)
     std::snprintf(got, sizeof got, "0x%016llxull", static_cast<unsigned long long>(fnv1a(out)));
     std::printf("%s digest %s\n", c.name, got);
     EXPECT_EQ(fnv1a(out), kBaseDigestSm80[k]) << c.name << ": rhs differs from series base 8d3f196b's (digest " << got << ")";
+    run_shape(c, in, Kernel::libgx_occ4, 8, std::min(c.nl, 8), 1, out);
+    if (HasFatalFailure()) return;
+    EXPECT_EQ(fnv1a(out), kBaseDigestSm80[k]) << c.name << ": rhs_linear_occ4 differs from series base 8d3f196b's";
   }
 }
 

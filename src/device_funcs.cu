@@ -3710,33 +3710,36 @@ __global__ void __launch_bounds__(256) streaming_rhs_linked(const cuComplex* __r
   }
 }
 
-// main kernel function for calculating RHS
-// __launch_bounds__(256, 3): 24 warps per SM at 79 (sm_80) or 80 (sm_120) registers, no spills; a 64-register cap
-// (256, 4) was measured and dropped, slowing the linear decks (perf item B5; gx-notes
-// evidence/perf_plan_2026-10-29/ab/B5/probe/a100_job3/part2_table.md)
+// main kernel function for calculating RHS: shared body parameterized only by ElementsInFlight so both
+// instantiations execute the exact same floating-point statements in one copy (0-ULP identical).
+//   rhs_linear:      __launch_bounds__(256, 3), 3 elements in flight -> 79/80 registers, 0 spills (24 warps/SM; kept
+//                    for one-wave linear grids and SMEM-limited shapes where 64 registers adds no resident warps).
+//   rhs_linear_occ4: __launch_bounds__(256, 4), 2 elements in flight -> 64 registers (32 warps/SM on multi-wave
+//                    nonlinear grids; B5 part 2 measured -8.4% on cyc and -12.3% on w7x on A100).
 # define S_H(L, M) s_h[sidxyz + (sDimx)*(L) + (sDimx)*(sDimy)*(M)]
-__global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict__ g,
-                           const cuComplex* __restrict__ phi,
-                           const cuComplex* __restrict__ apar,
-                           const cuComplex* __restrict__ bpar,
-                           const cuComplex* __restrict__ upar_bar,
-                           const cuComplex* __restrict__ uperp_bar,
-                           const cuComplex* __restrict__ t_bar,
-                           const float* __restrict__ kperp2,
-                           const float* __restrict__ cv_d,
-                           const float* __restrict__ gb_d,
-                           const float* __restrict__ bmag,
-                           const float* __restrict__ bgrad,
-                           const float* __restrict__ ky,
-                           const specie sp,
-                           const specie sp_i,
-                           const bool has_main_ion,
-                           cuComplex* __restrict__ rhs,
-                           bool ei_colls,
-                           float rhoc,
-                           float g_pvg,
-                           float RBzeta,
-                           float qsf)
+template <int ElementsInFlight, bool LazyBars>
+__device__ __forceinline__ void rhs_linear_body(const cuComplex* __restrict__ g,
+                                                const cuComplex* __restrict__ phi,
+                                                const cuComplex* __restrict__ apar,
+                                                const cuComplex* __restrict__ bpar,
+                                                const cuComplex* __restrict__ upar_bar,
+                                                const cuComplex* __restrict__ uperp_bar,
+                                                const cuComplex* __restrict__ t_bar,
+                                                const float* __restrict__ kperp2,
+                                                const float* __restrict__ cv_d,
+                                                const float* __restrict__ gb_d,
+                                                const float* __restrict__ bmag,
+                                                const float* __restrict__ bgrad,
+                                                const float* __restrict__ ky,
+                                                const specie sp,
+                                                const specie sp_i,
+                                                const bool has_main_ion,
+                                                cuComplex* __restrict__ rhs,
+                                                bool ei_colls,
+                                                float rhoc,
+                                                float g_pvg,
+                                                float RBzeta,
+                                                float qsf)
 {
   extern __shared__ cuComplex s_h[]; // aliased below by macro S_H, defined above
   
@@ -3756,7 +3759,7 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
     // since idxyz is linear, these accesses are coalesced.
     const cuComplex phi_  = phi[idxyz];
     const cuComplex apar_ = apar[idxyz];
-    const cuComplex bpar_ = bpar[idxyz];
+    const cuComplex bpar_ = LazyBars ? make_cuComplex(0.f, 0.f) : bpar[idxyz];
   
     // all threads in a block will likely have same value of idz, so they will be reading same value of bgrad[idz].
     // if bgrad were in shared memory, would have bank conflicts.
@@ -3801,10 +3804,12 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
     const cuComplex icv_d_s = tz_ * make_cuComplex(0., cv_d[idxyz]);
     const cuComplex igb_d_s = tz_ * make_cuComplex(0., gb_d[idxyz]);
 
-    // conservation terms (species-specific)
-    cuComplex upar_bar_  =  upar_bar[idxyz]; 
-    cuComplex uperp_bar_ = uperp_bar[idxyz];
-    cuComplex t_bar_     =     t_bar[idxyz];
+    // conservation terms (species-specific): with LazyBars (rhs_linear_occ4), defer uperp_bar (m == 0 only) and
+    // t_bar (m == 0, 2 only) to their branches so they do not hold 4 registers live across the fill and stencil loops;
+    // upar_bar stays hoisted to preserve exact m == 1 FMA contraction on sm_120.
+    cuComplex upar_bar_  =  upar_bar[idxyz];
+    cuComplex uperp_bar_ = LazyBars ? make_cuComplex(0.f, 0.f) : uperp_bar[idxyz];
+    cuComplex t_bar_     = LazyBars ? make_cuComplex(0.f, 0.f) :     t_bar[idxyz];
     
     // read tile of g into shared mem: this thread's elements (sl, sm) = (threadIdx.y + i blockDim.y,
     // threadIdx.z + j blockDim.z), sl fastest, are filled one at a time in that order, while the g loads of the next
@@ -3818,7 +3823,7 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
       int sl = threadIdx.y;
       int sm = threadIdx.y < nl_shared ? threadIdx.z : nm_shared; // the element filled next (none past the tile)
       int sl_ahead = sl, sm_ahead = sm;                           // the next element whose g is loaded
-      cuComplex g_ahead[rhs_linear_elements_in_flight];           // g of the element filled next and of those after it
+      cuComplex g_ahead[ElementsInFlight];                        // g of the element filled next and of those after it
       const auto load_ahead = [&](cuComplex& g_lm) {
         if (in_moments(sl_ahead, sm_ahead)) {
           int globalIdx = idxyz + nR*((sl_ahead-1) + nl*(sm_ahead-ghost));
@@ -3828,12 +3833,12 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
         if (sl_ahead >= nl_shared) { sl_ahead = threadIdx.y; sm_ahead += blockDim.z; }
       };
 #pragma unroll
-      for (int e = 0; e < rhs_linear_elements_in_flight - 1; e++) if (sm_ahead < nm_shared) load_ahead(g_ahead[e]);
+      for (int e = 0; e < ElementsInFlight - 1; e++) if (sm_ahead < nm_shared) load_ahead(g_ahead[e]);
       while (sm < nm_shared) {
-        if (sm_ahead < nm_shared) load_ahead(g_ahead[rhs_linear_elements_in_flight - 1]);
+        if (sm_ahead < nm_shared) load_ahead(g_ahead[ElementsInFlight - 1]);
         const cuComplex g_lm = g_ahead[0];
 #pragma unroll
-        for (int e = 0; e < rhs_linear_elements_in_flight - 1; e++) g_ahead[e] = g_ahead[e+1];
+        for (int e = 0; e < ElementsInFlight - 1; e++) g_ahead[e] = g_ahead[e+1];
         int l = sl-1;
         int m = sm-ghost+m_lo;
         if (!in_moments(sl, sm)) {
@@ -3842,7 +3847,7 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
           S_H(sl, sm) = g_lm;
           const JflrWindow Jw = (m <= 1) ? jflr_window(l, b_s) : JflrWindow{}; // read by the field terms of m <= 1 only
           // add phi term for m=0 to change g into h
-          if (m==0) S_H(sl, sm) = S_H(sl, sm) + zt_*Jw.J*phi_ + Jw.JB()*bpar_;
+          if (m==0) S_H(sl, sm) = S_H(sl, sm) + zt_*Jw.J*phi_ + Jw.JB()*(LazyBars ? bpar[idxyz] : bpar_);
           // add apar term for m=1 (this is only needed in the formulation without dA/dt)
           if (m==1) S_H(sl, sm) = S_H(sl, sm) - zt_*vt_*Jw.J*apar_;
         }
@@ -3862,7 +3867,7 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
     int l = threadIdx.y;
     int m = threadIdx.y < nl ? threadIdx.z + m_lo : m_up; // the element computed next (none past the moments)
     int l_ahead = l, m_ahead = m;                         // the next element whose rhs is loaded
-    cuComplex rhs_ahead[rhs_linear_elements_in_flight];   // rhs of the element computed next and of those after it
+    cuComplex rhs_ahead[ElementsInFlight];                // rhs of the element computed next and of those after it
     const auto load_ahead = [&](cuComplex& rhs_lm) {
       int globalIdx = idxyz + nR*(l_ahead + nl*(m_ahead - m_lo));
       rhs_lm = rhs[globalIdx];
@@ -3870,12 +3875,12 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
       if (l_ahead >= nl) { l_ahead = threadIdx.y; m_ahead += blockDim.z; }
     };
 #pragma unroll
-    for (int e = 0; e < rhs_linear_elements_in_flight - 1; e++) if (m_ahead < m_up) load_ahead(rhs_ahead[e]);
+    for (int e = 0; e < ElementsInFlight - 1; e++) if (m_ahead < m_up) load_ahead(rhs_ahead[e]);
     while (m < m_up) {
-      if (m_ahead < m_up) load_ahead(rhs_ahead[rhs_linear_elements_in_flight - 1]);
+      if (m_ahead < m_up) load_ahead(rhs_ahead[ElementsInFlight - 1]);
       const cuComplex rhs_lm = rhs_ahead[0];
 #pragma unroll
-      for (int e = 0; e < rhs_linear_elements_in_flight - 1; e++) rhs_ahead[e] = rhs_ahead[e+1];
+      for (int e = 0; e < ElementsInFlight - 1; e++) rhs_ahead[e] = rhs_ahead[e+1];
         int m_local = m - m_lo;
         int globalIdx = idxyz + nR*(l + nl*m_local);
         int sl = l + 1;             // offset to get past ghosts
@@ -3903,13 +3908,13 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
 	    + Jw.J*(fprim_ + 2*l*tprim_)
 	    + Jw.Jp1*(l+1)*tprim_
 	   )
-           + iky_/zt_ * bpar_ * (
+           + iky_/zt_ * (LazyBars ? bpar[idxyz] : bpar_) * (
               Jw.JBm1()*l*tprim_
 	    + Jw.JB()*(fprim_ + 2*l*tprim_)
 	    + Jw.JBp1()*(l+1)*tprim_
 	   )
-	   + nu_ * sqrtf(b_s) * Jw.JB() * uperp_bar_
-	   + ( nu_ + nuei_ ) * 2.f * Jw.JA() * t_bar_;
+	   + nu_ * sqrtf(b_s) * Jw.JB() * (LazyBars ? uperp_bar[idxyz] : uperp_bar_)
+	   + ( nu_ + nuei_ ) * 2.f * Jw.JA() * (LazyBars ? t_bar[idxyz] : t_bar_);
 	}
 
 	if (m==1) {
@@ -3926,8 +3931,8 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
 	}
 	if (m==2) {
 	  rhs[globalIdx] = rhs[globalIdx] + iky_*phi_*Jw.J/sqrtf(2.)*tprim_
-	     + iky_/zt_*bpar_*Jw.JB()/sqrtf(2.)*tprim_
-	     + ( nu_ + nuei_ ) * sqrtf(2.) * Jw.J * t_bar_;
+	     + iky_/zt_*(LazyBars ? bpar[idxyz] : bpar_)*Jw.JB()/sqrtf(2.)*tprim_
+	     + ( nu_ + nuei_ ) * sqrtf(2.) * Jw.J * (LazyBars ? t_bar[idxyz] : t_bar_);
 	}  
 
 	if (m==3) {
@@ -3947,13 +3952,69 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
 	if (g_pvg != 0.f && m <= 2) {
 	  const cuComplex iky_P = iky_ * (RBzeta * fabsf(qsf) * g_pvg / (rhoc * vt_ * bmag_));
 	  if (m==0) rhs[globalIdx] = rhs[globalIdx] + iky_P * vt_ * Jw.J * apar_;
-	  if (m==1) rhs[globalIdx] = rhs[globalIdx] - iky_P * ( Jw.J * phi_ + Jw.JB() / zt_ * bpar_ );
+	  if (m==1) rhs[globalIdx] = rhs[globalIdx] - iky_P * ( Jw.J * phi_ + Jw.JB() / zt_ * (LazyBars ? bpar[idxyz] : bpar_) );
 	  if (m==2) rhs[globalIdx] = rhs[globalIdx] + iky_P * sqrtf(2.f) * vt_ * Jw.J * apar_;
 	}
       l += blockDim.y;
       if (l >= nl) { l = threadIdx.y; m += blockDim.z; }
     }
   } // idxyz < NakyNakxNz
+}
+
+__global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict__ g,
+                           const cuComplex* __restrict__ phi,
+                           const cuComplex* __restrict__ apar,
+                           const cuComplex* __restrict__ bpar,
+                           const cuComplex* __restrict__ upar_bar,
+                           const cuComplex* __restrict__ uperp_bar,
+                           const cuComplex* __restrict__ t_bar,
+                           const float* __restrict__ kperp2,
+                           const float* __restrict__ cv_d,
+                           const float* __restrict__ gb_d,
+                           const float* __restrict__ bmag,
+                           const float* __restrict__ bgrad,
+                           const float* __restrict__ ky,
+                           const specie sp,
+                           const specie sp_i,
+                           const bool has_main_ion,
+                           cuComplex* __restrict__ rhs,
+                           bool ei_colls,
+                           float rhoc,
+                           float g_pvg,
+                           float RBzeta,
+                           float qsf)
+{
+  rhs_linear_body<rhs_linear_elements_in_flight, false>(g, phi, apar, bpar, upar_bar, uperp_bar, t_bar, kperp2, cv_d,
+                                                        gb_d, bmag, bgrad, ky, sp, sp_i, has_main_ion, rhs, ei_colls,
+                                                        rhoc, g_pvg, RBzeta, qsf);
+}
+
+__global__ void __launch_bounds__(256, 4) rhs_linear_occ4(const cuComplex* __restrict__ g,
+                                const cuComplex* __restrict__ phi,
+                                const cuComplex* __restrict__ apar,
+                                const cuComplex* __restrict__ bpar,
+                                const cuComplex* __restrict__ upar_bar,
+                                const cuComplex* __restrict__ uperp_bar,
+                                const cuComplex* __restrict__ t_bar,
+                                const float* __restrict__ kperp2,
+                                const float* __restrict__ cv_d,
+                                const float* __restrict__ gb_d,
+                                const float* __restrict__ bmag,
+                                const float* __restrict__ bgrad,
+                                const float* __restrict__ ky,
+                                const specie sp,
+                                const specie sp_i,
+                                const bool has_main_ion,
+                                cuComplex* __restrict__ rhs,
+                                bool ei_colls,
+                                float rhoc,
+                                float g_pvg,
+                                float RBzeta,
+                                float qsf)
+{
+  rhs_linear_body<rhs_linear_occ4_elements_in_flight, true>(g, phi, apar, bpar, upar_bar, uperp_bar, t_bar, kperp2,
+                                                            cv_d, gb_d, bmag, bgrad, ky, sp, sp_i, has_main_ion, rhs,
+                                                            ei_colls, rhoc, g_pvg, RBzeta, qsf);
 }
 
 __global__ void rhs_linear_krehm(const cuComplex* g,

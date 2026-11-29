@@ -7,6 +7,9 @@
 // Elements of rhs_linear's tile fill and of its stencil whose global load (g in the fill, rhs in the stencil) one
 // thread has in flight: it works on its elements one at a time, with the loads of the next ones already issued.
 constexpr int rhs_linear_elements_in_flight = 3;
+// Higher-occupancy 64-register specialization (rhs_linear_occ4, __launch_bounds__(256, 4)): 2 elements in flight
+// avoids the extra spill pressure of 3 in flight while reaching 32 warps/SM on multi-wave nonlinear grids.
+constexpr int rhs_linear_occ4_elements_in_flight = 2;
 
 // Limits that bound how many rhs_linear blocks an SM holds: cudaDeviceProp, and cudaFuncAttributes of rhs_linear.
 struct RhsLinearLimits {
@@ -114,4 +117,36 @@ inline RhsLinearShape choose_rhs_linear_shape(const RhsLinearLimits& d, const Rh
   for (int c = 0; c < n_candidates; c++) consider(candidates[c], false);
   if (narrow_row > 0) consider(narrow_row, true);
   return best;
+}
+
+// Resident warps on the device in the first wave of a launch shape (0 when no shape fits).
+inline long long rhs_linear_resident_warps(const RhsLinearLimits& d, const RhsLinearShape& s)
+{
+  if (s.i_share == 0) return 0;
+  const int threads = s.i_share * s.block_y * s.block_z;
+  const long long slots = static_cast<long long>(s.blocks_per_sm) * d.sm_count;
+  return std::min(static_cast<long long>(s.grid_x), slots) * ((threads + d.warp_size - 1) / d.warp_size);
+}
+
+// Chosen kernel instantiation and launch shape for Linear_GK::rhs.
+struct RhsLinearDispatch {
+  RhsLinearShape shape;
+  bool use_occ4; // true: launch rhs_linear_occ4 (__launch_bounds__(256, 4)); false: launch rhs_linear (__launch_bounds__(256, 3))
+};
+
+// Choose between the default 0-spill rhs_linear (__launch_bounds__(256, 3)) and the 64-register specialization
+// rhs_linear_occ4 (__launch_bounds__(256, 4)): select occ4 only when it places strictly more warps resident on the
+// device in the first wave. Grids that already fit in one wave of the default kernel (e.g. small linear decks) or are
+// bounded by shared memory keep the default 0-spill kernel unchanged.
+inline RhsLinearDispatch choose_rhs_linear_dispatch(const RhsLinearLimits& limits_default,
+                                                    const RhsLinearLimits& limits_occ4,
+                                                    const RhsLinearProblem& p,
+                                                    int requested_i_share)
+{
+  const RhsLinearShape s_def = choose_rhs_linear_shape(limits_default, p, requested_i_share);
+  const RhsLinearShape s_occ4 = choose_rhs_linear_shape(limits_occ4, p, requested_i_share);
+  const long long w_def = rhs_linear_resident_warps(limits_default, s_def);
+  const long long w_occ4 = rhs_linear_resident_warps(limits_occ4, s_occ4);
+  if (s_occ4.i_share > 0 && w_occ4 > w_def) return {s_occ4, true};
+  return {s_def, false};
 }

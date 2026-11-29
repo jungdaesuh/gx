@@ -66,6 +66,7 @@ public:
   dim3 dimGrid, dimBlock, dG, dB, dGs, dBs, dimGridh, dimBlockh, dB_all, dG_all;
   dim3 dGs_l, dBs_l, dGh_l, dBh_l; // with GradParallelLinked: streaming_rhs_linked, hypercollisions_kz_linked
   size_t sharedSize;
+  bool rhs_linear_use_occ4_ = false;
   
  private:
   bool ks;
