@@ -5,14 +5,19 @@
 // Heun's method
 RungeKutta3::RungeKutta3(Linear *linear, Nonlinear *nonlinear, Solver *solver,
 			 Parameters *pars, Grids *grids, Forcing *forcing, ExB *exb, double dt_in) :
-  linear_(linear), nonlinear_(nonlinear), solver_(solver), grids_(grids), pars_(pars),
-  forcing_(forcing), exb_(exb), dt_max(pars->dt_max), dt_(dt_in),
+  dt_max(pars->dt_max), dt_(dt_in),
+  stage_end_in_nl_(nonlinear != nullptr && nonlinear->stage_end_fuser() != nullptr
+                   && grids->nprocs == 1 && !pars->ExBshear && forcing == nullptr),
+  linear_(linear), nonlinear_(nonlinear), solver_(solver), pars_(pars), grids_(grids),
+  forcing_(forcing), exb_(exb),
   GRhs1(nullptr), RhsScratch(nullptr), G_q1(nullptr), G_q2(nullptr)
 {
   GRhs1 = (MomentsG**) malloc(sizeof(void*)*grids_->Nspecies);
   RhsScratch = (MomentsG**) malloc(sizeof(void*)*grids_->Nspecies);
   G_q1  = (MomentsG**) malloc(sizeof(void*)*grids_->Nspecies);
-  G_q2  = (MomentsG**) malloc(sizeof(void*)*grids_->Nspecies);
+  // With stage_end_in_nl_, stage 2 consumes G_q1 in linear_->rhs and FusedNL's inverse/carry before kx_forward stores
+  // the stage-2 state, so G_q1 is updated in place and G_q2 is not allocated.
+  if (!stage_end_in_nl_) G_q2 = (MomentsG**) malloc(sizeof(void*)*grids_->Nspecies);
   // Stages 2 and 3 write and consume RhsScratch[is] within a single species iteration of partial without reading
   // species metadata on RhsScratch, and every writer stream (stream 0, Nonlinear_GK's G_stream/f_stream and
   // GradParallelLinked's stream[c], each created cudaStreamDefault in its constructor) is blocking (MomentsG::syncNCCL;
@@ -25,7 +30,7 @@ RungeKutta3::RungeKutta3(Linear *linear, Nonlinear *nonlinear, Solver *solver,
     GRhs1[is] = new MomentsG (pars_, grids_, is_glob);
     RhsScratch[is] = shared_scratch;
     G_q1[is]  = new MomentsG (pars_, grids_, is_glob);
-    G_q2[is]  = new MomentsG (pars_, grids_, is_glob);
+    if (!stage_end_in_nl_) G_q2[is] = new MomentsG (pars_, grids_, is_glob);
   }
   if (!pars_->fixed_dt && step_parts_capturable(linear_, nonlinear_, solver_, forcing_, pars_, grids_)
       && (nonlinear_ == nullptr || nonlinear_->cfl_capturable()))
@@ -38,7 +43,7 @@ RungeKutta3::~RungeKutta3()
   for(int is=0; is<grids_->Nspecies; is++) {
     if (GRhs1[is]) delete GRhs1[is];
     if (G_q1[is]) delete G_q1[is];
-    if (G_q2[is]) delete G_q2[is];
+    if (G_q2 && G_q2[is]) delete G_q2[is];
   }
   free(GRhs1);
   free(RhsScratch);
@@ -60,10 +65,12 @@ RungeKutta3::~RungeKutta3()
 //           (Gnew keeps G + c*NL; stage 1 of the next step writes every interior element of it before any read), then
 //           forcing_->stir(G, host_dt())
 // With stage_end_in_nl() (B2e) the order is Rhs = 0, Rhs = Lin(Gt), then the nonlinear term, whose store computes the
-// stage end above from G + c*Nonlin(Gt) in a register: the same values in every array but one, the stage-3 Gnew
-// (G_q1), which keeps the stage-1 state instead of G + c*NL (not read before stage 1 of the next step writes it).
-// can have G == Gt; Rhs is GRhs1 in Stage::first; in Stages second and last Rhs slots alias across species
-// (RhsScratch) and hold only the last species' linear part on exit; otherwise all other arguments must be unique
+// stage end above from G + c*Nonlin(Gt) in a register: the same values in every array but the stage-3 Gnew, which B2e
+// does not touch (stage 2 updates G_q1 in place with Gt == Gnew, since linear_->rhs and FusedNL consume G_q1 before
+// kx_forward writes it; stage 3 reads G_q1 and writes G directly).
+// can have G == Gt; with stage_end_in_nl() can also have Gt == Gnew in Stage::second (and Gnew unused in Stage::last);
+// Rhs is GRhs1 in Stage::first; in Stages second and last Rhs slots alias across species (RhsScratch) and hold only
+// the last species' linear part on exit; otherwise all other arguments must be unique
 void RungeKutta3::partial(MomentsG** G, MomentsG** Gt, Fields *f, MomentsG** Rhs, MomentsG **Gnew, Stage stage,
                           cudaStream_t stream)
 {
@@ -150,8 +157,7 @@ bool RungeKutta3::step_capturable() const
 
 bool RungeKutta3::stage_end_in_nl() const
 {
-  return nonlinear_ != nullptr && nonlinear_->stage_end_fuser() != nullptr && grids_->nprocs == 1 && !pars_->ExBshear
-         && forcing_ == nullptr;
+  return stage_end_in_nl_;
 }
 
 void RungeKutta3::set_timestep(Fields* f)
@@ -193,12 +199,14 @@ bool RungeKutta3::step(MomentsG** G, Fields* f, cudaStream_t stream)
   partial(G, G, f, GRhs1, G_q1, Stage::first, stream);
   solver_->fieldSolve(G_q1, f, stream);
 
-  // G_q2 = G + 2*dt/3*RHS(G_q1), RhsScratch is per-partial scratch
-  partial(G, G_q1, f, RhsScratch, G_q2, Stage::second, stream);
-  solver_->fieldSolve(G_q2, f, stream);
+  // Stage 2: G_stage2 = G + 2*dt/3*RHS(G_q1), RhsScratch is per-partial scratch. With stage_end_in_nl_, stage 2
+  // updates G_q1 in place (G_q2 is not allocated); otherwise it writes separate G_q2.
+  MomentsG** const stage2 = stage_end_in_nl_ ? G_q1 : G_q2;
+  partial(G, G_q1, f, RhsScratch, stage2, Stage::second, stream);
+  solver_->fieldSolve(stage2, f, stream);
 
-  // G = (G + 3*dt/4*RHS(G_q2)) + dt/4*GRhs1, RhsScratch is per-partial scratch
-  partial(G, G_q2, f, RhsScratch, G_q1, Stage::last, stream);
+  // G = (G + 3*dt/4*RHS(stage2)) + dt/4*GRhs1, RhsScratch is per-partial scratch
+  partial(G, stage2, f, RhsScratch, G_q1, Stage::last, stream);
 
   solver_->fieldSolve(G, f, stream);
   return true;

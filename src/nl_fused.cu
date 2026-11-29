@@ -25,6 +25,9 @@
 #include "kernel_limits_stop.h"
 #include "kperp_min.h"
 
+#include <algorithm>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <type_traits>
@@ -884,6 +887,90 @@ dim3 to_dim3(LaunchGrid64 g)
   return dim3(static_cast<unsigned int>(g.x), static_cast<unsigned int>(g.y), static_cast<unsigned int>(g.z));
 }
 
+[[noreturn]] void fused_nl_abort(const char* msg)
+{
+  std::fprintf(stderr, "FusedNL fatal configuration error: %s\n", msg);
+  std::fflush(stderr);
+  int mpi_initialized = 0;
+  int mpi_finalized = 0;
+  if (MPI_Initialized(&mpi_initialized) == MPI_SUCCESS && mpi_initialized &&
+      MPI_Finalized(&mpi_finalized) == MPI_SUCCESS && !mpi_finalized) {
+    int mpi_size = 1;
+    if (MPI_Comm_size(MPI_COMM_WORLD, &mpi_size) == MPI_SUCCESS && mpi_size > 1) {
+      MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+  }
+  std::abort();
+}
+
+struct TileNmOverride {
+  enum class Mode { auto_select, off, fixed };
+  Mode mode = Mode::auto_select;
+  int value = 0;
+};
+
+TileNmOverride parse_tile_nm_override(const char* env_val)
+{
+  if (env_val == nullptr || env_val[0] == '\0' || scratch_ascii_iequals(env_val, "auto")) {
+    return TileNmOverride{TileNmOverride::Mode::auto_select, 0};
+  }
+  if (scratch_ascii_iequals(env_val, "off")) {
+    return TileNmOverride{TileNmOverride::Mode::off, 0};
+  }
+  if (env_val[0] < '0' || env_val[0] > '9') {
+    fused_nl_abort("invalid GX_FUSED_NL_TILE_NM (expected auto, off, 0, or an even integer >= 2)");
+  }
+  errno = 0;
+  char* end = nullptr;
+  const long long v = std::strtoll(env_val, &end, 10);
+  if (errno != 0 || end == env_val || *end != '\0' || v < 0 || v > INT_MAX) {
+    fused_nl_abort("invalid GX_FUSED_NL_TILE_NM (expected auto, off, 0, or an even integer >= 2)");
+  }
+  if (v == 0) return TileNmOverride{TileNmOverride::Mode::off, 0};
+  if (v < 2 || (v % 2) != 0) {
+    fused_nl_abort("GX_FUSED_NL_TILE_NM must be 0/off, auto, or an even integer >= 2 to preserve 0-ULP FFT pairing");
+  }
+  return TileNmOverride{TileNmOverride::Mode::fixed, static_cast<int>(v)};
+}
+
+int ky_chunk_mb(const FusedNL::Geometry& g)
+{
+  int mb = 0;
+  with_ky_shape(g.ny, g.nl, g.apar, [&](auto s) { mb = decltype(s)::MB; });
+  return mb;
+}
+
+int rows_g_moments(const FusedNL::Geometry& g, int tile_nm)
+{
+  if (tile_nm < g.nm) return tile_nm + (g.apar ? 2 : 0);
+  const bool ghost_lo = g.apar && g.m_lo > 0;
+  const bool ghost_hi = g.apar && g.m_lo + g.nm < g.nm_glob;
+  return g.nm + (ghost_lo ? 1 : 0) + (ghost_hi ? 1 : 0);
+}
+
+size_t checked_mul_size(size_t a, size_t b, const char* what)
+{
+  if (a > 0 && b > std::numeric_limits<size_t>::max() / a) fused_nl_abort(what);
+  return a * b;
+}
+
+size_t checked_add_size(size_t a, size_t b, const char* what)
+{
+  if (a > std::numeric_limits<size_t>::max() - b) fused_nl_abort(what);
+  return a + b;
+}
+
+template <class Add>
+Add offset_add(Add add, size_t elem_off)
+{
+  if constexpr (IsStageEnd<Add>::value) {
+    if (add.l)  add.l  += elem_off;
+    if (add.r1) add.r1 += elem_off;
+    if (add.d)  add.d  += elem_off;
+  }
+  return add;
+}
+
 }  // namespace
 
 // kxstar (Grids::kxstar, double) to float, the value ikxstar_kernel multiplies by: one conversion per element (the
@@ -927,6 +1014,46 @@ bool FusedNL::supported(const Geometry& g)
 #endif
 }
 
+int FusedNL::select_tile_nm(const Geometry& g)
+{
+  const TileNmOverride ov = parse_tile_nm_override(std::getenv("GX_FUSED_NL_TILE_NM"));
+  if (g.nm <= 0) return 0;
+  if (ov.mode == TileNmOverride::Mode::off) return g.nm;
+  if (ov.mode == TileNmOverride::Mode::fixed) return std::min(ov.value, g.nm);
+
+  // Auto mode: keep standard grids untiled until Hermite-dependent scratch exceeds kTileAutoThresholdBytes.
+  const int mb = ky_chunk_mb(g);
+  if (mb <= 0 || g.nm <= mb || g.nx <= 0 || g.nz <= 0 || g.nl <= 0) return g.nm;
+  const int naky = evolved_ky_count(g.ny);
+  if (naky <= 0) return g.nm;
+  const bool ghost_lo = g.apar && g.m_lo > 0;
+  const bool ghost_hi = g.apar && g.m_lo >= 0 && g.nm_glob > g.m_lo && g.nm < (g.nm_glob - g.m_lo);
+  const char* const ov_msg = "FusedNL::select_tile_nm byte count overflow";
+  const size_t moment_rows = checked_mul_size(
+      checked_mul_size(static_cast<size_t>(naky), static_cast<size_t>(g.nx), ov_msg),
+      checked_mul_size(static_cast<size_t>(g.nz), static_cast<size_t>(g.nl), ov_msg), ov_msg);
+  auto hermite_scratch_bytes = [&](size_t rows_m, size_t out_m) -> size_t {
+    const size_t rows_bytes = scratch_checked_bytes(checked_mul_size(moment_rows, rows_m, ov_msg), sizeof(float4));
+    const size_t out_bytes = scratch_checked_bytes(checked_mul_size(moment_rows, out_m, ov_msg), sizeof(float2));
+    return checked_add_size(rows_bytes, out_bytes, ov_msg);
+  };
+  const size_t untiled_rows_m = static_cast<size_t>(g.nm) + (ghost_lo ? 1u : 0u) + (ghost_hi ? 1u : 0u);
+  const size_t untiled_bytes = hermite_scratch_bytes(untiled_rows_m, static_cast<size_t>(g.nm));
+  if (untiled_bytes <= kTileAutoThresholdBytes) return g.nm;
+
+  auto tiled_bytes = [&](int t) -> size_t {
+    const size_t rows_m = static_cast<size_t>(t) + (g.apar ? 2u : 0u);
+    return hermite_scratch_bytes(rows_m, static_cast<size_t>(t));
+  };
+
+  int chosen = mb;
+  for (int cand = mb; cand < g.nm; cand += mb) {
+    if (tiled_bytes(cand) <= kTileTargetBytes) chosen = cand;
+    else break;
+  }
+  return (chosen < g.nm && tiled_bytes(chosen) < untiled_bytes) ? chosen : g.nm;
+}
+
 struct FusedScratchCounts {
   size_t rows_g;
   size_t mixed_j;
@@ -934,27 +1061,26 @@ struct FusedScratchCounts {
   size_t kx_exb;
 };
 
-static FusedScratchCounts fused_scratch_counts(const FusedNL::Geometry& g)
+static FusedScratchCounts fused_scratch_counts(const FusedNL::Geometry& g, int tile_nm)
 {
   const int nyc = g.ny/2 + 1;
   const int naky = evolved_ky_count(g.ny);
-  const bool ghost_lo = g.apar && g.m_lo > 0;
-  const bool ghost_hi = g.apar && g.m_lo + g.nm < g.nm_glob;
-  const size_t slabs_g = element_count(g.nz, g.nl, g.nm);
+  const size_t slabs_out = element_count(g.nz, g.nl, tile_nm);
   const size_t slabs_j = element_count(g.nz, laguerre_nj(g.nl));
-  const size_t slabs_rows_g = element_count(g.nz, g.nl, g.nm + (ghost_lo ? 1 : 0) + (ghost_hi ? 1 : 0));
+  const size_t slabs_rows_g = element_count(g.nz, g.nl, rows_g_moments(g, tile_nm));
   const size_t naky_nx = element_count(naky, g.nx);
   return FusedScratchCounts{
       naky_nx * slabs_rows_g,
       naky_nx * slabs_j,
-      naky_nx * slabs_g,
+      naky_nx * slabs_out,
       g.kxstar ? element_count(g.nx, nyc) : 0,
   };
 }
 
 void FusedNL::reserve_scratch(const Geometry& g, PhaseCursor& scratch)
 {
-  const FusedScratchCounts c = fused_scratch_counts(g);
+  const int tile_nm = select_tile_nm(g);
+  const FusedScratchCounts c = fused_scratch_counts(g, tile_nm);
   scratch.reserve<float4>(c.rows_g);
   scratch.reserve<float4>(c.mixed_j);
   scratch.reserve<float2>(c.mixed_g);
@@ -966,13 +1092,15 @@ FusedNL::FusedNL(const Geometry& g, cudaStream_t G_stream, cudaStream_t f_stream
                  PhaseCursor* scratch)
   : g_(g), nyc_(g.ny/2 + 1), naky_(evolved_ky_count(g.ny)), nakx_(evolved_kx_count(g.nx)),
     ghost_lo_(g.apar && g.m_lo > 0), ghost_hi_(g.apar && g.m_lo + g.nm < g.nm_glob),
+    tile_nm_(select_tile_nm(g)),
     slabs_g_(element_count(g.nz, g.nl, g.nm)), slabs_j_(element_count(g.nz, laguerre_nj(g.nl))),
-    slabs_rows_g_(element_count(g.nz, g.nl, g.nm + (ghost_lo_ ? 1 : 0) + (ghost_hi_ ? 1 : 0))), G_stream_(G_stream),
+    slabs_out_(element_count(g.nz, g.nl, tile_nm_)),
+    slabs_rows_g_(element_count(g.nz, g.nl, rows_g_moments(g, tile_nm_))), G_stream_(G_stream),
     f_stream_(f_stream), kx_exb_(nullptr), rows_g_(nullptr), rows_chi_(nullptr), rows_apar_(nullptr), out_(nullptr),
-    tw_x_(nullptr), tw_y_(nullptr), scratch_owned_(scratch != nullptr)
+    tw_x_(nullptr), tw_y_(nullptr), scratch_owned_(scratch != nullptr), pending_{}
 {
   const size_t columns = chunks_of(naky_);
-  check_launch_grid(kx_grid_64(slabs_g_, columns),
+  check_launch_grid(kx_grid_64(slabs_out_, columns),
                     "FusedNL kx_forward_kernel (nl_fused.cu): G slabs x ky column chunks", iproc, comm);
   check_launch_grid(kx_grid_64(slabs_rows_g_, columns),
                     "FusedNL kx_inverse_kernel (nl_fused.cu): G slabs (with A_par's ghosts) x ky column chunks", iproc,
@@ -985,7 +1113,7 @@ FusedNL::FusedNL(const Geometry& g, cudaStream_t G_stream, cudaStream_t f_stream
     check_launch_grid(LaunchGrid64{blocks_covering(element_count(g.nx, nyc_), kConvertThreads), 1, 1},
                       "FusedNL fused_kxstar_to_float (nl_fused.cu)", iproc, comm);
 
-  const FusedScratchCounts c = fused_scratch_counts(g);
+  const FusedScratchCounts c = fused_scratch_counts(g, tile_nm_);
   rows_g_ = alloc_scratch_or_device<float4>(scratch, c.rows_g);
   rows_chi_ = alloc_scratch_or_device<float4>(scratch, c.mixed_j);
   out_ = alloc_scratch_or_device<float2>(scratch, c.mixed_g);
@@ -1036,6 +1164,23 @@ void FusedNL::rows_of(const cuComplex* f, float4* rows, size_t slabs, cudaStream
   });
 }
 
+void FusedNL::launch_ky_fused(const float4* rows_g_m0, int tile_len, int m_lo, bool has_lo, bool has_hi, float kxfac,
+                              float vt)
+{
+  const unsigned int rows = static_cast<unsigned int>(element_count(g_.nx, g_.nz));
+  with_ky_shape(g_.ny, g_.nl, g_.apar, [&](auto s) {
+    using SH = decltype(s);
+    if constexpr (SH::MB > 0 && SH::EM) {
+      const KyEmArgs a{rows_g_m0, rows_chi_, rows_apar_, out_, g_.ky, tw_y_, g_.nx,
+                       g_.nz, tile_len, naky_, m_lo, kxfac, vt, has_lo, has_hi};
+      ky_fused_em_kernel<SH><<<rows, SH::THREADS, 0, G_stream_>>>(a);
+    } else if constexpr (SH::MB > 0) {
+      const KyArgs a{rows_g_m0, rows_chi_, nullptr, out_, nullptr, g_.ky, tw_y_, g_.nx, g_.nz, tile_len, naky_, kxfac};
+      ky_fused_kernel<SH><<<rows, SH::THREADS, 0, G_stream_>>>(a);
+    }
+  });
+}
+
 void FusedNL::brackets(const cuComplex* G, const cuComplex* J0chi, const cuComplex* J0apar, float kxfac, float vt,
                        cudaEvent_t ghosts_ready)
 {
@@ -1047,6 +1192,15 @@ void FusedNL::brackets(const cuComplex* G, const cuComplex* J0chi, const cuCompl
     fused_kxstar_to_float<<<blocks, kConvertThreads, 0, G_stream_>>>(g_.kxstar, kx_exb_, n);
     checkCuda(cudaEventRecord(kx_exb_ready_, G_stream_));
     checkCuda(cudaStreamWaitEvent(f_stream_, kx_exb_ready_, 0));
+  }
+  if (tile_nm_ < g_.nm) {
+    // Tiled mode: run J0 transforms on f_stream_ now; forward_tiled() streams Hermite tiles of G on G_stream_
+    // (overlapping tile 0's kx_inverse with f_stream_ before waiting on j0_rows_done_).
+    rows_of(J0chi, rows_chi_, slabs_j_, f_stream_);
+    if (g_.apar) rows_of(J0apar, rows_apar_, slabs_j_, f_stream_);
+    checkCuda(cudaEventRecord(j0_rows_done_, f_stream_));
+    pending_ = PendingBrackets{G, kxfac, vt, ghosts_ready, true};
+    return;
   }
   // rows_g_ holds G's moments from -1 when its lower ghost is read (moment m at (m + ghost_lo_) moment_rows). The
   // interior moments first, then the wait for the ghost exchange, then the ghost planes: separate launches of the same
@@ -1063,28 +1217,16 @@ void FusedNL::brackets(const cuComplex* G, const cuComplex* J0chi, const cuCompl
   if (g_.apar) rows_of(J0apar, rows_apar_, slabs_j_, f_stream_);
   checkCuda(cudaEventRecord(j0_rows_done_, f_stream_));
   checkCuda(cudaStreamWaitEvent(G_stream_, j0_rows_done_, 0));
-
-  const unsigned int rows = static_cast<unsigned int>(element_count(g_.nx, g_.nz));
-  with_ky_shape(g_.ny, g_.nl, g_.apar, [&](auto s) {
-    using SH = decltype(s);
-    if constexpr (SH::MB > 0 && SH::EM) {
-      const KyEmArgs a{ghost_lo_ ? rows_g_ + moment_rows : rows_g_, rows_chi_, rows_apar_, out_, g_.ky, tw_y_, g_.nx,
-                       g_.nz, g_.nm, naky_, g_.m_lo, kxfac, vt, ghost_lo_, ghost_hi_};
-      ky_fused_em_kernel<SH><<<rows, SH::THREADS, 0, G_stream_>>>(a);
-    } else if constexpr (SH::MB > 0) {
-      const KyArgs a{rows_g_, rows_chi_, nullptr, out_, nullptr, g_.ky, tw_y_, g_.nx, g_.nz, g_.nm, naky_, kxfac};
-      ky_fused_kernel<SH><<<rows, SH::THREADS, 0, G_stream_>>>(a);
-    }
-  });
+  launch_ky_fused(rows_interior, g_.nm, g_.m_lo, ghost_lo_, ghost_hi_, kxfac, vt);
 }
 
 template <bool STAGE, class Add>
-void FusedNL::forward(cuComplex* res, R2CStore store, const cuComplex* G0, Add add)
+void FusedNL::launch_kx_forward(const float2* in, cuComplex* res, size_t slabs, R2CStore store, const cuComplex* G0,
+                                Add add)
 {
-  const float2* in = out_;
   const PhaseFold phase{reinterpret_cast<const float2*>(g_.phaseminus_ntft),
                         reinterpret_cast<const float2*>(g_.phaseminus_exb)};
-  const dim3 blocks = to_dim3(kx_grid_64(slabs_g_, chunks_of(naky_)));
+  const dim3 blocks = to_dim3(kx_grid_64(slabs, chunks_of(naky_)));
   const float scale = 1.f/static_cast<float>(g_.nx*g_.ny);  // mask_and_scale_kernel's __frcp_rn(nx ny): nx ny < 2^24
   const float2* g0 = reinterpret_cast<const float2*>(G0);
   with_length(g_.nx, [&](auto n) {
@@ -1093,11 +1235,94 @@ void FusedNL::forward(cuComplex* res, R2CStore store, const cuComplex* G0, Add a
     float2* out = reinterpret_cast<float2*>(res);
     const auto launch = [&](auto phased) {
       kx_forward_kernel<NX, decltype(phased)::value, STAGE, Add><<<blocks, threads, 0, G_stream_>>>(
-        in, out, phase, tw_x_, nyc_, naky_, g_.nz, static_cast<unsigned int>(slabs_g_), scale, store, g0, add);
+        in, out, phase, tw_x_, nyc_, naky_, g_.nz, static_cast<unsigned int>(slabs), scale, store, g0, add);
     };
     if (phase.ntft || phase.exb) launch(std::true_type());
     else                         launch(std::false_type());
   });
+}
+
+template <bool STAGE, class Add>
+void FusedNL::forward_tiled(cuComplex* res, R2CStore store, const cuComplex* G0, Add add)
+{
+  if (!pending_.valid) {
+    fused_nl_abort("tiled FusedNL::to_spectral* called before FusedNL::brackets()");
+  }
+  const size_t moment_g = element_count(nakx_, naky_, g_.nz, g_.nl);
+  const size_t moment_rows = element_count(naky_, g_.nx, g_.nz, g_.nl);
+  const size_t moment_slabs = element_count(g_.nz, g_.nl);
+  float4* const rows_interior = g_.apar ? rows_g_ + moment_rows : rows_g_;
+  bool waited_ghosts = false;
+
+  for (int m0 = 0; m0 < g_.nm; m0 += tile_nm_) {
+    const int len = std::min(tile_nm_, g_.nm - m0);
+    const bool is_first = (m0 == 0);
+    const bool is_last = (m0 + len == g_.nm);
+    const bool has_lo = g_.apar && (!is_first || ghost_lo_);
+    const bool has_hi = g_.apar && (!is_last || ghost_hi_);
+
+    if (!g_.apar) {
+      rows_of(pending_.G + static_cast<size_t>(m0)*moment_g, rows_g_,
+              static_cast<size_t>(len)*moment_slabs, G_stream_);
+      if (is_first && pending_.ghosts_ready) {
+        checkCuda(cudaStreamWaitEvent(G_stream_, pending_.ghosts_ready, 0));
+        waited_ghosts = true;
+      }
+    } else if (is_first) {
+      // Tile 0: tile_nm_ < g_.nm so moment len is interior; transform [0, len] in one launch.
+      rows_of(pending_.G, rows_interior, static_cast<size_t>(len + 1)*moment_slabs, G_stream_);
+      if (ghost_lo_) {
+        if (pending_.ghosts_ready) {
+          checkCuda(cudaStreamWaitEvent(G_stream_, pending_.ghosts_ready, 0));
+          waited_ghosts = true;
+        }
+        rows_of(pending_.G - moment_g, rows_g_, moment_slabs, G_stream_);
+      } else if (!ghost_hi_ && pending_.ghosts_ready) {
+        checkCuda(cudaStreamWaitEvent(G_stream_, pending_.ghosts_ready, 0));
+        waited_ghosts = true;
+      }
+    } else {
+      // Tile k >= 1 (A_par): carry the two boundary mixed rows (m0 - 1, m0) from the prior tile's slots
+      // [tile_nm_, tile_nm_ + 1] into [0, 1]. Because tile_nm_ >= 2, the ranges are disjoint, no kx_inverse
+      // work is duplicated, and an in-place res == pending_.G store on tile k - 1 never clobbers halo m0 - 1.
+      checkCuda(cudaMemcpyAsync(rows_g_, rows_g_ + static_cast<size_t>(tile_nm_)*moment_rows,
+                                2*moment_rows*sizeof(float4), cudaMemcpyDeviceToDevice, G_stream_));
+      const int interior_rem = (len - 1) + (is_last ? 0 : 1);
+      if (interior_rem > 0) {
+        rows_of(pending_.G + static_cast<size_t>(m0 + 1)*moment_g, rows_g_ + 2*moment_rows,
+                static_cast<size_t>(interior_rem)*moment_slabs, G_stream_);
+      }
+      if (is_last && ghost_hi_) {
+        if (pending_.ghosts_ready && !waited_ghosts) {
+          checkCuda(cudaStreamWaitEvent(G_stream_, pending_.ghosts_ready, 0));
+          waited_ghosts = true;
+        }
+        rows_of(pending_.G + static_cast<size_t>(g_.nm)*moment_g,
+                rows_g_ + static_cast<size_t>(len + 1)*moment_rows, moment_slabs, G_stream_);
+      }
+    }
+
+    if (is_first) {
+      checkCuda(cudaStreamWaitEvent(G_stream_, j0_rows_done_, 0));
+    }
+
+    launch_ky_fused(rows_interior, len, g_.m_lo + m0, has_lo, has_hi, pending_.kxfac, pending_.vt);
+
+    const size_t elem_off = static_cast<size_t>(m0)*moment_g;
+    const cuComplex* const g0_tile = G0 ? G0 + elem_off : nullptr;
+    launch_kx_forward<STAGE>(out_, res + elem_off, static_cast<size_t>(len)*moment_slabs, store,
+                             g0_tile, offset_add(add, elem_off));
+  }
+}
+
+template <bool STAGE, class Add>
+void FusedNL::forward(cuComplex* res, R2CStore store, const cuComplex* G0, Add add)
+{
+  if (tile_nm_ < g_.nm) {
+    forward_tiled<STAGE>(res, store, G0, add);
+    return;
+  }
+  launch_kx_forward<STAGE>(out_, res, slabs_g_, store, G0, add);
 }
 
 void FusedNL::to_spectral(cuComplex* res, R2CStore store)

@@ -3418,7 +3418,7 @@ TEST(M1CompactHost, FusedNLStageEndAndRk3StageOrderCompactContract)
       g_rt.device_alloc_log.clear();
       RungeKutta3 rk3(&linear, &nonlinear, &uncap, &pars, &grids, nullptr, nullptr, pars.dt);
       const std::vector<std::pair<void*, size_t>> rk3_allocs = g_rt.device_alloc_log;
-      ASSERT_EQ(rk3_allocs.size(), 7u);  // RhsScratch[0] + 2 species * {GRhs1, G_q1, G_q2}
+      ASSERT_EQ(rk3_allocs.size(), 5u);  // RhsScratch[0] + 2 species * {GRhs1, G_q1}; G_q2 omitted under stage_end_in_nl()
       for (const auto& kv : rk3_allocs) {
         EXPECT_EQ(kv.second, grids.size_G) << "RungeKutta3 scratch MomentsG must allocate compact grids.size_G";
       }
@@ -3440,6 +3440,7 @@ TEST(M1CompactHost, FusedNLStageEndAndRk3StageOrderCompactContract)
       const void* const rhs_linear_fn = reinterpret_cast<const void*>(&rhs_linear);
       const void* const j0phi_bpar_fn = reinterpret_cast<const void*>(&J0phiAndBparToGrid);
       const void* stage1_r1[2] = {nullptr, nullptr};
+      const void* stage1_q1[2] = {nullptr, nullptr};
       const void* shared_rhs_scratch = nullptr;
       size_t prev_end_op = 0;
 
@@ -3492,8 +3493,10 @@ TEST(M1CompactHost, FusedNLStageEndAndRk3StageOrderCompactContract)
             EXPECT_EQ(std::memcmp(&rec.add_val, &want_c.add1, sizeof(rk_arith::Scaled2)), 0);
             EXPECT_EQ(std::memcmp(&rec.k_val, &want_c.rebuild1, sizeof(rk_arith::Scaled2)), 0);
             stage1_r1[is] = rec.r1;
+            stage1_q1[is] = rec.res;
           } else if (st == 1) {
             if (is == 0) shared_rhs_scratch = rec.l;
+            EXPECT_EQ(rec.res, stage1_q1[is]) << "Stage 2 must update G_q1[is] in place when G_q2 is omitted";
             EXPECT_EQ(rec.l, shared_rhs_scratch);
             EXPECT_NE(rec.l, stage1_r1[is]);
             EXPECT_EQ(rec.r1, nullptr);
