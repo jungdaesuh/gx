@@ -204,11 +204,17 @@ struct PhaseFold {
 // ky < naky. Block (chunk of KYC columns, slab_y, slab_z); 2 KYC teams: thread -> column c = tid % KYC,
 // h = (tid / KYC) % 2 (0: i Kx f, 1: f), t = tid / (2 KYC), so a warp reads 8 consecutive ky of a kx row. Dealiased
 // kx rows are zero.
-// Target occupancy hint for kx_inverse / kx_forward (sm_80: <= 40 regs gives 1536 threads/SM = 75% occupancy).
+// Target occupancy hint for kx_inverse / kx_forward (sm_80: <= 40 regs gives 1536 threads/SM = 75% occupancy;
+// sm_120 caps resident blocks per SM at 24 rather than 32).
 constexpr int kx_min_blocks(int threads, int target_threads)
 {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  constexpr int kMaxBlocks = 24;
+#else
+  constexpr int kMaxBlocks = 32;
+#endif
   const int b = target_threads / threads;
-  return b > 32 ? 32 : (b < 1 ? 1 : b);
+  return b > kMaxBlocks ? kMaxBlocks : (b < 1 ? 1 : b);
 }
 
 template <int NX, KxFrom SRC, bool PHASED>
