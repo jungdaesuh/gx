@@ -300,7 +300,7 @@ TEST(EigensolverGPU, LinearSAlphaITGMatchesRK4AndSelfVerifiesResidual) {
 }
 
 // GPU kernel for 2x2 diagonal operator across ky = 1, 2:
-//   ky = 1: Codex #2 counterexample diag(0.25 - 200i, 0.08 - 0.22i)
+//   ky = 1: RK4-damped high-frequency leader diag(0.25 - 200i, 0.08 - 0.22i)
 //   ky = 2: injects NaN in RHS (must be marked FAILED, never CONVERGED).
 __global__ void diag2x2_and_nan_rhs_kernel(const cuComplex* __restrict__ G_in,
                                            cuComplex* __restrict__ G_out,
@@ -612,7 +612,7 @@ TEST(EigensolverGPU, RunGxExitCodesAndRestartPreservation) {
       EXPECT_EQ(after, alias_sentinel);
     }
 
-    // Temp-name safety (Codex Round-3 High #1): restart_to_file == <stem>.partial.restart.nc.partial
+    // Temp-name safety: restart_to_file == <stem>.partial.restart.nc.partial
     // must NOT be truncated or removed by partial restart temp creation (exclusive mkstemp used).
     const std::string old_tmp_path = part_rst + ".partial";
     const std::string tmp_sentinel = "ORDINARY_AT_PFILE_DOT_PARTIAL_MUST_SURVIVE";
@@ -638,7 +638,7 @@ TEST(EigensolverGPU, RunGxExitCodesAndRestartPreservation) {
     }
     ASSERT_TRUE(std::filesystem::exists(part_rst));
 
-    // Active restart input alias refusal (Codex Round-3 High #1): resuming from restart_from_file == part_rst
+    // Active restart input alias refusal: resuming from restart_from_file == part_rst
     // with distinct restart_to_file == ord_rst must refuse without modifying part_rst or ord_rst.
     const std::string valid_part_bytes = [&]() {
       std::ifstream in(part_rst, std::ios::binary);
@@ -715,7 +715,7 @@ TEST(EigensolverGPU, RunGxExitCodesAndRestartPreservation) {
   }
 }
 
-// GPU kernel for Codex Round-3 Medium #4 9-mode counterexample (Nm = 9) that exercises the
+// GPU kernel for 9-mode RK4-damped counterexample (Nm = 9) that exercises the
 // candidate selector at full dimension d == 9 (eval_candidates == 9):
 //   m = 0:     lambda_0 = 0.25 - 200i         (|P_4(0.01*lam_0)| = 0.74797, 9th by |mu|)
 //   m = 1..8:  lambda_m = (0.080 - 0.001*(m-1)) - (0.22 + 14.0*(m-1))i
@@ -757,7 +757,7 @@ class Diag9x9Linear : public Linear {
 };
 
 TEST(EigensolverGPU, NineModeRK4DampedSelectsPhysicalLeader) {
-  // Codex Round-2 Priority #1: 9D complete basis where top-4 |P_4| modes are all 0.080..0.077 - 0.22i,
+  // 9D complete basis where top-4 |P_4| modes are all 0.080..0.077 - 0.22i,
   // while the physical leader 0.25 - 200i has |P_4| = 0.748 (9th by |mu|). GPU must evaluate all 9
   // Schur Ritz vectors and select 0.25 - 200i.
   const std::string deck_str =
@@ -807,7 +807,7 @@ TEST(EigensolverGPU, NineModeRK4DampedSelectsPhysicalLeader) {
   EXPECT_NEAR(report.modes[1].omega, 200.0, 1.0e-3);
 }
 
-// GPU kernel for Codex Round-2 #1 tight-tolerance counterexample:
+// GPU kernel for tight-tolerance FP32 residual roundoff counterexample:
 //   Stored FP32 g = (0.6f, 0.8f), Lg = float32(float32(0.08f) * g).
 //   Reported FP64 Rayleigh quotient is 0.08000000077486033; true residuals against it are
 //   abs_res = 2.44379039e-9, rel_res = 1.52736898e-8, so tol = 1e-10 MUST NOT falsely pass!
@@ -847,7 +847,7 @@ class Scalar008Linear : public Linear {
 
 TEST(EigensolverGPU, TightTolDoubleFloatResidualRejectsFalseZero) {
   // Choose dt = tau = 1e-7 so RK4(dt) leaves unit FP32 vector V[0] = (0.6f, 0.8f) invariant,
-  // driving direct verification on the literal Codex vector g = (0.6f, 0.8f), Lg = f32(0.08f * g).
+  // driving direct verification on the FP32 vector g = (0.6f, 0.8f), Lg = f32(0.08f * g).
   const std::string deck_str =
       "[Dimensions]\n"
       " ntheta = 1\n nperiod = 1\n nky = 2\n nkx = 1\n nhermite = 2\n nlaguerre = 1\n nspecies = 1\n"
@@ -880,7 +880,7 @@ TEST(EigensolverGPU, TightTolDoubleFloatResidualRejectsFalseZero) {
   init_h[1 + 1 * grids.Naky] = make_cuComplex(0.8f, 0.0f);
   CP_TO_GPU(G_sp.G(), init_h.data(), init_h.size() * sizeof(cuComplex));
 
-  // 1. Direct GPU kernel check on Codex's literal FP32 vector g = (0.6f, 0.8f), Lg = float32(0.08f * g):
+  // 1. Direct GPU kernel check on FP32 vector g = (0.6f, 0.8f), Lg = float32(0.08f * g):
   //    must match exact FP64 Rayleigh quotient 0.08000000077486033 and residuals
   //    abs_res = 2.44379039e-9, rel_res = 1.52736898e-8 (rejecting tol = 1e-10).
   {
@@ -903,7 +903,7 @@ TEST(EigensolverGPU, TightTolDoubleFloatResidualRejectsFalseZero) {
     EXPECT_GT(rv.rel_residual, 1.0e-10);
   }
 
-  // 1b. Codex Round-3 High #3 (tiny FTZ witness): g = (1, 0), Lg = (0, 2^-70).
+  // 1b. Tiny FTZ witness: g = (1, 0), Lg = (0, 2^-70).
   //     Without power-of-two scaling before squaring, (2^-70)^2 = 2^-140 flushes to 0 under FTZ
   //     and falsely passes tol = 1e-23. Scaled GPU kernel must recover abs_res = 2^-70, rel_res = 1.0.
   {
@@ -928,7 +928,7 @@ TEST(EigensolverGPU, TightTolDoubleFloatResidualRejectsFalseZero) {
     EXPECT_GT(rv.rel_residual, 1.0e-23);
   }
 
-  // 1c. Codex Round-3 High #3 (huge overflow witness): g = (1, 0), Lg = (0, 2^70).
+  // 1c. Huge overflow witness: g = (1, 0), Lg = (0, 2^70).
   //     Without power-of-two scaling before squaring, (2^70)^2 = 2^140 overflows FP32 to +Inf.
   //     Scaled GPU kernel must remain finite and recover abs_res = 2^70, rel_res = 1.0.
   {
@@ -949,7 +949,7 @@ TEST(EigensolverGPU, TightTolDoubleFloatResidualRejectsFalseZero) {
     EXPECT_NEAR(rv.rel_residual, 1.0, 1.0e-6);
   }
 
-  // 1d. Codex Round-4 High #1 (subnormal-difference witness at m = 2^-126):
+  // 1d. Subnormal-difference witness at m = 2^-126:
   //     16-component g = (1/4, ..., 1/4), Lg = (8*m, 8*2m) => lam = 6*m, every residual entry
   //     (Lg - lam*g)_i = +-m/2 = +-2^-127 is subnormal and FTZ-flushes to 0 if subtracted unscaled!
   //     Pre-scaled GPU kernel must recover abs_res = 2*m (~2.3509887e-38), rel_res = 2/(sqrt(40)+6)
@@ -983,7 +983,7 @@ TEST(EigensolverGPU, TightTolDoubleFloatResidualRejectsFalseZero) {
     EXPECT_FALSE(rv.certifies_tolerance(md));
   }
 
-  // 1e. Codex Round-5 High #1 (17-component mixed-scale witness at tol = m = 2^-126):
+  // 1e. 17-component mixed-scale witness at tol = m = 2^-126:
   //     g = (1, 16 * 2^-103), Lg = (1, 16 * (2^-103 + m)), op_scale = 1 =>
   //     err_bound = sqrt(17) * 1e-12 * 1.0 >> m => strict certification MUST be declined!
   {
@@ -1011,7 +1011,7 @@ TEST(EigensolverGPU, TightTolDoubleFloatResidualRejectsFalseZero) {
     EXPECT_FALSE(rv.certifies_tolerance(md)) << "17-component mixed-scale witness must NOT certify tol = 2^-126";
   }
 
-  // 1f. Codex Round-5 High #1 (collinear witness at tol = 1e-20):
+  // 1f. Collinear witness at tol = 1e-20:
   //     g = 0x1.6a09e6p-1f, Lg = 0x1.000002p-5f => DF/FTZ uncertainty ~1e-13 >> 1e-20 =>
   //     strict certification at tol = 1e-20 MUST be declined (while tol = 1e-6 certifies cleanly).
   {
@@ -1032,7 +1032,7 @@ TEST(EigensolverGPU, TightTolDoubleFloatResidualRejectsFalseZero) {
     EXPECT_TRUE(rv.certifies_tolerance(1.0e-6)) << "collinear witness should certify realistic tol = 1e-6";
   }
 
-  // 1f2. Codex Round-6 High #1 (17-component input-subnormal witness at tol = m = 2^-126):
+  // 1f2. 17-component input-subnormal witness at tol = m = 2^-126:
   //      g = (1, 0..0), Lg = (m, 16 * m/2) where m/2 = 2^-127 is binary32 subnormal (flushed by FTZ).
   //      Input-subnormal FTZ term sqrt(2*N) * FLT_MIN * (1 + |lam|) bounds the flush error >= 5.83*m,
   //      declining strict certification at tol = m (and similarly when Lg = (0, 16 * m/2)).

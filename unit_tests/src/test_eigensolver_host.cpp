@@ -283,7 +283,7 @@ void test_schur_reorder_invariance() {
 }
 
 void test_rk4_damped_high_freq_dominant_selection() {
-  // Codex Round-1 #2 exact counterexample:
+  // 2-mode RK4-damped high-frequency leader counterexample:
   //   lambda_1 = 0.25 - 200i, lambda_2 = 0.08 - 0.22i, dt = 0.01 (n_sub = 1).
   //   |P_4(dt * lambda_1)| = 0.747973 < |P_4(dt * lambda_2)| = 1.000800,
   //   so naive |mu| ranking picks lambda_2. Physical Rayleigh ranking across the Krylov
@@ -315,7 +315,7 @@ void test_rk4_damped_high_freq_dominant_selection() {
   check_near(kr.pairs[0].omega, 200.0, 1e-10, "rk4_damped_2x2 selected matching omega");
   check_near(kr.pairs[0].rel_residual, 0.0, 1e-11, "rk4_damped_2x2 direct residual");
 
-  // Codex Round-2 #2 exact 9-mode counterexample:
+  // 9-mode RK4-damped high-frequency leader counterexample:
   //   lambda_0 = 0.25 - 200i, lambda_{j+1} = (0.080 - 0.001*j) - 0.22i for j = 0..7, dt = 0.01 (n_sub = 1).
   //   In the complete 9D basis, all 8 slower modes have larger |P_4(dt*lam)| than lambda_0,
   //   so any top-4 cutoff fails; evaluating all 9 Ritz vectors must select 0.25 - 200i.
@@ -348,7 +348,7 @@ void test_rk4_damped_high_freq_dominant_selection() {
 }
 
 void test_eval_counter_int64_boundary() {
-  // Codex Round-2 #9 boundary: dt = 1/1024, tau = 524288 => n_sub = 2^29 = 536870912.
+  // int64 evaluation-count boundary: dt = 1/1024, tau = 524288 => n_sub = 2^29 = 536870912.
   // 4 * n_sub = 2^31 = 2147483648 exceeds signed 32-bit INT_MAX and must accumulate cleanly in int64_t.
   const double dt = 1.0 / 1024.0;
   const double tau = 524288.0;
@@ -411,7 +411,7 @@ void test_rayleigh_validation_rejects_degenerate() {
   check_true(std::isinf(ood.abs_err_bound) && std::isinf(ood.rel_err_bound), "out-of-domain bounds must be +inf");
   check_true(!ood.certifies_tolerance(1.0), "out-of-domain must never strictly certify");
 
-  // Codex Round-7 High #1 compact replay: N = 2^30 real slice with g[i] = 2^-15 (unit norm),
+  // Large-slice reduction-depth replay: N = 2^30 real slice with g[i] = 2^-15 (unit norm),
   // x = 0x1.99999ap-24f, x' = nextafterf(x, +inf), alternating signs of Lg[i] with |Lg[i]| = x'
   // on the first 256 indices of each of 64 chunks and x elsewhere, tol = 0x1.99999ap-9f.
   // Exact residual^2 exceeds tol^2 by 16384*(x'^2 - x^2) > 0, while 65,536 sequential per-thread
@@ -481,11 +481,11 @@ void test_rayleigh_validation_rejects_degenerate() {
     const double res2 = std::ldexp(res2_s, -2 * sh_pre);
     const gx_eig::RayleighValidation rv = gx_eig::validate_rayleigh_reductions(
         0.0, 0.0, 1.0, res2, res2, 1.0e-30, static_cast<double>(xp), N, 1);
-    check_true(rv.valid, "Codex R7 N=2^30 replay valid");
+    check_true(rv.valid, "large-slice N=2^30 replay valid");
     check_true(rv.abs_residual < static_cast<double>(tol_f),
-               "Codex R7 N=2^30 measured residual underestimates below tol");
+               "large-slice N=2^30 measured residual underestimates below tol");
     check_true(!rv.certifies_tolerance(static_cast<double>(tol_f)),
-               "Codex R7 N=2^30 counterexample MUST NOT certify tol");
+               "large-slice N=2^30 reduction-depth counterexample MUST NOT certify tol");
   }
 }
 
