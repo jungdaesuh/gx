@@ -201,13 +201,24 @@ struct PhaseFold {
 };
 
 // compact spectral f (ky + naky (iakx + nakx slab)) -> rows (ky + naky (x + NX slab)) = {IFFT_x(i Kx f), IFFT_x(f)},
-// ky < naky. Block (slab, chunk of KYC columns); 2 KYC teams: thread -> column c = tid % KYC, h = (tid / KYC) % 2
-// (0: i Kx f, 1: f), t = tid / (2 KYC), so a warp reads 8 consecutive ky of a kx row. Dealiased kx rows are zero.
-template <int NX, KxFrom SRC>
-__global__ void __launch_bounds__(2*KYC*TeamCfg<NX>::T)
-kx_inverse_kernel(const float2* __restrict__ f, float4* __restrict__ rows, KxFactor k, PhaseFold phase,
-                  const float2* __restrict__ tw_g, int nyc, int naky, int nz)
+// ky < naky. Block (chunk of KYC columns, slab_y, slab_z); 2 KYC teams: thread -> column c = tid % KYC,
+// h = (tid / KYC) % 2 (0: i Kx f, 1: f), t = tid / (2 KYC), so a warp reads 8 consecutive ky of a kx row. Dealiased
+// kx rows are zero.
+// Target occupancy hint for kx_inverse / kx_forward (sm_80: <= 40 regs gives 1536 threads/SM = 75% occupancy).
+constexpr int kx_min_blocks(int threads, int target_threads)
 {
+  const int b = target_threads / threads;
+  return b > 32 ? 32 : (b < 1 ? 1 : b);
+}
+
+template <int NX, KxFrom SRC, bool PHASED>
+__global__ void __launch_bounds__(2*KYC*TeamCfg<NX>::T, kx_min_blocks(2*KYC*TeamCfg<NX>::T, 1536))
+kx_inverse_kernel(const float2* __restrict__ f, float4* __restrict__ rows, KxFactor k,
+                  [[maybe_unused]] PhaseFold phase, const float2* __restrict__ tw_g, [[maybe_unused]] int nyc,
+                  int naky, [[maybe_unused]] int nz, unsigned int total_slabs)
+{
+  const unsigned int slab = blockIdx.y + blockIdx.z*gridDim.y;
+  if (slab >= total_slabs) return;
   constexpr int T = TeamCfg<NX>::T;
   constexpr int NTM = 2*KYC;  // teams; scratch interleaved, position p of team k at buf[p NTM + k], so the teams of a
                               // warp (which access the same p) fall on different banks
@@ -217,37 +228,52 @@ kx_inverse_kernel(const float2* __restrict__ f, float4* __restrict__ rows, KxFac
   const int tid = threadIdx.x;
   for (int i = tid; i < NX; i += blockDim.x) tw[i] = tw_g[i];
   const int c = tid % KYC, h = (tid/KYC) % 2, t = tid/(2*KYC);
-  const int nchunk = (naky + KYC - 1)/KYC;
-  const size_t slab = blockIdx.x/nchunk;
-  const int ky0 = (blockIdx.x % nchunk)*KYC, ky = ky0 + c;
+  const int ky = static_cast<int>(blockIdx.x)*KYC + c;
   const bool active = ky < naky;
   constexpr int nakx = evolved_kx_count(NX);
   constexpr int kxmax = nakx / 2;
-  const float2* fs = f + static_cast<size_t>(naky)*nakx*slab;
+  constexpr int R0 = TeamCfg<NX>::Rad::r[0];
   float2 v[FFT::E];
   if (active) {
-#pragma unroll
-    for (int e = 0; e < FFT::E; e++) {
-      const int n = FFT::in_pos(t, e), ik = n < NX/2 + 1 ? n : n - NX;
-      if (ik <= kxmax && ik >= -kxmax) {
-        const float2 g = fs[ky + naky*fft_kx_to_compact_kx(n, NX, nakx)];
-        if (h == 1)                             v[e] = g;
-        else if constexpr (SRC == KxFrom::kx)     v[e] = c_mul(make_float2(0.f, k.kx[n]), g);
-        else if constexpr (SRC == KxFrom::kx_exb) v[e] = c_mul(make_float2(0.f, k.kx_exb[ky + nyc*n]), g);
-        else                                    v[e] = c_mul(k.iKx[ky + (size_t) nyc*(n + NX*(slab % nz))], g);
-      } else {
+    const float2* fs = f + ky + static_cast<size_t>(naky)*nakx*slab;
+    auto load_kx = [&](int n, int ckx) -> float2 {
+      const float2 g = fs[naky*ckx];
+      if (h == 1)                               return g;
+      else if constexpr (SRC == KxFrom::kx)     return c_mul(make_float2(0.f, k.kx[n]), g);
+      else if constexpr (SRC == KxFrom::kx_exb) return c_mul(make_float2(0.f, k.kx_exb[ky + nyc*n]), g);
+      else                                      return c_mul(k.iKx[ky + (size_t) nyc*(n + NX*(slab % nz))], g);
+    };
+    unroll_idx<FFT::E>([&](auto ei) {
+      constexpr int e = decltype(ei)::value;
+      constexpr int n_lo = T*(e/R0) + (e % R0)*(NX/R0);
+      constexpr int n_hi = n_lo + T - 1;
+      const int n = n_lo + t;
+      if constexpr (n_hi <= kxmax) {
+        v[e] = load_kx(n, n);
+      } else if constexpr (n_lo >= NX - kxmax) {
+        v[e] = load_kx(n, n - (NX - nakx));
+      } else if constexpr (n_lo > kxmax && n_hi < NX - kxmax) {
         v[e] = make_float2(0.f, 0.f);
+      } else {
+        if (n <= kxmax)            v[e] = load_kx(n, n);
+        else if (n >= NX - kxmax)  v[e] = load_kx(n, n - (NX - nakx));
+        else                       v[e] = make_float2(0.f, 0.f);
       }
-    }
+    });
   }
   FFT::run(v, buf + h*KYC + c, tw, t, active);
-  for (int i = tid; i < KYC*NX; i += blockDim.x) {
-    const int cc = i % KYC, x = i/KYC, kyy = ky0 + cc;
-    if (kyy < naky) {
-      const int z = static_cast<int>(slab % nz);
-      const float2 d = phase.apply(buf[x*NTM + cc], kyy, x, z, NX, nyc);
-      const float2 g = phase.apply(buf[x*NTM + KYC + cc], kyy, x, z, NX, nyc);
-      rows[kyy + (size_t) naky*(x + NX*slab)] = make_float4(d.x, d.y, g.x, g.y);
+  if (active) {
+    [[maybe_unused]] const int z = PHASED ? static_cast<int>(slab % nz) : 0;
+    float4* rslab = rows + ky + static_cast<size_t>(naky)*NX*slab;
+#pragma unroll 1
+    for (int x = tid/KYC; x < NX; x += 2*T) {
+      float2 d = buf[x*NTM + c];
+      float2 g = buf[x*NTM + KYC + c];
+      if constexpr (PHASED) {
+        d = phase.apply(d, ky, x, z, NX, nyc);
+        g = phase.apply(g, ky, x, z, NX, nyc);
+      }
+      rslab[naky*x] = make_float4(d.x, d.y, g.x, g.y);
     }
   }
 }
@@ -758,19 +784,15 @@ __device__ __forceinline__ void stage_end_store(const StageEndArg<END, Coef>& e,
 // only, B2e) StageEndArg: x stays in a register and an RK3 stage end follows (stage_end_store): res is the stage end's
 // out (Gnew, or G in stage 3) and gets the stage end's value, and R1 (stage 1) its derivative; x is not stored.
 template <int NX, bool PHASED, bool STAGE, class Add>
-__global__ void __launch_bounds__(KYC*TeamCfg<NX>::T)
+__global__ void __launch_bounds__(KYC*TeamCfg<NX>::T, kx_min_blocks(KYC*TeamCfg<NX>::T, 1536))
 kx_forward_kernel(const float2* __restrict__ in, float2* res, PhaseFold phase, const float2* __restrict__ tw_g,
-                  [[maybe_unused]] int nyc, int naky, int nz, float scale, R2CStore store, const float2* g0,
-                  Add add_arg)
+                  [[maybe_unused]] int nyc, int naky, [[maybe_unused]] int nz, unsigned int total_slabs, float scale,
+                  R2CStore store, const float2* g0, Add add_arg)
 {
+  const unsigned int slab = blockIdx.y + blockIdx.z*gridDim.y;
+  if (slab >= total_slabs) return;
   constexpr bool END = IsStageEnd<Add>::value;
   static_assert(STAGE || !END, "a stage end follows the stage add");
-  const rk_arith::Scaled2 add = [&] {
-    if constexpr (END) return coef_value(add_arg.add); else return coef_value(add_arg);
-  }();
-  [[maybe_unused]] const rk_arith::Scaled2 k_end = [&] {
-    if constexpr (END) return coef_value(add_arg.k); else return rk_arith::Scaled2{};
-  }();
   constexpr int T = TeamCfg<NX>::T;
   using FFT = TeamFFT<NX, T, false, typename TeamCfg<NX>::Rad, KYC>;
   __shared__ float2 buf[NX*KYC];
@@ -778,60 +800,83 @@ kx_forward_kernel(const float2* __restrict__ in, float2* res, PhaseFold phase, c
   const int tid = threadIdx.x;
   for (int i = tid; i < NX; i += blockDim.x) tw[i] = tw_g[i];
   const int c = tid % KYC, t = tid/KYC;
-  const int nchunk = (naky + KYC - 1)/KYC;
-  const size_t slab = blockIdx.x/nchunk;
-  const int ky0 = (blockIdx.x % nchunk)*KYC, ky = ky0 + c;
+  const int ky = static_cast<int>(blockIdx.x)*KYC + c;
   const bool active = ky < naky;
   constexpr int nakx = evolved_kx_count(NX);
   float2 v[FFT::E];
   if (active) {
-    const int z = static_cast<int>(slab % nz);
+    [[maybe_unused]] const int z = PHASED ? static_cast<int>(slab % nz) : 0;
+    const float2* in_ky = in + ky + static_cast<size_t>(naky)*NX*slab;
 #pragma unroll
     for (int e = 0; e < FFT::E; e++) {
       const int x = FFT::in_pos(t, e);
-      v[e] = in[ky + (size_t) naky*(x + NX*slab)];
+      v[e] = in_ky[naky*x];
       if constexpr (PHASED) v[e] = phase.apply(v[e], ky, x, z, NX, nyc);
     }
   }
   FFT::run(v, buf + c, tw, t, active);
-  float2* rs = res + static_cast<size_t>(naky)*nakx*slab;
-  // assign: res = value; onto_zero: res = (+0) + value; accumulate: res = res + value
-  auto put = [&](float2& r, float2 value) {
-    if (store == R2CStore::assign) { r = value; return; }
-    const float2 base = store == R2CStore::accumulate ? r : make_float2(0.f, 0.f);
-    r = make_float2(base.x + value.x, base.y + value.y);
-  };
-  // STAGE: x = add(g0, (+0) + value) at element j of the slab; res = x, or with a stage end (END) its outputs from x
-  const float2* g0s = STAGE ? g0 + static_cast<size_t>(naky)*nakx*slab : nullptr;
-  auto stage_put = [&](size_t j, float2 value) {
-    const float2 b = g0s[j];
-    if constexpr (END) {  // the stage end's arrays at the slab of res
-      const size_t at = static_cast<size_t>(naky)*nakx*slab + j;
-      stage_end_store(add_arg, add, k_end, at, res,
-                      make_float2(rk_arith::nl_add_onto_zero(add, b.x, value.x),
-                                  rk_arith::nl_add_onto_zero(add, b.y, value.y)), b);
-    } else {
-      rs[j] = make_float2(rk_arith::nl_add_onto_zero(add, b.x, value.x), rk_arith::nl_add_onto_zero(add, b.y, value.y));
-    }
-  };
-  for (int i = tid; i < KYC*nakx; i += blockDim.x) {
-    const int cc = i % KYC, iakx = i/KYC, kyy = ky0 + cc;
-    if (kyy < naky) {
+  if (active) {
+    const rk_arith::Scaled2 add = [&] {
+      if constexpr (END) return coef_value(add_arg.add); else return coef_value(add_arg);
+    }();
+    [[maybe_unused]] const rk_arith::Scaled2 k_end = [&] {
+      if constexpr (END) return coef_value(add_arg.k); else return rk_arith::Scaled2{};
+    }();
+    const size_t base_ky = static_cast<size_t>(naky)*nakx*slab + ky;
+    float2* rs = res + base_ky;
+    // assign: res = value; onto_zero: res = (+0) + value; accumulate: res = res + value
+    auto put = [&](float2& r, float2 value) {
+      if (store == R2CStore::assign) { r = value; return; }
+      const float2 base = store == R2CStore::accumulate ? r : make_float2(0.f, 0.f);
+      r = make_float2(base.x + value.x, base.y + value.y);
+    };
+    // STAGE: x = add(g0, (+0) + value) at element j of the slab; res = x, or with a stage end (END) its outputs from x
+    const float2* g0s = STAGE ? g0 + base_ky : nullptr;
+    auto stage_put = [&](int off, float2 value) {
+      const float2 b = g0s[off];
+      if constexpr (END) {  // the stage end's arrays at the slab of res
+        const size_t at = base_ky + off;
+        stage_end_store(add_arg, add, k_end, at, res,
+                        make_float2(rk_arith::nl_add_onto_zero(add, b.x, value.x),
+                                    rk_arith::nl_add_onto_zero(add, b.y, value.y)), b);
+      } else {
+        rs[off] = make_float2(rk_arith::nl_add_onto_zero(add, b.x, value.x),
+                              rk_arith::nl_add_onto_zero(add, b.y, value.y));
+      }
+    };
+#pragma unroll 1
+    for (int iakx = t; iakx < nakx; iakx += T) {
       const int kxi = compact_kx_to_fft_kx(iakx, NX, nakx);
-      const bool evolved = !(iakx == 0 && kyy == 0);
-      const float2 z = buf[kxi*KYC + cc];
-      const size_t j = kyy + static_cast<size_t>(naky)*iakx;
+      const bool evolved = !(iakx == 0 && ky == 0);
+      const float2 z = buf[kxi*KYC + c];
+      const int off = naky*iakx;
       if constexpr (STAGE)  // the multiply as the onto_zero store computes it (FMUL, not contracted across the select)
-        stage_put(j, evolved ? make_float2(rk_arith::fmul(scale, z.x), rk_arith::fmul(scale, z.y))
-                             : make_float2(0.f, 0.f));
+        stage_put(off, evolved ? make_float2(rk_arith::fmul(scale, z.x), rk_arith::fmul(scale, z.y))
+                               : make_float2(0.f, 0.f));
       else
-        put(rs[j], evolved ? make_float2(scale*z.x, scale*z.y) : make_float2(0.f, 0.f));
+        put(rs[off], evolved ? make_float2(scale*z.x, scale*z.y) : make_float2(0.f, 0.f));
     }
   }
 }
 
 // A launch grid in 64 bits, checked before it narrows to the launch's unsigned int (check_launch_grid)
 struct LaunchGrid64 { std::uint64_t x, y, z; };
+
+// 2D/3D grid for kx_inverse / kx_forward: blockIdx.x = ky chunk (fastest, keeping same-slab chunks adjacent in L2),
+// blockIdx.y + blockIdx.z * gridDim.y = slab (avoids runtime 32-bit blockIdx.x / nchunk division).
+LaunchGrid64 kx_grid_64(size_t slabs, size_t columns)
+{
+  static_assert(kGridYZMax * kGridYZMax <= UINT_MAX, "slab index blockIdx.y + blockIdx.z * gridDim.y fits uint32");
+  if (slabs <= kGridYZMax) return LaunchGrid64{columns, slabs, 1};
+  const size_t gz = (slabs + kGridYZMax - 1)/kGridYZMax;
+  const size_t gy = (slabs + gz - 1)/gz;
+  return LaunchGrid64{columns, gy, gz};
+}
+
+dim3 to_dim3(LaunchGrid64 g)
+{
+  return dim3(static_cast<unsigned int>(g.x), static_cast<unsigned int>(g.y), static_cast<unsigned int>(g.z));
+}
 
 }  // namespace
 
@@ -921,12 +966,12 @@ FusedNL::FusedNL(const Geometry& g, cudaStream_t G_stream, cudaStream_t f_stream
     tw_x_(nullptr), tw_y_(nullptr), scratch_owned_(scratch != nullptr)
 {
   const size_t columns = chunks_of(naky_);
-  check_launch_grid(LaunchGrid64{slabs_g_*columns, 1, 1},
+  check_launch_grid(kx_grid_64(slabs_g_, columns),
                     "FusedNL kx_forward_kernel (nl_fused.cu): G slabs x ky column chunks", iproc, comm);
-  check_launch_grid(LaunchGrid64{slabs_rows_g_*columns, 1, 1},
+  check_launch_grid(kx_grid_64(slabs_rows_g_, columns),
                     "FusedNL kx_inverse_kernel (nl_fused.cu): G slabs (with A_par's ghosts) x ky column chunks", iproc,
                     comm);
-  check_launch_grid(LaunchGrid64{slabs_j_*columns, 1, 1},
+  check_launch_grid(kx_grid_64(slabs_j_, columns),
                     "FusedNL kx_inverse_kernel (nl_fused.cu): J0 slabs x ky column chunks", iproc, comm);
   check_launch_grid(LaunchGrid64{element_count(g.nx, g.nz), 1, 1}, "FusedNL ky_fused_kernel (nl_fused.cu): (x, z) rows",
                     iproc, comm);
@@ -967,17 +1012,21 @@ void FusedNL::rows_of(const cuComplex* f, float4* rows, size_t slabs, cudaStream
   const KxFactor k{g_.kx, kx_exb_, reinterpret_cast<const float2*>(g_.iKx)};
   const PhaseFold phase{reinterpret_cast<const float2*>(g_.phase_ntft), reinterpret_cast<const float2*>(g_.phase_exb)};
   const float2* fs = reinterpret_cast<const float2*>(f);
-  const unsigned int blocks = static_cast<unsigned int>(slabs*chunks_of(naky_));
+  const dim3 blocks = to_dim3(kx_grid_64(slabs, chunks_of(naky_)));
   with_length(g_.nx, [&](auto n) {
     constexpr int NX = decltype(n)::value;
     constexpr unsigned int threads = 2*KYC*TeamCfg<NX>::T;
-    const auto launch = [&](auto src) {
-      kx_inverse_kernel<NX, decltype(src)::value><<<blocks, threads, 0, stream>>>(fs, rows, k, phase, tw_x_, nyc_, naky_,
-                                                                                  g_.nz);
+    const auto launch = [&](auto src, auto phased) {
+      kx_inverse_kernel<NX, decltype(src)::value, decltype(phased)::value><<<blocks, threads, 0, stream>>>(
+        fs, rows, k, phase, tw_x_, nyc_, naky_, g_.nz, static_cast<unsigned int>(slabs));
     };
-    if (g_.iKx)         launch(std::integral_constant<KxFrom, KxFrom::iKx>());
-    else if (g_.kxstar) launch(std::integral_constant<KxFrom, KxFrom::kx_exb>());
-    else                launch(std::integral_constant<KxFrom, KxFrom::kx>());
+    const auto launch_src = [&](auto src) {
+      if (phase.ntft || phase.exb) launch(src, std::true_type());
+      else                         launch(src, std::false_type());
+    };
+    if (g_.iKx)         launch_src(std::integral_constant<KxFrom, KxFrom::iKx>());
+    else if (g_.kxstar) launch_src(std::integral_constant<KxFrom, KxFrom::kx_exb>());
+    else                launch_src(std::integral_constant<KxFrom, KxFrom::kx>());
   });
 }
 
@@ -1029,7 +1078,7 @@ void FusedNL::forward(cuComplex* res, R2CStore store, const cuComplex* G0, Add a
   const float2* in = out_;
   const PhaseFold phase{reinterpret_cast<const float2*>(g_.phaseminus_ntft),
                         reinterpret_cast<const float2*>(g_.phaseminus_exb)};
-  const unsigned int blocks = static_cast<unsigned int>(slabs_g_*chunks_of(naky_));
+  const dim3 blocks = to_dim3(kx_grid_64(slabs_g_, chunks_of(naky_)));
   const float scale = 1.f/static_cast<float>(g_.nx*g_.ny);  // mask_and_scale_kernel's __frcp_rn(nx ny): nx ny < 2^24
   const float2* g0 = reinterpret_cast<const float2*>(G0);
   with_length(g_.nx, [&](auto n) {
@@ -1038,7 +1087,7 @@ void FusedNL::forward(cuComplex* res, R2CStore store, const cuComplex* G0, Add a
     float2* out = reinterpret_cast<float2*>(res);
     const auto launch = [&](auto phased) {
       kx_forward_kernel<NX, decltype(phased)::value, STAGE, Add><<<blocks, threads, 0, G_stream_>>>(
-        in, out, phase, tw_x_, nyc_, naky_, g_.nz, scale, store, g0, add);
+        in, out, phase, tw_x_, nyc_, naky_, g_.nz, static_cast<unsigned int>(slabs_g_), scale, store, g0, add);
     };
     if (phase.ntft || phase.exb) launch(std::true_type());
     else                         launch(std::false_type());
