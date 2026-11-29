@@ -65,6 +65,7 @@ void write_binary_file(const std::string& path, const std::string& data) {
 gx_eig::RayleighValidation eval_rayleigh_host_pair(const std::vector<cuComplex>& g_h,
                                                    const std::vector<cuComplex>& Lg_h) {
   EXPECT_EQ(g_h.size(), Lg_h.size());
+  if (g_h.size() != Lg_h.size() || g_h.empty()) return {};
   const std::size_t bytes = g_h.size() * sizeof(cuComplex);
   cuComplex *g_d = nullptr, *Lg_d = nullptr;
   checkCuda(cudaMalloc(&g_d, bytes));
