@@ -4248,55 +4248,128 @@ __global__ void __launch_bounds__(256) h_gather_linked(const cuComplex* __restri
   }
 }
 
-__global__ void __launch_bounds__(kz_combine_positions*kz_combine_rows) kz_combine(cuComplex* __restrict__ chains,
-                                                                                   IkzChains q, int ghost_slabs,
-                                                                                   KzParallelTerms t, float norm)
+__device__ __forceinline__ unsigned int fast_mod_u32(unsigned int x, unsigned int d, FastDivU32 fd)
 {
-  // tile row r = local Hermite moment m0 + r - 1 of the current tile, r = 0 .. kz_combine_tile_moments + 1
-  __shared__ cuComplex tile[(kz_combine_tile_moments + 2)*kz_combine_positions];
-  const unsigned int x = threadIdx.x;
-  const unsigned int pos = blockIdx.x*kz_combine_positions + x; // z + nz (p + nLinks n): point j = pos % n of chain pos / n
+  const unsigned int t = __umulhi(x, fd.mul);
+  const unsigned int q = (t + ((x - t) >> fd.sh1)) >> fd.sh2;
+  return x - q * d;
+}
+
+__device__ __forceinline__ float kz_shfl_32(float v, int lane)
+{
+#if defined(__HIPCC__)
+  return __shfl(v, lane, 32);
+#else
+  return __shfl_sync(0xffffffffu, v, lane, 32);
+#endif
+}
+
+template <bool SingleRow>
+__device__ __forceinline__ void kz_combine_body(cuComplex* __restrict__ chains, IkzChains q, FastDivU32 div_n,
+                                                int ghost_slabs, KzParallelTerms t, float norm)
+{
+  const unsigned int pos = blockIdx.x * blockDim.x + threadIdx.x;
   const unsigned int l = blockIdx.y;
-  const bool in = pos < q.n*q.nChains;
-  const long long moment_stride = static_cast<long long>(q.n)*q.nChains*nl; // one Hermite moment of the class array
-  cuComplex* const col = chains + pos + static_cast<long long>(q.n)*q.nChains*l;
+  const unsigned int n_pos = q.n * q.nChains;
+  const bool in = pos < n_pos;
+  const long long moment_stride = static_cast<long long>(n_pos) * nl; // one Hermite moment of the class array
   const auto held = [&](int m_local) { return in && ((m_local >= 0 && m_local < nm) || ghost_slabs > 0); };
-  const unsigned int j = pos % q.n;
+
+  const unsigned int j = fast_mod_u32(pos, q.n, div_n);
   const float kz = in ? q.kz[j] : 0.f;
-  const cuComplex ikz = make_cuComplex(0.f, kz);
-  const float akz = abs(kz);
   const int m_h = kz_operator_h_moments(nm_glob); // the moments that hold H: H_{m+1} = 0 from m = m_h - 1 on
-  if (threadIdx.y == 0) tile[x] = held(-1) ? col[-moment_stride] : make_cuComplex(0.f, 0.f);
-  for (int m0 = 0; m0 < nm; m0 += kz_combine_tile_moments) {
-    const int rows = min(kz_combine_tile_moments, nm - m0);
-    for (int r = 1 + threadIdx.y; r <= rows + 1; r += kz_combine_rows) {
-      const int m_local = m0 + r - 1;
-      tile[r*kz_combine_positions + x] = held(m_local) ? col[m_local*moment_stride] : make_cuComplex(0.f, 0.f);
-    }
-    __syncthreads();
-    if (in) {
-      for (int r = 1 + threadIdx.y; r <= rows; r += kz_combine_rows) {
-        const int mi = m0 + r - 1;
-        const int m = mi + m_lo;
-        cuComplex res = make_cuComplex(0.f, 0.f);
-        if (t.streaming && !(t.no_streaming && t.no_streaming[l + nl*mi])) {
-          cuComplex hp1 = make_cuComplex(0.f, 0.f);
-          cuComplex hm1 = make_cuComplex(0.f, 0.f);
-          if (m > 0) hm1 = tile[(r - 1)*kz_combine_positions + x];
-          if (m < m_h - 1) hp1 = tile[(r + 1)*kz_combine_positions + x];
-          const cuComplex s = make_cuComplex(0.f, 0.f) - t.vt * (sqrtf(m+1)*hp1 + sqrtf(m)*hm1) * t.gradpar;
-          res = s*ikz*norm;
-        }
-        if (t.hyper && m >= abs_dz_m_min)
-          res = res + hypercollision_kz_term(t.nu, t.p, m, tile[r*kz_combine_positions + x])*akz*norm;
-        col[mi*moment_stride] = res;
-      }
-    }
-    __syncthreads();
-    // the next tile's lower halo: this tile's last row as read (its moment's H, before the write above)
-    if (threadIdx.y == 0) tile[x] = tile[rows*kz_combine_positions + x];
+  const cuComplex zero = make_cuComplex(0.f, 0.f);
+
+  int m_start, m_end;
+  if constexpr (SingleRow) {
+    m_start = 0;
+    m_end = nm;
+  } else {
+    const int per_row = (nm + static_cast<int>(blockDim.y) - 1) / static_cast<int>(blockDim.y);
+    m_start = static_cast<int>(threadIdx.y) * per_row;
+    m_end = min(nm, m_start + per_row);
+  }
+  const bool active_row = m_start < m_end;
+
+  cuComplex* __restrict__ p_out = chains + pos + static_cast<long long>(n_pos) * l
+                                  + static_cast<long long>(m_start) * moment_stride;
+  cuComplex hm1 = (active_row && held(m_start - 1)) ? p_out[-moment_stride] : zero;
+  cuComplex h0  = (active_row && held(m_start))     ? p_out[0]              : zero;
+  cuComplex h_end = zero;
+  cuComplex hp1 = zero;
+  if constexpr (SingleRow) {
+    hp1 = (active_row && held(m_start + 1)) ? p_out[moment_stride] : zero;
+  } else {
+    // Preload this chunk's upper halo H[m_end] (which neighbor threadIdx.y + 1 will overwrite) into a register
+    // before the single barrier; interior elements [m_start + 1, m_end - 1] belong exclusively to this thread.
+    h_end = (active_row && held(m_end)) ? p_out[static_cast<long long>(m_end - m_start) * moment_stride] : zero;
+    hp1 = !active_row ? zero
+          : (m_start + 1 < m_end) ? (in ? p_out[moment_stride] : zero)
+                                  : h_end;
     __syncthreads();
   }
+
+  const int lane = static_cast<int>(threadIdx.x & 31u);
+  for (int m_base = m_start; m_base < m_end; m_base += 31) {
+    const int chunk = min(31, m_end - m_base);
+    const int m_lane = m_base + m_lo + lane;
+    // Warp-uniform SFU precompute: lane k in [0..chunk] computes sqrtf(m_base + m_lo + k), serving both sqrtf(m)
+    // and sqrtf(m+1); lane k in [0..chunk-1] computes powf((float)m, t.p) for hypercollision_kz_term.
+    const float warp_sqrt = (lane <= chunk) ? sqrtf(static_cast<float>(m_lane)) : 0.f;
+    const float warp_pow = (t.hyper && lane < chunk && m_lane >= abs_dz_m_min)
+                             ? powf(static_cast<float>(m_lane), t.p)
+                             : 0.f;
+#pragma unroll 1
+    for (int off = 0; off < chunk; ++off) {
+      const int mi = m_base + off;
+      const int m = mi + m_lo;
+      cuComplex hp2 = zero;
+      if constexpr (SingleRow) {
+        if (mi + 1 < m_end && held(mi + 2)) hp2 = p_out[moment_stride * 2LL];
+      } else {
+        if (mi + 2 < m_end) {
+          if (in) hp2 = p_out[moment_stride * 2LL];
+        } else if (mi + 2 == m_end) {
+          hp2 = h_end;
+        }
+      }
+      const float sqrt_m = kz_shfl_32(warp_sqrt, off);
+      const float sqrt_mp1 = kz_shfl_32(warp_sqrt, off + 1);
+      const float pow_m = t.hyper ? kz_shfl_32(warp_pow, off) : 0.f;
+      if (in) {
+        cuComplex res = zero;
+        if (t.streaming && !(t.no_streaming && t.no_streaming[l + nl * mi])) {
+          const cuComplex hp1_use = (m < m_h - 1) ? hp1 : zero;
+          const cuComplex hm1_use = (m > 0) ? hm1 : zero;
+          // Preserve baseline's exact FMA contraction on sm_80 & sm_120: fma(sqrt(m+1), hp1, sqrt(m)*hm1).
+          const cuComplex sum = make_cuComplex(fmaf(sqrt_mp1, hp1_use.x, sqrt_m * hm1_use.x),
+                                               fmaf(sqrt_mp1, hp1_use.y, sqrt_m * hm1_use.y));
+          const cuComplex s = make_cuComplex(0.f, 0.f) - t.vt * sum * t.gradpar;
+          res = s * make_cuComplex(0.f, kz) * norm;
+        }
+        if (t.hyper && m >= abs_dz_m_min)
+          res = res + (-t.nu * pow_m * h0) * abs(kz) * norm;
+        *p_out = res;
+      }
+      hm1 = h0;
+      h0 = hp1;
+      hp1 = hp2;
+      p_out += moment_stride;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(kz_combine_regwin_threads, 20)
+kz_combine(cuComplex* __restrict__ chains, IkzChains q, FastDivU32 div_n, int ghost_slabs, KzParallelTerms t, float norm)
+{
+  kz_combine_body<true>(chains, q, div_n, ghost_slabs, t, norm);
+}
+
+__global__ void __launch_bounds__(kz_combine_chunk_positions * kz_combine_max_rows, 4)
+kz_combine_chunked(cuComplex* __restrict__ chains, IkzChains q, FastDivU32 div_n, int ghost_slabs, KzParallelTerms t,
+                   float norm)
+{
+  kz_combine_body<false>(chains, q, div_n, ghost_slabs, t, norm);
 }
 
 __global__ void get_s1 (float* s10, float* s11, const float* kx, const float* ky, const cuComplex* df, float w_osc)

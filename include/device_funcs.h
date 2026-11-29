@@ -701,17 +701,39 @@ __global__ void h_gather_linked(const cuComplex* __restrict__ g,
                                 const specie sp,
                                 LinkedChainsOut out);
 
+// Exact branchless unsigned 32-bit division by d in [1, 2^31] for all uint32_t x (Hacker's Delight, Fig. 10-2).
+struct FastDivU32 {
+  unsigned int mul;
+  unsigned int sh1;
+  unsigned int sh2;
+};
+
+inline FastDivU32 make_fast_div_u32(unsigned int d)
+{
+  if (d <= 1u) return {0u, 0u, 0u};
+  unsigned int l = 0u;
+  unsigned int v = d - 1u;
+  while (v > 0u) { v >>= 1u; ++l; }
+  const unsigned long long diff = (1ULL << l) - static_cast<unsigned long long>(d);
+  const unsigned int mul = static_cast<unsigned int>(((1ULL << 32) * diff) / d + 1ULL);
+  return {mul, 1u, l - 1u};
+}
+
 // kz_combine on class array `chains` (from local moment 0 on; with ghost_slabs = 1 the slabs of local moments -1 and
-// Nm lie before and after it, as kz_operator_moments lays them out), in place. Block (kz_combine_positions,
-// kz_combine_rows): chain positions on x, Hermite rows on y; grid (ceil(n nChains / kz_combine_positions), Nl), one
-// Laguerre moment per block. The block walks its Hermite moments in tiles of kz_combine_tile_moments with one halo row
-// each side, in static shared memory of a fixed size (any Nm): every row of a tile is read before any of the tile is
-// written, the tile's last original row is carried as the next tile's lower halo, and the next tile's rows are read
-// from the class array, where no write has reached them; no other block touches the block's positions and l.
-constexpr int kz_combine_positions = 32;
-constexpr int kz_combine_rows = 8;
-constexpr int kz_combine_tile_moments = 32;
-__global__ void kz_combine(cuComplex* __restrict__ chains, IkzChains q, int ghost_slabs, KzParallelTerms t, float norm);
+// Nm lie before and after it, as kz_operator_moments lays them out), in place, using a 0-SMEM 3-element register
+// sliding window (hm1, h0, hp1) per independent (pos, l) column and warp-shared sqrtf/powf tables (0 ULP identical).
+//   kz_combine:         block (kz_combine_regwin_threads, 1, 1); 1 thread per (pos, l) walks m = 0..Nm-1 with 0 SMEM
+//                       and 0 barriers (used when total (pos, l) columns across classes already saturate the GPU).
+//   kz_combine_chunked: block (32, rows, 1), rows in [2, kz_combine_max_rows]; splits Nm into contiguous chunks across
+//                       threadIdx.y, preloading each chunk's boundary moments into registers before a single
+//                       __syncthreads() (0 SMEM, 1 barrier; keeps full occupancy on small-grid high-Nm linear decks).
+constexpr int kz_combine_regwin_threads = 64;
+constexpr int kz_combine_chunk_positions = 32;
+constexpr int kz_combine_max_rows = 8;
+__global__ void kz_combine(cuComplex* __restrict__ chains, IkzChains q, FastDivU32 div_n, int ghost_slabs,
+                           KzParallelTerms t, float norm);
+__global__ void kz_combine_chunked(cuComplex* __restrict__ chains, IkzChains q, FastDivU32 div_n, int ghost_slabs,
+                                   KzParallelTerms t, float norm);
 
 __global__ void hyperdiff(const cuComplex* g, const float* kx, const float* ky,
 			  float nu_hyper, float D_hyper, cuComplex* rhs);

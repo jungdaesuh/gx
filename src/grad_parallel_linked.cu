@@ -55,6 +55,7 @@ GradParallelLinked::GradParallelLinked(Parameters* pars, Grids* grids, ParallelF
   ikz_chains_h = nullptr;  ikz_chains   = nullptr;
   G_linked_abs_dz = nullptr;  G_linked_abs_dz_d = nullptr;
   G_linked_kz = nullptr;  G_linked_kz_d = nullptr;  dG_combine = nullptr;
+  kz_combine_div = nullptr;  kz_combine_use_chunked = false;
   dG           = nullptr;  dB           = nullptr;  dG_abs_dz = nullptr;
   dG_back      = nullptr;  dB_back      = nullptr;
   p_map = nullptr; n_map = nullptr; c_map = nullptr; nLinks_map = nullptr; nChains_map = nullptr;
@@ -227,11 +228,29 @@ GradParallelLinked::GradParallelLinked(Parameters* pars, Grids* grids, ParallelF
     dG_gather = dim3(gather.grid_x, gather.grid_y, gather.grid_z);
     check_launch_grid(dG_gather, "GradParallelLinked dG_gather (grad_parallel_linked.cu): h_gather_linked", pars_->iproc,
                       pars_->mpcom);
-    dB_combine = dim3(kz_combine_positions, kz_combine_rows, 1);
+    // Choose barrier-free 0-SMEM kz_combine (1 thread per (pos, l)) when the total (pos, l) columns across classes
+    // already supply >= 24 warps/SM; otherwise use 0-SMEM 1-barrier kz_combine_chunked to split Nm across threadIdx.y
+    // and maintain full occupancy on small-grid high-Nm linear decks.
+    long long total_warps_single = 0;
+    for (int c = 0; c < nClasses; c++) {
+      const unsigned int positions = grids_->Nz * nLinks[c] * nChains[c];
+      total_warps_single += static_cast<long long>((positions + 31u) / 32u) * grids_->Nl;
+    }
+    const long long target_warps = static_cast<long long>(prop.multiProcessorCount) * 24LL;
+    int rows = 1;
+    while (rows < kz_combine_max_rows && rows * 2 <= grids_->Nm && total_warps_single * rows < target_warps) {
+      rows *= 2;
+    }
+    kz_combine_use_chunked = (rows > 1);
+    const unsigned int combine_block_x = kz_combine_use_chunked ? kz_combine_chunk_positions : kz_combine_regwin_threads;
+    dB_combine = dim3(combine_block_x, rows, 1);
     dG_combine = (dim3*) malloc(sizeof(dim3)*nClasses);
+    kz_combine_div = (FastDivU32*) malloc(sizeof(FastDivU32)*nClasses);
     for(int c=0; c<nClasses; c++) {
-      const unsigned int positions = grids_->Nz*nLinks[c]*nChains[c];
-      dG_combine[c] = dim3(1 + (positions-1)/kz_combine_positions, grids_->Nl, 1);
+      const unsigned int n_per_chain = static_cast<unsigned int>(grids_->Nz * nLinks[c]);
+      const unsigned int positions = n_per_chain * static_cast<unsigned int>(nChains[c]);
+      kz_combine_div[c] = make_fast_div_u32(n_per_chain);
+      dG_combine[c] = dim3(1 + (positions - 1) / combine_block_x, grids_->Nl, 1);
       check_launch_grid(dG_combine[c], "GradParallelLinked dG_combine (grad_parallel_linked.cu): kz_combine", pars_->iproc,
                         pars_->mpcom);
     }
@@ -299,6 +318,7 @@ GradParallelLinked::~GradParallelLinked()
   if (dG)      free(dG);
   if (dG_abs_dz) free(dG_abs_dz);
   if (dG_combine) free(dG_combine);
+  if (kz_combine_div) free(kz_combine_div);
   if (dB_back)      free(dB_back);
   if (dG_back)      free(dG_back);
 
@@ -627,8 +647,14 @@ void GradParallelLinked::parallel_terms(const cuComplex* g, const cuComplex* phi
   fork_classes(main_stream);
   for(int c=0; c<nClasses; c++) {
     checkCuda( cufftExecC2C (plan(ChainFFT::kz_operator_forward, c), G_linked_kz[c], G_linked_kz[c], CUFFT_FORWARD) );
-    kz_combine <<< dG_combine[c], dB_combine, 0, stream[c] >>> (G_linked[c], ikz_chains_h[c], kz_ghost_slabs, t,
-                                                                1./(grids_->Nz*nLinks[c]));
+    const float norm = static_cast<float>(1. / (grids_->Nz * nLinks[c]));
+    if (kz_combine_use_chunked) {
+      kz_combine_chunked <<< dG_combine[c], dB_combine, 0, stream[c] >>> (G_linked[c], ikz_chains_h[c],
+                                                                          kz_combine_div[c], kz_ghost_slabs, t, norm);
+    } else {
+      kz_combine <<< dG_combine[c], dB_combine, 0, stream[c] >>> (G_linked[c], ikz_chains_h[c], kz_combine_div[c],
+                                                                  kz_ghost_slabs, t, norm);
+    }
     checkCuda( cufftExecC2C (plan(ChainFFT::dz_inverse, c), G_linked[c], G_linked[c], CUFFT_INVERSE) );
   }
   join_classes(main_stream);
