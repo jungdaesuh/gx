@@ -75,6 +75,12 @@ class Grids {
   int m_lo = 0, m_up = 0;
   int m_ghost = 0;
 
+  // Collectively negotiated and cached multi-GPU runtime switches (GX_MGPU_GRAPH, GX_MGPU_OVERLAP).
+  // Resolved via MPI_Allreduce(..., MPI_MIN) across pars->mpcom during Grids construction when nprocs > 1
+  // so every rank agrees before Solver, Nonlinear, StepDt, and StepGraph are configured.
+  bool mgpu_graph_enabled = false;
+  bool mgpu_overlap_enabled = true;
+
   int proc(int iproc_m_in, int iproc_s_in) { return iproc_m_in + nprocs_m*iproc_s_in; };
   int procLeft() {return proc(iproc_m-1, iproc_s);}
   int procRight() {return proc(iproc_m+1, iproc_s);}

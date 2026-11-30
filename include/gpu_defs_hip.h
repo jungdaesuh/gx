@@ -151,6 +151,7 @@ HIP_vector_type<double, 2>::operator/=(const HIP_vector_type<double, 2>& rhs) no
 #define  cudaDeviceReset  hipDeviceReset
 #define  cudaDeviceSynchronize  hipDeviceSynchronize
 #define  cudaErrorInvalidValue  hipErrorInvalidValue
+#define  cudaErrorStreamCaptureInvalidated  hipErrorStreamCaptureInvalidated
 #define  cudaError_t  hipError_t
 #define  cudaEventCreate  hipEventCreate
 #define  cudaEventCreateWithFlags  hipEventCreateWithFlags
@@ -165,6 +166,7 @@ HIP_vector_type<double, 2>::operator/=(const HIP_vector_type<double, 2>& rhs) no
 #define  cudaStreamCaptureStatus  hipStreamCaptureStatus
 #define  cudaStreamCaptureStatusNone  hipStreamCaptureStatusNone
 #define  cudaStreamCaptureStatusActive  hipStreamCaptureStatusActive
+#define  cudaStreamCaptureStatusInvalidated  hipStreamCaptureStatusInvalidated
 #define  cudaEventSynchronize  hipEventSynchronize
 #define  cudaEvent_t  hipEvent_t
 #define  cudaFree  hipFree
@@ -199,7 +201,9 @@ HIP_vector_type<double, 2>::operator/=(const HIP_vector_type<double, 2>& rhs) no
 #define  cudaMemsetAsync  hipMemsetAsync
 #define  cudaSetDevice  hipSetDevice
 #define  cudaStreamBeginCapture  hipStreamBeginCapture
+#define  cudaStreamCaptureMode  hipStreamCaptureMode
 #define  cudaStreamCaptureModeGlobal  hipStreamCaptureModeGlobal
+#define  cudaStreamCaptureModeThreadLocal  hipStreamCaptureModeThreadLocal
 #define  cudaStreamCreate  hipStreamCreate
 #define  cudaStreamCreateWithFlags  hipStreamCreateWithFlags
 #define  cudaStreamDestroy  hipStreamDestroy

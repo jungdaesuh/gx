@@ -33,7 +33,9 @@ inline bool step_parts_capturable(const Linear* linear, const Nonlinear* nonline
 #if defined(__HIPCC__)
   return false;
 #else
-  return forcing == nullptr && !pars->ExBshear && grids->nprocs == 1 && linear->rhs_capturable()
+  return forcing == nullptr && !pars->ExBshear
+         && (grids->nprocs == 1 || (pars->use_NCCL && grids->mgpu_graph_enabled))
+         && linear->rhs_capturable()
          && solver->field_solve_capturable() && (nonlinear == nullptr || nonlinear->nlps_capturable());
 #endif
 }

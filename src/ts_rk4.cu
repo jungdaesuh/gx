@@ -69,7 +69,7 @@ void RungeKutta4::partial(MomentsG** G, MomentsG** Gt, Fields *f, MomentsG** Rhs
   const StepArg<rk_arith::Scaled2> add = coef(add_c);
   for(int is=0; is<grids_->Nspecies; is++) {
     // start sync first, so that we can overlap it with computation below
-    Gt[is]->sync();
+    Gt[is]->sync(false, -1, stream);
 
     // nonlinear term: Gnew = G + c*NL(Gt), Rhs scratch (Nonlinear::nlps_add). A linear run has no NL add: the base's
     // copy Gnew = G + c*0 through a zeroed Rhs is recomputed in registers by the update below (copy_of_G).
@@ -79,11 +79,10 @@ void RungeKutta4::partial(MomentsG** G, MomentsG** Gt, Fields *f, MomentsG** Rhs
       x = MomentsG::StageX::self;
     }
 
-    // compute and increment linear term
+    // compute and increment linear term; linear_->rhs overlaps ghost-free Phase 1 with syncStream before waiting
     Rhs[is]->set_zero(stream);
-    // finish Hermite ghost exchange before starting linear rhs
-    Gt[is]->wait_sync();
     linear_->rhs(Gt[is], f, Rhs[is], dt_arg(), stream);
+    if (Gt[is]->sync_pending()) Gt[is]->wait_sync(stream);
 
     // Gnew += c*Rhs, and the stage derivative r = (Gnew - G)/c: into Rhs, or into GRhs (Derivative)
     switch (derivative) {
@@ -115,6 +114,7 @@ bool RungeKutta4::advance(double *t, MomentsG** G, Fields* f)
   // step takes no dt by value)
   if (step_capturable()) {
     // never refused: without ExB shear nothing in the step decides on the host
+    step_graph_.configure_multi_rank(grids_->nprocs > 1, pars_->mpcom);
     step_graph_.run({step_dt_ ? 0. : dt_, G, f}, [&](cudaStream_t stream) { step(G, f, stream); });
   } else if (!step(G, f, 0)) {
     return false;
@@ -179,7 +179,7 @@ bool RungeKutta4::step(MomentsG** G, Fields* f, cudaStream_t stream)
   // This update is just to improve readability
   for(int is=0; is<grids_->Nspecies; is++) {
     // start sync first, so that we can overlap it with computation below
-    G_q1[is]->sync();
+    G_q1[is]->sync(false, -1, stream);
 
     if (pars_->ExBshear) GRhs[is]->add_scaled(coef(&Rk4Coefs::acc), GRhs[is], GStar[is]);
     
@@ -191,9 +191,8 @@ bool RungeKutta4::step(MomentsG** G, Fields* f, cudaStream_t stream)
     }
 
     GStar[is]->set_zero(stream);
-    // finish Hermite ghost exchange before starting linear rhs
-    G_q1[is]->wait_sync();
     linear_->rhs(G_q1[is], f, GStar[is], dt_arg(), stream);
+    if (G_q1[is]->sync_pending()) G_q1[is]->wait_sync(stream);
     
     // a linear run's dt is on the host (step_dt_ needs a nonlinear term): values
     if (nonlinear_ != nullptr) {

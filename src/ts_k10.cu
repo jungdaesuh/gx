@@ -76,11 +76,10 @@ void Ketcheson10::EulerStep(MomentsG** G_q1, MomentsG** GRhs, MomentsG* Gtmp, Fi
       Gtmp->add_scaled(1., G_q1[is], dt_/6., GRhs[is]);
     }
 
-    // compute and increment linear term
+    // compute and increment linear term; linear_->rhs overlaps ghost-free Phase 1 with syncStream before waiting
     GRhs[is]->set_zero();
-    // finish Hermite ghost exchange before starting linear rhs
-    G_q1[is]->wait_sync();
     linear_->rhs(G_q1[is], f, GRhs[is], dt_);  if (pars_->dealias_kz) grad_par->dealias(GRhs[is]);
+    if (G_q1[is]->sync_pending()) G_q1[is]->wait_sync();
 
     G_q1[is]->add_scaled(1., Gtmp, dt_/6., GRhs[is]);
   }
@@ -130,11 +129,10 @@ bool Ketcheson10::advance(double *t, MomentsG** G, Fields* f)
     if (pars_->dealias_kz) grad_par->dealias(G[is]);
     Gtmp->add_scaled(1., G_q2[is], 0.6, G_q1[is], 0.1*dt_, G[is]);
 
-    // compute and increment linear term
+    // compute and increment linear term; linear_->rhs overlaps ghost-free Phase 1 with syncStream before waiting
     G[is]->set_zero();
-    // finish Hermite ghost exchange before starting linear rhs
-    G_q1[is]->wait_sync();
     linear_->rhs(G_q1[is], f, G[is], dt_);
+    if (G_q1[is]->sync_pending()) G_q1[is]->wait_sync();
     if (pars_->dealias_kz) grad_par->dealias(G[is]);
     G[is]->add_scaled(1., Gtmp, 0.1*dt_, G[is]);
     

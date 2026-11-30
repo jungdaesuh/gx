@@ -35,8 +35,9 @@ class Solver_GK : public Solver {
   ~Solver_GK();
   
   void fieldSolve(MomentsG** G, Fields* fields, cudaStream_t stream = 0) override;
-  // true on one rank with nbar in device memory: no field reduction (NCCL on the legacy default stream, or MPI on the
-  // host behind a host barrier), and no pinned host nbar (use_NCCL = false), which a captured memset cannot target
+  // true when nbar lives in device memory (use_NCCL = true, no pinned host nbar / host MPI_Allreduce) and either on
+  // one rank or with multi-rank NCCL graph capture enabled (StepGraph::multi_rank_enabled()): all device work including
+  // ncclAllReduce / ncclBroadcast runs on `stream` with no host synchronization
   bool field_solve_capturable() const override;
   // Sets the field-solve factors (the denominators of quasineutrality and Ampere's law, and phiavgdenom) from
   // geo_->kperp2, on the legacy default stream: the constructor calls it, and ExB_GK::flow_shear_shift after every

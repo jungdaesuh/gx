@@ -1,4 +1,6 @@
 #include "grids.h"
+#include "step_graph.h"
+#include "moments.h"
 #include "laguerre_transform.h"
 #include "kperp_min.h"
 #include "kernel_limits_stop.h"
@@ -208,6 +210,36 @@ Grids::Grids(Parameters* pars) try :
     else
       ncclComm_m0 = ncclComm;
     DEBUGPRINT("Finished initializaing NCCL comms.\n");
+  }
+
+  // Collectively negotiate and cache GX_MGPU_GRAPH and GX_MGPU_OVERLAP across all ranks before any
+  // Solver/Nonlinear/StepDt/Timestepper is constructed, so asymmetric env vars across ranks never diverge.
+  mgpu_graph_enabled = StepGraph::multi_rank_enabled();
+  mgpu_overlap_enabled = MomentsG::overlap_enabled();
+  if (nprocs > 1) {
+    int mpi_init = 0;
+    MPI_Initialized(&mpi_init);
+    MPI_Comm comm = (pars->mpcom != MPI_COMM_NULL) ? pars->mpcom : MPI_COMM_WORLD;
+    if (mpi_init && comm != MPI_COMM_NULL) {
+      int local_votes[4] = {
+        mgpu_graph_enabled ? 1 : 0,
+        mgpu_overlap_enabled ? 1 : 0,
+        mgpu_graph_enabled ? 0 : 1,
+        mgpu_overlap_enabled ? 0 : 1,
+      };
+      int agreed_votes[4] = {0, 0, 0, 0};
+      MPI_Allreduce(local_votes, agreed_votes, 4, MPI_INT, MPI_MIN, comm);
+      mgpu_graph_enabled = (agreed_votes[0] != 0);
+      mgpu_overlap_enabled = (agreed_votes[1] != 0);
+      if (iproc == 0 && agreed_votes[0] == 0 && agreed_votes[2] == 0) {
+        fprintf(stderr,
+                "Warning: GX_MGPU_GRAPH differs across MPI ranks; collectively disabling multi-rank StepGraph capture.\n");
+      }
+      if (iproc == 0 && agreed_votes[1] == 0 && agreed_votes[3] == 0) {
+        fprintf(stderr,
+                "Warning: GX_MGPU_OVERLAP differs across MPI ranks; collectively disabling multi-GPU overlap.\n");
+      }
+    }
   }
 }
  catch (const GridSizeError& error) {
