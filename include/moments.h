@@ -77,6 +77,7 @@ class MomentsG {
 
   cudaStream_t syncStream;
   cudaEvent_t finished_sync;
+  cudaEvent_t exchange_ready;
  
  private:
   cuComplex  * G_lm   ;

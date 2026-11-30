@@ -53,11 +53,14 @@ nn1 = grids_->Nyc*grids_->Nx;    nt1 = min(nn1, WARPSIZE);    nb1 = (nn1-1)/nt1 
 
   cudaStreamCreateWithFlags(&syncStream, cudaStreamNonBlocking);
   cudaEventCreateWithFlags(&finished_sync, cudaEventDisableTiming);
+  cudaEventCreateWithFlags(&exchange_ready, cudaEventDisableTiming);
   checkCuda(cudaGetLastError());
 }
 
 MomentsG::~MomentsG() {
   if ( G_lm     ) cudaFree ( G_lm );
+  cudaEventDestroy(exchange_ready);
+  cudaEventDestroy(finished_sync);
   cudaStreamDestroy(syncStream);
 }
 
@@ -344,6 +347,10 @@ void MomentsG::syncMPI(int m_ghost)
 {
   if(grids_->nprocs_m==1) return;
 
+  // MPI_Send/MPI_Recv execute on the host and do not synchronize with stream 0.
+  checkCuda(cudaEventRecord(exchange_ready, 0));
+  checkCuda(cudaEventSynchronize(exchange_ready));
+
   // handle special case of nprocs_m == Nm_glob && m_ghost == 2
   if(grids_->Nm_glob == grids_->nprocs_m && m_ghost == 2) {
     size_t size = sizeof(cuComplex)*grids_->NxNycNz*grids_->Nl;
@@ -412,6 +419,10 @@ void MomentsG::syncMPI(int m_ghost)
 void MomentsG::syncNCCL(bool blocking, int m_ghost)
 {
   if(grids_->nprocs_m==1) return;
+
+  // syncStream uses cudaStreamNonBlocking, so order it explicitly after prior stream-0 writes.
+  checkCuda(cudaEventRecord(exchange_ready, 0));
+  checkCuda(cudaStreamWaitEvent(syncStream, exchange_ready, 0));
 
   // handle special case of nprocs_m == Nm_glob && m_ghost == 2
   if(grids_->Nm_glob == grids_->nprocs_m && m_ghost == 2) {
