@@ -453,6 +453,15 @@ __global__ void chain_grid_tail(const ChainGridPoint* __restrict__ points, const
                                 const float* __restrict__ kperp2, const specie sp, int nMoms,
                                 cuComplex* __restrict__ rhs);
 
+// Coalesced chain-producer-shape (8 k x min(Nz, 4) z x 8 moments) counterpart of chain_grid_tail:
+// bitwise identical per element, hoisting ChainGridPoint, Dfac and damp_nu*amp per (k, z) and coalescing chain reads.
+template <class Tail>
+__global__ void chain_grid_tail_coalesced(const ChainGridPoint* __restrict__ points, const Tail tail,
+                                          const cuComplex* __restrict__ g, const cuComplex* __restrict__ phi,
+                                          const cuComplex* __restrict__ apar, const cuComplex* __restrict__ bpar,
+                                          const float* __restrict__ kperp2, const specie sp, int nMoms,
+                                          cuComplex* __restrict__ rhs);
+
 // damp_nu of the linked chain points with ky > 0 (unmasked): damp_ends_profile at z + nz p_map in a chain of nLinks_map
 // links. Launch: ky, kx, z on x, y, z, one thread per point of the z planes [z0, z0 + gridDim.z) (block z 1; points
 // with z >= Nz do nothing); damp_ends_nu_linked_launch (grad_parallel.h) covers every z in chunks of at most
@@ -544,6 +553,37 @@ __global__ void linkedAccumulateBackAll(cuComplex* G_linked[],
 			       const int* __restrict__ nChains_map,
 			       int nMoms, float scale);
 
+// Coalesced chain-producer-shape (8 k x min(Nz, 4) z x 8 moments) counterparts of linkedCopyBackAll,
+// scatter_damp_linked, and linkedAccumulateBackAll: bitwise identical per element with full 32-byte L2 sector
+// coalescing along z on G_linked and 64-byte coalescing along k on G/GRhs, hoisting per-(k, z) chain maps and nu.
+__global__ void linkedCopyBackAll_coalesced(cuComplex* const* G_linked,
+                                            cuComplex* __restrict__ G,
+                                            const int* __restrict__ p_map,
+                                            const int* __restrict__ n_map,
+                                            const int* __restrict__ c_map,
+                                            const int* __restrict__ nLinks_map,
+                                            const int* __restrict__ nChains_map,
+                                            int nMoms);
+
+template <class Amp>
+__global__ void scatter_damp_linked_coalesced(cuComplex* const* G_linked, cuComplex* __restrict__ GRhs,
+                                              const cuComplex* __restrict__ G, const cuComplex* __restrict__ phi,
+                                              const cuComplex* __restrict__ apar, const cuComplex* __restrict__ bpar,
+                                              const float* __restrict__ kperp2, const specie sp,
+                                              const int* __restrict__ p_map, const int* __restrict__ n_map,
+                                              const int* __restrict__ c_map, const int* __restrict__ nLinks_map,
+                                              const int* __restrict__ nChains_map, int nMoms, bool accumulate,
+                                              float widthfrac, Amp amp);
+
+__global__ void linkedAccumulateBackAll_coalesced(cuComplex* const* G_linked,
+                                                  cuComplex* __restrict__ G,
+                                                  const int* __restrict__ p_map,
+                                                  const int* __restrict__ n_map,
+                                                  const int* __restrict__ c_map,
+                                                  const int* __restrict__ nLinks_map,
+                                                  const int* __restrict__ nChains_map,
+                                                  int nMoms, float scale);
+
 __global__ void linkedCopyNTFT(const cuComplex* __restrict__ G, cuComplex* __restrict__ G_linked, int nLinks, int nChains,
 			   const int* __restrict__ ikx, const int* __restrict__ iky, int nMoms);
 
@@ -607,6 +647,81 @@ __global__ void rhs_linear(const cuComplex* __restrict__ g,
                            float g_pvg,
                            float RBzeta,
                            float qsf); 
+
+__global__ void rhs_linear_occ4(const cuComplex* __restrict__ g,
+                                const cuComplex* __restrict__ phi,
+                                const cuComplex* __restrict__ apar,
+                                const cuComplex* __restrict__ bpar,
+                                const cuComplex* __restrict__ upar_bar,
+                                const cuComplex* __restrict__ uperp_bar,
+                                const cuComplex* __restrict__ t_bar,
+                                const float* __restrict__ kperp2,
+                                const float* __restrict__ cv_d,
+                                const float* __restrict__ gb_d,
+                                const float* __restrict__ bmag,
+                                const float* __restrict__ bgrad,
+                                const float* __restrict__ ky,
+                                const specie sp,
+                                const specie sp_i,
+                                const bool has_main_ion,
+                                cuComplex* __restrict__ rhs,
+                                bool ei_colls,
+                                float rhoc,
+                                float g_pvg,
+                                float RBzeta,
+                                float qsf);
+
+__global__ void rhs_linear_hyper(const cuComplex* __restrict__ g,
+                                 const cuComplex* __restrict__ phi,
+                                 const cuComplex* __restrict__ apar,
+                                 const cuComplex* __restrict__ bpar,
+                                 const cuComplex* __restrict__ upar_bar,
+                                 const cuComplex* __restrict__ uperp_bar,
+                                 const cuComplex* __restrict__ t_bar,
+                                 const float* __restrict__ kperp2,
+                                 const float* __restrict__ cv_d,
+                                 const float* __restrict__ gb_d,
+                                 const float* __restrict__ bmag,
+                                 const float* __restrict__ bgrad,
+                                 const float* __restrict__ ky,
+                                 const specie sp,
+                                 const specie sp_i,
+                                 const bool has_main_ion,
+                                 cuComplex* __restrict__ rhs,
+                                 bool ei_colls,
+                                 float rhoc,
+                                 float g_pvg,
+                                 float RBzeta,
+                                 float qsf,
+                                 const float* __restrict__ kx,
+                                 float nu_hyper,
+                                 float D_hyper);
+
+__global__ void rhs_linear_occ4_hyper(const cuComplex* __restrict__ g,
+                                      const cuComplex* __restrict__ phi,
+                                      const cuComplex* __restrict__ apar,
+                                      const cuComplex* __restrict__ bpar,
+                                      const cuComplex* __restrict__ upar_bar,
+                                      const cuComplex* __restrict__ uperp_bar,
+                                      const cuComplex* __restrict__ t_bar,
+                                      const float* __restrict__ kperp2,
+                                      const float* __restrict__ cv_d,
+                                      const float* __restrict__ gb_d,
+                                      const float* __restrict__ bmag,
+                                      const float* __restrict__ bgrad,
+                                      const float* __restrict__ ky,
+                                      const specie sp,
+                                      const specie sp_i,
+                                      const bool has_main_ion,
+                                      cuComplex* __restrict__ rhs,
+                                      bool ei_colls,
+                                      float rhoc,
+                                      float g_pvg,
+                                      float RBzeta,
+                                      float qsf,
+                                      const float* __restrict__ kx,
+                                      float nu_hyper,
+                                      float D_hyper);
 
 __global__ void get_s1 (float* s10, float* s11, const float* kx, const float* ky, const cuComplex* df, float w_osc);
 __global__ void get_s01 (float* s01, const cuComplex* favg, const float* kx, const float w_osc);
@@ -678,17 +793,39 @@ __global__ void h_gather_linked(const cuComplex* __restrict__ g,
                                 const specie sp,
                                 LinkedChainsOut out);
 
+// Exact branchless unsigned 32-bit division by d in [1, 2^31] for all uint32_t x (Hacker's Delight, Fig. 10-2).
+struct FastDivU32 {
+  unsigned int mul;
+  unsigned int sh1;
+  unsigned int sh2;
+};
+
+inline FastDivU32 make_fast_div_u32(unsigned int d)
+{
+  if (d <= 1u) return {0u, 0u, 0u};
+  unsigned int l = 0u;
+  unsigned int v = d - 1u;
+  while (v > 0u) { v >>= 1u; ++l; }
+  const unsigned long long diff = (1ULL << l) - static_cast<unsigned long long>(d);
+  const unsigned int mul = static_cast<unsigned int>(((1ULL << 32) * diff) / d + 1ULL);
+  return {mul, 1u, l - 1u};
+}
+
 // kz_combine on class array `chains` (from local moment 0 on; with ghost_slabs = 1 the slabs of local moments -1 and
-// Nm lie before and after it, as kz_operator_moments lays them out), in place. Block (kz_combine_positions,
-// kz_combine_rows): chain positions on x, Hermite rows on y; grid (ceil(n nChains / kz_combine_positions), Nl), one
-// Laguerre moment per block. The block walks its Hermite moments in tiles of kz_combine_tile_moments with one halo row
-// each side, in static shared memory of a fixed size (any Nm): every row of a tile is read before any of the tile is
-// written, the tile's last original row is carried as the next tile's lower halo, and the next tile's rows are read
-// from the class array, where no write has reached them; no other block touches the block's positions and l.
-constexpr int kz_combine_positions = 32;
-constexpr int kz_combine_rows = 8;
-constexpr int kz_combine_tile_moments = 32;
-__global__ void kz_combine(cuComplex* __restrict__ chains, IkzChains q, int ghost_slabs, KzParallelTerms t, float norm);
+// Nm lie before and after it, as kz_operator_moments lays them out), in place, using a 0-SMEM 3-element register
+// sliding window (hm1, h0, hp1) per independent (pos, l) column and warp-shared sqrtf/powf tables (0 ULP identical).
+//   kz_combine:         block (kz_combine_regwin_threads, 1, 1); 1 thread per (pos, l) walks m = 0..Nm-1 with 0 SMEM
+//                       and 0 barriers (used when total (pos, l) columns across classes already saturate the GPU).
+//   kz_combine_chunked: block (32, rows, 1), rows in [2, kz_combine_max_rows]; splits Nm into contiguous chunks across
+//                       threadIdx.y, preloading each chunk's boundary moments into registers before a single
+//                       __syncthreads() (0 SMEM, 1 barrier; keeps full occupancy on small-grid high-Nm linear decks).
+constexpr int kz_combine_regwin_threads = 64;
+constexpr int kz_combine_chunk_positions = 32;
+constexpr int kz_combine_max_rows = 8;
+__global__ void kz_combine(cuComplex* __restrict__ chains, IkzChains q, FastDivU32 div_n, int ghost_slabs,
+                           KzParallelTerms t, float norm);
+__global__ void kz_combine_chunked(cuComplex* __restrict__ chains, IkzChains q, FastDivU32 div_n, int ghost_slabs,
+                                   KzParallelTerms t, float norm);
 
 __global__ void hyperdiff(const cuComplex* g, const float* kx, const float* ky,
 			  float nu_hyper, float D_hyper, cuComplex* rhs);

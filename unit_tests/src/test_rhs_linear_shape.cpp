@@ -198,6 +198,37 @@ int main() {
   // blocks; (8, 4, 8) puts all 144 blocks x 8 warps on the device at once.
   check_shape("small grid Nl 4 sm_80", choose_rhs_linear_shape(limits_sm80(90), {1*12*96, 4, 8, 0}, 0), 8, 4, 8);
 
+  // Dual-instantiation dispatch (choose_rhs_linear_dispatch): rhs_linear (79 regs) vs rhs_linear_occ4 (64 regs) on A100.
+  // One-wave linear grids (lin_ke, lin_kbm) and SMEM-limited shapes gain 0 resident warps at 64 regs -> keep default;
+  // multi-wave nonlinear grids (cyc, w7x) and compact lin_ma (1536 cols -> 384 blocks of width 4 fit in 432 slots)
+  // gain strictly more resident warps -> select rhs_linear_occ4.
+  {
+    const RhsLinearLimits def80 = limits_sm80(79), occ4_80 = limits_sm80(64);
+    const RhsLinearDispatch d_ke = choose_rhs_linear_dispatch(def80, occ4_80, {1*8*96, 16, 48, 0}, 0);
+    check(!d_ke.use_occ4, "dispatch sm_80 compact lin_ke keeps default 0-spill rhs_linear");
+    check_shape("dispatch sm_80 compact lin_ke", d_ke.shape, 4, 8, 8);
+
+    const RhsLinearDispatch d_kbm = choose_rhs_linear_dispatch(def80, occ4_80, {1*6*96, 16, 48, 0}, 0);
+    check(!d_kbm.use_occ4, "dispatch sm_80 compact lin_kbm keeps default 0-spill rhs_linear");
+    check_shape("dispatch sm_80 compact lin_kbm", d_kbm.shape, 4, 8, 8);
+
+    const RhsLinearDispatch d_ma_compact = choose_rhs_linear_dispatch(def80, occ4_80, {1*16*96, 16, 48, 0}, 0);
+    check(d_ma_compact.use_occ4, "dispatch sm_80 compact lin_ma takes occ4 (384 blocks fit in 432 one-wave slots)");
+    check_shape("dispatch sm_80 compact lin_ma", d_ma_compact.shape, 4, 8, 8);
+
+    const RhsLinearDispatch d_ma_smem = choose_rhs_linear_dispatch(def80, occ4_80, decks[4].problem, 0);
+    check(!d_ma_smem.use_occ4, "dispatch sm_80 uncompact lin_ma (2304 cols, SMEM-bound) keeps default rhs_linear");
+    check_shape("dispatch sm_80 uncompact lin_ma", d_ma_smem.shape, 8, 8, 4);
+
+    const RhsLinearDispatch d_cyc = choose_rhs_linear_dispatch(def80, occ4_80, {127*22*24, 4, 8, 0}, 0);
+    check(d_cyc.use_occ4 && d_cyc.shape.blocks_per_sm == 8, "dispatch sm_80 compact cyc takes occ4 at 8 blocks/SM");
+    check_shape("dispatch sm_80 compact cyc", d_cyc.shape, 32, 4, 1);
+
+    const RhsLinearDispatch d_w7x = choose_rhs_linear_dispatch(def80, occ4_80, {63*32*48, 4, 16, 0}, 0);
+    check(d_w7x.use_occ4 && d_w7x.shape.blocks_per_sm == 4, "dispatch sm_80 compact w7x takes occ4 at 4 blocks/SM");
+    check_shape("dispatch sm_80 compact w7x", d_w7x.shape, 32, 4, 2);
+  }
+
   std::cout << (failures == 0 ? "PASS" : "FAIL") << ": " << checks - failures << "/" << checks << " checks\n";
   return failures == 0 ? 0 : 1;
 }

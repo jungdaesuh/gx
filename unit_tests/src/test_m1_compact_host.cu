@@ -185,6 +185,7 @@ struct StageEndLaunchRecord {
   int nyc = 0;
   int naky = 0;
   int nz = 0;
+  unsigned int total_slabs = 0;
   int store_mode = -1;
   const void* g0 = nullptr;
   bool on_device = false;
@@ -597,18 +598,19 @@ void handle_kernel_launch(const void* func, dim3 grid, dim3 block, void** args, 
       rec.nyc = *static_cast<const int*>(args[4]);
       rec.naky = *static_cast<const int*>(args[5]);
       rec.nz = *static_cast<const int*>(args[6]);
-      rec.store_mode = static_cast<int>(*static_cast<const R2CStore*>(args[8]));
-      rec.g0 = *static_cast<const float2* const*>(args[9]);
+      rec.total_slabs = *static_cast<const unsigned int*>(args[7]);
+      rec.store_mode = static_cast<int>(*static_cast<const R2CStore*>(args[9]));
+      rec.g0 = *static_cast<const float2* const*>(args[10]);
       rec.on_device = is_end_ptr;
       if (is_end_val) {
-        const StageEndArgValMirror& m = *static_cast<const StageEndArgValMirror*>(args[10]);
+        const StageEndArgValMirror& m = *static_cast<const StageEndArgValMirror*>(args[11]);
         rec.add_val = m.add;
         rec.k_val = m.k;
         rec.l = m.l;
         rec.r1 = m.r1;
         rec.d = m.d;
       } else {
-        const StageEndArgPtrMirror& m = *static_cast<const StageEndArgPtrMirror*>(args[10]);
+        const StageEndArgPtrMirror& m = *static_cast<const StageEndArgPtrMirror*>(args[11]);
         rec.add_ptr = m.add;
         rec.k_ptr = m.k;
         rec.l = m.l;
@@ -3351,12 +3353,16 @@ TEST(M1CompactHost, FusedNLStageEndAndRk3StageOrderCompactContract)
     g_rt.record_ops = false;
 
     ASSERT_EQ(g_rt.stage_end_launches.size(), 6u);
-    const unsigned int want_blocks = 64u * 2u;  // slabs_g (8*2*4=64) * chunks_of(Naky=11 -> 2), NOT chunks_of(Nyc=17 -> 3)
+    const unsigned int want_chunks = 2u;  // chunks_of(Naky=11 -> 2), NOT chunks_of(Nyc=17 -> 3)
+    const unsigned int want_slabs = 64u;  // slabs_g (8*2*4=64)
     for (int ki = 0; ki < 3; ++ki) {
       for (int dev = 0; dev < 2; ++dev) {
         const StageEndLaunchRecord& rec = g_rt.stage_end_launches[static_cast<size_t>(2 * ki + dev)];
         EXPECT_EQ(rec.func, dev ? fn_end_ptr[ki] : fn_end_val[ki]);
-        EXPECT_EQ(rec.grid.x, want_blocks);
+        EXPECT_EQ(rec.grid.x, want_chunks);
+        EXPECT_EQ(rec.grid.y, want_slabs);
+        EXPECT_EQ(rec.grid.z, 1u);
+        EXPECT_EQ(rec.total_slabs, want_slabs);
         EXPECT_EQ(rec.block.x, 32u);
         EXPECT_EQ(rec.nyc, 17);
         EXPECT_EQ(rec.naky, 11);
@@ -3442,7 +3448,10 @@ TEST(M1CompactHost, FusedNLStageEndAndRk3StageOrderCompactContract)
           const size_t idx = static_cast<size_t>(2 * st + is);
           const StageEndLaunchRecord& rec = g_rt.stage_end_launches[idx];
           EXPECT_EQ(rec.func, fn_end_val[st]);
-          EXPECT_EQ(rec.grid.x, 128u);
+          EXPECT_EQ(rec.grid.x, 2u);
+          EXPECT_EQ(rec.grid.y, 64u);
+          EXPECT_EQ(rec.grid.z, 1u);
+          EXPECT_EQ(rec.total_slabs, 64u);
           EXPECT_EQ(rec.naky, 11);
           EXPECT_EQ(rec.nyc, 17);
           EXPECT_EQ(rec.nz, 8);

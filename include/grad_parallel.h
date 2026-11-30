@@ -87,6 +87,8 @@ class ChainGrid {
   ChainGridPoint* points_; // device, nakx naky nz
   dim3 grid_, block_;      // choose_kxky_stride_shape over (Naky, Nakx, Nz Nmoms), grid z cut by cut_kxky_stride_grid_z
                            // (chain_grid_tail_elements_per_thread)
+  dim3 coalesced_grid_, coalesced_block_; // chain_producer_launch (8 k x min(Nz, 4) z x 8 moments)
+  bool use_coalesced_;
   int n_moments_;          // Nmoms
 };
 
@@ -232,8 +234,10 @@ class GradParallelLinked : public GradParallel {
   cuComplex **G_linked_kz_d; // its device copy
   LinkedChainsOut kz_chains() const; // h_gather_linked's target: every moment of G_linked_kz, first = -Nl kz_ghost_slabs
   dim3 dG_gather, dB_gather;         // h_gather_linked (chain_producer_launch)
-  dim3 * dG_combine;                 // kz_combine per class, with block dB_combine (static shared memory)
+  dim3 * dG_combine;                 // kz_combine / kz_combine_chunked per class, with block dB_combine (0 SMEM)
   dim3 dB_combine;
+  FastDivU32 * kz_combine_div;       // per-class exact fast-modulo metadata for q.n = Nz * nLinks[c]
+  bool kz_combine_use_chunked;       // true: kz_combine_chunked (dB_combine.y > 1); false: barrier-free kz_combine
 
   // abs_dz's MomentsG overload runs over the (l, m) moments abs_dz_range (the Hermite moments m >= abs_dz_m_min,
   // chain_fft_plans.h): the trailing slabs of G, res and each class's chains; none without flows.base_hyper_kz
@@ -260,6 +264,12 @@ class GradParallelLinked : public GradParallel {
   dim3 dB_all;
   dim3 dG_abs_dz_all; // dG_all, dB_all over the abs_dz_range moments (set when there are any)
   dim3 dB_abs_dz_all;
+  dim3 dG_scatter;        // coalesced scatter launch over grids_->Nmoms (chain_producer_launch)
+  dim3 dB_scatter;
+  bool use_coalesced_scatter;
+  dim3 dG_abs_dz_scatter; // coalesced scatter launch over abs_dz_range.count
+  dim3 dB_abs_dz_scatter;
+  bool use_coalesced_abs_dz_scatter;
 };
 
 class GradParallelNTFT : public GradParallel {

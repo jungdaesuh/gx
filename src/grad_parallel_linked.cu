@@ -55,6 +55,8 @@ GradParallelLinked::GradParallelLinked(Parameters* pars, Grids* grids, ParallelF
   ikz_chains_h = nullptr;  ikz_chains   = nullptr;
   G_linked_abs_dz = nullptr;  G_linked_abs_dz_d = nullptr;
   G_linked_kz = nullptr;  G_linked_kz_d = nullptr;  dG_combine = nullptr;
+  kz_combine_div = nullptr;  kz_combine_use_chunked = false;
+  use_coalesced_scatter = false;  use_coalesced_abs_dz_scatter = false;
   dG           = nullptr;  dB           = nullptr;  dG_abs_dz = nullptr;
   dG_back      = nullptr;  dB_back      = nullptr;
   p_map = nullptr; n_map = nullptr; c_map = nullptr; nLinks_map = nullptr; nChains_map = nullptr;
@@ -209,6 +211,18 @@ GradParallelLinked::GradParallelLinked(Parameters* pars, Grids* grids, ParallelF
     grid = dim3(shape.grid_x, shape.grid_y, shape.grid_z);
   };
   back_shape(grids_->Nmoms, dG_all, dB_all);
+  const int resident_threads = prop.multiProcessorCount * prop.maxThreadsPerMultiProcessor;
+  {
+    const ChainProducerLaunch scatter = chain_producer_launch(grids_->Naky * grids_->Nakx, grids_->Nz, grids_->Nmoms,
+      scatter_linked_moments_per_thread, resident_threads, MAX_BLOCK_DIM_YZ);
+    use_coalesced_scatter = (scatter.grid_x <= static_cast<unsigned int>(prop.maxGridSize[0]) &&
+                             scatter.grid_y <= static_cast<unsigned int>(MAX_BLOCK_DIM_YZ) &&
+                             scatter.grid_z <= static_cast<unsigned int>(MAX_BLOCK_DIM_YZ));
+    if (use_coalesced_scatter) {
+      dB_scatter = dim3(scatter.block_x, scatter.block_y, scatter.block_z);
+      dG_scatter = dim3(scatter.grid_x, scatter.grid_y, scatter.grid_z);
+    }
+  }
 
   // abs_dz's launches over its moments; a rank without any (abs_dz_range.count = 0) launches nothing in abs_dz
   if (abs_dz_range.count > 0) {
@@ -216,6 +230,15 @@ GradParallelLinked::GradParallelLinked(Parameters* pars, Grids* grids, ParallelF
       dG_abs_dz[c] = dim3(dG[c].x, dG[c].y, chain_moment_blocks(abs_dz_range.count, dB[c].z));
     }
     back_shape(abs_dz_range.count, dG_abs_dz_all, dB_abs_dz_all);
+    const ChainProducerLaunch abs_scatter = chain_producer_launch(grids_->Naky * grids_->Nakx, grids_->Nz,
+      abs_dz_range.count, scatter_linked_moments_per_thread, resident_threads, MAX_BLOCK_DIM_YZ);
+    use_coalesced_abs_dz_scatter = (abs_scatter.grid_x <= static_cast<unsigned int>(prop.maxGridSize[0]) &&
+                                    abs_scatter.grid_y <= static_cast<unsigned int>(MAX_BLOCK_DIM_YZ) &&
+                                    abs_scatter.grid_z <= static_cast<unsigned int>(MAX_BLOCK_DIM_YZ));
+    if (use_coalesced_abs_dz_scatter) {
+      dB_abs_dz_scatter = dim3(abs_scatter.block_x, abs_scatter.block_y, abs_scatter.block_z);
+      dG_abs_dz_scatter = dim3(abs_scatter.grid_x, abs_scatter.grid_y, abs_scatter.grid_z);
+    }
   }
 
   // the k_z operator: h_gather_linked over every chain point, z and the kz_moments of the chains; kz_combine per class.
@@ -227,11 +250,29 @@ GradParallelLinked::GradParallelLinked(Parameters* pars, Grids* grids, ParallelF
     dG_gather = dim3(gather.grid_x, gather.grid_y, gather.grid_z);
     check_launch_grid(dG_gather, "GradParallelLinked dG_gather (grad_parallel_linked.cu): h_gather_linked", pars_->iproc,
                       pars_->mpcom);
-    dB_combine = dim3(kz_combine_positions, kz_combine_rows, 1);
+    // Choose barrier-free 0-SMEM kz_combine (1 thread per (pos, l)) when the total (pos, l) columns across classes
+    // already supply >= 24 warps/SM; otherwise use 0-SMEM 1-barrier kz_combine_chunked to split Nm across threadIdx.y
+    // and maintain full occupancy on small-grid high-Nm linear decks.
+    long long total_warps_single = 0;
+    for (int c = 0; c < nClasses; c++) {
+      const unsigned int positions = grids_->Nz * nLinks[c] * nChains[c];
+      total_warps_single += static_cast<long long>((positions + 31u) / 32u) * grids_->Nl;
+    }
+    const long long target_warps = static_cast<long long>(prop.multiProcessorCount) * 24LL;
+    int rows = 1;
+    while (rows < kz_combine_max_rows && rows * 2 <= grids_->Nm && total_warps_single * rows < target_warps) {
+      rows *= 2;
+    }
+    kz_combine_use_chunked = (rows > 1);
+    const unsigned int combine_block_x = kz_combine_use_chunked ? kz_combine_chunk_positions : kz_combine_regwin_threads;
+    dB_combine = dim3(combine_block_x, rows, 1);
     dG_combine = (dim3*) malloc(sizeof(dim3)*nClasses);
+    kz_combine_div = (FastDivU32*) malloc(sizeof(FastDivU32)*nClasses);
     for(int c=0; c<nClasses; c++) {
-      const unsigned int positions = grids_->Nz*nLinks[c]*nChains[c];
-      dG_combine[c] = dim3(1 + (positions-1)/kz_combine_positions, grids_->Nl, 1);
+      const unsigned int n_per_chain = static_cast<unsigned int>(grids_->Nz * nLinks[c]);
+      const unsigned int positions = n_per_chain * static_cast<unsigned int>(nChains[c]);
+      kz_combine_div[c] = make_fast_div_u32(n_per_chain);
+      dG_combine[c] = dim3(1 + (positions - 1) / combine_block_x, grids_->Nl, 1);
       check_launch_grid(dG_combine[c], "GradParallelLinked dG_combine (grad_parallel_linked.cu): kz_combine", pars_->iproc,
                         pars_->mpcom);
     }
@@ -299,6 +340,7 @@ GradParallelLinked::~GradParallelLinked()
   if (dG)      free(dG);
   if (dG_abs_dz) free(dG_abs_dz);
   if (dG_combine) free(dG_combine);
+  if (kz_combine_div) free(kz_combine_div);
   if (dB_back)      free(dB_back);
   if (dG_back)      free(dG_back);
 
@@ -356,7 +398,7 @@ void damp_ends_nu_linked_launch(ChainGridPoint* points, const int* p_map, const 
 
 ChainGrid::ChainGrid(int nakx, int naky, int nz, int n_moments, const std::vector<ChainGridWord>& words,
                      cuComplex* const* chains, const std::vector<std::size_t>& stride)
- : n_moments_(n_moments)
+ : use_coalesced_(false), n_moments_(n_moments)
 {
   std::vector<ChainGridPoint> points(words.size(), ChainGridPoint{nullptr, 0, 0.f});
   for (std::size_t i = 0; i < words.size(); i++) {
@@ -376,6 +418,16 @@ ChainGrid::ChainGrid(int nakx, int naky, int nz, int n_moments, const std::vecto
     n_outer, chain_grid_tail_elements_per_thread);
   block_ = dim3(shape.block_x, shape.block_y, shape.block_z);
   grid_ = dim3(shape.grid_x, shape.grid_y, shape.grid_z);
+
+  const ChainProducerLaunch coalesced = chain_producer_launch(naky * nakx, nz, n_moments,
+    chain_grid_tail_moments_per_thread, prop.multiProcessorCount * prop.maxThreadsPerMultiProcessor, MAX_BLOCK_DIM_YZ);
+  use_coalesced_ = (coalesced.grid_x <= static_cast<unsigned int>(prop.maxGridSize[0]) &&
+                    coalesced.grid_y <= static_cast<unsigned int>(MAX_BLOCK_DIM_YZ) &&
+                    coalesced.grid_z <= static_cast<unsigned int>(MAX_BLOCK_DIM_YZ));
+  if (use_coalesced_) {
+    coalesced_block_ = dim3(coalesced.block_x, coalesced.block_y, coalesced.block_z);
+    coalesced_grid_ = dim3(coalesced.grid_x, coalesced.grid_y, coalesced.grid_z);
+  }
 }
 
 ChainGrid::~ChainGrid()
@@ -402,9 +454,16 @@ void ChainGrid::tail(const ChainGridTail& t, const cuComplex* g, const cuComplex
                      cudaStream_t stream, const float* amp) const
 {
   if (t.chains_first >= n_moments_ && !t.hyper && !t.damp) return; // no term: no element would be read or written
-  if (amp) chain_grid_tail <<< grid_, block_, 0, stream >>> (points_, ChainGridTailAt{t, amp}, g, phi, apar, bpar, kperp2,
-                                                             sp, n_moments_, rhs);
-  else     chain_grid_tail <<< grid_, block_, 0, stream >>> (points_, t, g, phi, apar, bpar, kperp2, sp, n_moments_, rhs);
+  if (use_coalesced_) {
+    if (amp) chain_grid_tail_coalesced <<< coalesced_grid_, coalesced_block_, 0, stream >>> (
+               points_, ChainGridTailAt{t, amp}, g, phi, apar, bpar, kperp2, sp, n_moments_, rhs);
+    else     chain_grid_tail_coalesced <<< coalesced_grid_, coalesced_block_, 0, stream >>> (
+               points_, t, g, phi, apar, bpar, kperp2, sp, n_moments_, rhs);
+  } else {
+    if (amp) chain_grid_tail <<< grid_, block_, 0, stream >>> (points_, ChainGridTailAt{t, amp}, g, phi, apar, bpar, kperp2,
+                                                               sp, n_moments_, rhs);
+    else     chain_grid_tail <<< grid_, block_, 0, stream >>> (points_, t, g, phi, apar, bpar, kperp2, sp, n_moments_, rhs);
+  }
 }
 
 void make_ikz_chains(int nClasses, const int* nLinks, const int* nChains, int points_per_link, float* const* kzLinked,
@@ -603,10 +662,18 @@ void GradParallelLinked::dz_from_chains(MomentsG* res, bool accumulate, cudaStre
   fork_classes(main_stream);
   for(int c=0; c<nClasses; c++) dz_chain_transform(c);
   join_classes(main_stream);
-  if(accumulate) {
-    linkedAccumulateBackAll <<< dG_all, dB_all, 0, main_stream >>> (G_linked_d, res->G(), p_map, n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms, 1.0);
+  if (use_coalesced_scatter) {
+    if(accumulate) {
+      linkedAccumulateBackAll_coalesced <<< dG_scatter, dB_scatter, 0, main_stream >>> (G_linked_d, res->G(), p_map, n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms, 1.0);
+    } else {
+      linkedCopyBackAll_coalesced <<< dG_scatter, dB_scatter, 0, main_stream >>> (G_linked_d, res->G(), p_map, n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms);
+    }
   } else {
-    linkedCopyBackAll <<< dG_all, dB_all, 0, main_stream >>> (G_linked_d, res->G(), p_map, n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms);
+    if(accumulate) {
+      linkedAccumulateBackAll <<< dG_all, dB_all, 0, main_stream >>> (G_linked_d, res->G(), p_map, n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms, 1.0);
+    } else {
+      linkedCopyBackAll <<< dG_all, dB_all, 0, main_stream >>> (G_linked_d, res->G(), p_map, n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms);
+    }
   }
 }
 
@@ -627,25 +694,49 @@ void GradParallelLinked::parallel_terms(const cuComplex* g, const cuComplex* phi
   fork_classes(main_stream);
   for(int c=0; c<nClasses; c++) {
     checkCuda( cufftExecC2C (plan(ChainFFT::kz_operator_forward, c), G_linked_kz[c], G_linked_kz[c], CUFFT_FORWARD) );
-    kz_combine <<< dG_combine[c], dB_combine, 0, stream[c] >>> (G_linked[c], ikz_chains_h[c], kz_ghost_slabs, t,
-                                                                1./(grids_->Nz*nLinks[c]));
+    const float norm = static_cast<float>(1. / (grids_->Nz * nLinks[c]));
+    if (kz_combine_use_chunked) {
+      kz_combine_chunked <<< dG_combine[c], dB_combine, 0, stream[c] >>> (G_linked[c], ikz_chains_h[c],
+                                                                          kz_combine_div[c], kz_ghost_slabs, t, norm);
+    } else {
+      kz_combine <<< dG_combine[c], dB_combine, 0, stream[c] >>> (G_linked[c], ikz_chains_h[c], kz_combine_div[c],
+                                                                  kz_ghost_slabs, t, norm);
+    }
     checkCuda( cufftExecC2C (plan(ChainFFT::dz_inverse, c), G_linked[c], G_linked[c], CUFFT_INVERSE) );
   }
   join_classes(main_stream);
-  if (t.damp && damp_amp) {
-    scatter_damp_linked <<< dG_all, dB_all, 0, main_stream >>> (G_linked_d, rhs, g, phi, apar, bpar, kperp2, sp, p_map,
-                                                                n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms,
-                                                                t.accumulate, t.damp_widthfrac, damp_amp);
-  } else if (t.damp) {
-    scatter_damp_linked <<< dG_all, dB_all, 0, main_stream >>> (G_linked_d, rhs, g, phi, apar, bpar, kperp2, sp, p_map,
-                                                                n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms,
-                                                                t.accumulate, t.damp_widthfrac, t.damp_amp);
-  } else if (t.accumulate) {
-    linkedAccumulateBackAll <<< dG_all, dB_all, 0, main_stream >>> (G_linked_d, rhs, p_map, n_map, c_map, nLinks_map,
-                                                                    nChains_map, grids_->Nmoms, 1.0);
+  if (use_coalesced_scatter) {
+    if (t.damp && damp_amp) {
+      scatter_damp_linked_coalesced <<< dG_scatter, dB_scatter, 0, main_stream >>> (G_linked_d, rhs, g, phi, apar, bpar, kperp2, sp, p_map,
+                                                                                    n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms,
+                                                                                    t.accumulate, t.damp_widthfrac, damp_amp);
+    } else if (t.damp) {
+      scatter_damp_linked_coalesced <<< dG_scatter, dB_scatter, 0, main_stream >>> (G_linked_d, rhs, g, phi, apar, bpar, kperp2, sp, p_map,
+                                                                                    n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms,
+                                                                                    t.accumulate, t.damp_widthfrac, t.damp_amp);
+    } else if (t.accumulate) {
+      linkedAccumulateBackAll_coalesced <<< dG_scatter, dB_scatter, 0, main_stream >>> (G_linked_d, rhs, p_map, n_map, c_map, nLinks_map,
+                                                                                        nChains_map, grids_->Nmoms, 1.0);
+    } else {
+      linkedCopyBackAll_coalesced <<< dG_scatter, dB_scatter, 0, main_stream >>> (G_linked_d, rhs, p_map, n_map, c_map, nLinks_map,
+                                                                                  nChains_map, grids_->Nmoms);
+    }
   } else {
-    linkedCopyBackAll <<< dG_all, dB_all, 0, main_stream >>> (G_linked_d, rhs, p_map, n_map, c_map, nLinks_map,
-                                                              nChains_map, grids_->Nmoms);
+    if (t.damp && damp_amp) {
+      scatter_damp_linked <<< dG_all, dB_all, 0, main_stream >>> (G_linked_d, rhs, g, phi, apar, bpar, kperp2, sp, p_map,
+                                                                  n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms,
+                                                                  t.accumulate, t.damp_widthfrac, damp_amp);
+    } else if (t.damp) {
+      scatter_damp_linked <<< dG_all, dB_all, 0, main_stream >>> (G_linked_d, rhs, g, phi, apar, bpar, kperp2, sp, p_map,
+                                                                  n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms,
+                                                                  t.accumulate, t.damp_widthfrac, t.damp_amp);
+    } else if (t.accumulate) {
+      linkedAccumulateBackAll <<< dG_all, dB_all, 0, main_stream >>> (G_linked_d, rhs, p_map, n_map, c_map, nLinks_map,
+                                                                      nChains_map, grids_->Nmoms, 1.0);
+    } else {
+      linkedCopyBackAll <<< dG_all, dB_all, 0, main_stream >>> (G_linked_d, rhs, p_map, n_map, c_map, nLinks_map,
+                                                                nChains_map, grids_->Nmoms);
+    }
   }
 }
 
@@ -664,7 +755,11 @@ void GradParallelLinked::abs_dz_from_chains(MomentsG* res)
 {
   if (abs_dz_range.count == 0) return;
   abs_dz_transform();
-  linkedAccumulateBackAll <<< dG_abs_dz_all, dB_abs_dz_all >>> (G_linked_abs_dz_d, res->G(abs_dz_range.first), p_map, n_map, c_map, nLinks_map, nChains_map, abs_dz_range.count, 1.0);
+  if (use_coalesced_abs_dz_scatter) {
+    linkedAccumulateBackAll_coalesced <<< dG_abs_dz_scatter, dB_abs_dz_scatter >>> (G_linked_abs_dz_d, res->G(abs_dz_range.first), p_map, n_map, c_map, nLinks_map, nChains_map, abs_dz_range.count, 1.0);
+  } else {
+    linkedAccumulateBackAll <<< dG_abs_dz_all, dB_abs_dz_all >>> (G_linked_abs_dz_d, res->G(abs_dz_range.first), p_map, n_map, c_map, nLinks_map, nChains_map, abs_dz_range.count, 1.0);
+  }
 }
 
 // for a single moment m 

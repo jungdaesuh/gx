@@ -3378,6 +3378,120 @@ template __global__ void scatter_damp_linked<const float*>(cuComplex* const*, cu
                                                            const int*, const int*, const int*, int, bool, float,
                                                            const float*);
 
+__global__ void __launch_bounds__(256) linkedCopyBackAll_coalesced(cuComplex* const* G_linked,
+                                                                   cuComplex* __restrict__ G,
+                                                                   const int* __restrict__ p_map,
+                                                                   const int* __restrict__ n_map,
+                                                                   const int* __restrict__ c_map,
+                                                                   const int* __restrict__ nLinks_map,
+                                                                   const int* __restrict__ nChains_map,
+                                                                   int nMoms)
+{
+  const unsigned int k   = get_id1();
+  const unsigned int idz = get_id2();
+  const unsigned int nk  = static_cast<unsigned int>(naky * nakx);
+  if (k > 0u && k < nk && idz < static_cast<unsigned int>(nz)) {
+    const ChainLine line = chain_line(nz, p_map[k], nLinks_map[k], n_map[k], nChains_map[k]);
+    const cuComplex* __restrict__ chain = G_linked[c_map[k]] + line.offset;
+    const size_t idxyz = static_cast<size_t>(k) + static_cast<size_t>(nk) * idz;
+    const size_t grid_stride = static_cast<size_t>(nk) * nz;
+    for (const unsigned int idlm : grid_stride_range_z(nMoms)) {
+      G[idxyz + grid_stride * idlm] = chain[chain_word(line, idz, idlm)];
+    }
+  }
+}
+
+template <class Amp>
+__global__ void __launch_bounds__(256) scatter_damp_linked_coalesced(cuComplex* const* G_linked,
+                                                                     cuComplex* __restrict__ GRhs,
+                                                                     const cuComplex* __restrict__ G,
+                                                                     const cuComplex* __restrict__ phi,
+                                                                     const cuComplex* __restrict__ apar,
+                                                                     const cuComplex* __restrict__ bpar,
+                                                                     const float* __restrict__ kperp2,
+                                                                     const specie sp,
+                                                                     const int* __restrict__ p_map,
+                                                                     const int* __restrict__ n_map,
+                                                                     const int* __restrict__ c_map,
+                                                                     const int* __restrict__ nLinks_map,
+                                                                     const int* __restrict__ nChains_map,
+                                                                     int nMoms, bool accumulate, float widthfrac,
+                                                                     Amp amp_arg)
+{
+  const float amp = coef_value(amp_arg);
+  const unsigned int k   = get_id1();
+  const unsigned int idz = get_id2();
+  const unsigned int nk  = static_cast<unsigned int>(naky * nakx);
+  if (k > 0u && k < nk && idz < static_cast<unsigned int>(nz)) {
+    const unsigned int idy = k % naky;
+    const int p = p_map[k];
+    const int nLinks = nLinks_map[k];
+    const ChainLine line = chain_line(nz, p, nLinks, n_map[k], nChains_map[k]);
+    const cuComplex* __restrict__ chain = G_linked[c_map[k]] + line.offset;
+    const unsigned int idxyz = k + nk * idz;
+    const size_t grid_stride = static_cast<size_t>(nk) * nz;
+    // only the ends of non-zonal (ky > 0) chains are damped, and G and the fields are read only where nu != 0
+    const float nu = idy > 0u ? damp_ends_profile(idz + static_cast<unsigned int>(nz * p), nLinks, widthfrac) : 0.f;
+    const float nu_amp = nu * amp;
+    const bool has_damp = (nu != 0.f);
+    const int m0_end = m_lo == 0 ? nl : 0;
+    const int m1_end = m_lo <= 1 ? (2 - m_lo) * nl : 0;
+    for (const unsigned int idlm : grid_stride_range_z(nMoms)) {
+      const size_t globalIdx = static_cast<size_t>(idxyz) + grid_stride * idlm;
+      cuComplex v = chain[chain_word(line, idz, idlm)];
+      if (accumulate) v = GRhs[globalIdx] + v;
+      if (has_damp) {
+        cuComplex H_ = G[globalIdx];
+        if (static_cast<int>(idlm) < m1_end) {
+          const int m = static_cast<int>(idlm) < m0_end ? 0 : 1;
+          const int l = static_cast<int>(idlm) - (m - m_lo) * nl;
+          const float b_ = kperp2[idxyz] * sp.rho2;
+          // h = g' + phi*FM - vpar*Apar*FM, as chain_grid_tail
+          H_ = h_moment(H_, m, l, b_, idxyz, phi, apar, bpar, sp.zt, sp.vt);
+        }
+        v = v - nu_amp * H_;
+      }
+      GRhs[globalIdx] = v;
+    }
+  }
+}
+
+template __global__ void scatter_damp_linked_coalesced<float>(cuComplex* const*, cuComplex*, const cuComplex*,
+                                                              const cuComplex*, const cuComplex*, const cuComplex*,
+                                                              const float*, const specie, const int*, const int*,
+                                                              const int*, const int*, const int*, int, bool, float,
+                                                              float);
+template __global__ void scatter_damp_linked_coalesced<const float*>(cuComplex* const*, cuComplex*, const cuComplex*,
+                                                                     const cuComplex*, const cuComplex*,
+                                                                     const cuComplex*, const float*, const specie,
+                                                                     const int*, const int*, const int*, const int*,
+                                                                     const int*, int, bool, float, const float*);
+
+__global__ void __launch_bounds__(256) linkedAccumulateBackAll_coalesced(cuComplex* const* G_linked,
+                                                                         cuComplex* __restrict__ G,
+                                                                         const int* __restrict__ p_map,
+                                                                         const int* __restrict__ n_map,
+                                                                         const int* __restrict__ c_map,
+                                                                         const int* __restrict__ nLinks_map,
+                                                                         const int* __restrict__ nChains_map,
+                                                                         int nMoms,
+                                                                         float scale)
+{
+  const unsigned int k   = get_id1();
+  const unsigned int idz = get_id2();
+  const unsigned int nk  = static_cast<unsigned int>(naky * nakx);
+  if (k > 0u && k < nk && idz < static_cast<unsigned int>(nz)) {
+    const ChainLine line = chain_line(nz, p_map[k], nLinks_map[k], n_map[k], nChains_map[k]);
+    const cuComplex* __restrict__ chain = G_linked[c_map[k]] + line.offset;
+    const size_t idxyz = static_cast<size_t>(k) + static_cast<size_t>(nk) * idz;
+    const size_t grid_stride = static_cast<size_t>(nk) * nz;
+    for (const unsigned int idlm : grid_stride_range_z(nMoms)) {
+      const size_t globalIdx = idxyz + grid_stride * idlm;
+      G[globalIdx] = G[globalIdx] + scale * chain[chain_word(line, idz, idlm)];
+    }
+  }
+}
+
 __global__ void __launch_bounds__(512) linkedAccumulateBackAll(cuComplex* G_linked[],
                                      cuComplex* __restrict__ G,
                                      const int* __restrict__ p_map,
@@ -3610,6 +3724,83 @@ template __global__ void chain_grid_tail<ChainGridTailAt>(const ChainGridPoint*,
                                                           const cuComplex*, const cuComplex*, const cuComplex*,
                                                           const float*, const specie, int, cuComplex*);
 
+template <class Tail>
+__global__ void __launch_bounds__(256) chain_grid_tail_coalesced(const ChainGridPoint* __restrict__ points,
+                                                                 const Tail tail,
+                                                                 const cuComplex* __restrict__ g,
+                                                                 const cuComplex* __restrict__ phi,
+                                                                 const cuComplex* __restrict__ apar,
+                                                                 const cuComplex* __restrict__ bpar,
+                                                                 const float* __restrict__ kperp2, const specie sp,
+                                                                 int nMoms, cuComplex* __restrict__ rhs)
+{
+  const ChainGridTail t = tail_value(tail);
+  const unsigned int k   = get_id1();
+  const unsigned int idz = get_id2();
+  const unsigned int nk  = static_cast<unsigned int>(naky * nakx);
+  if (k >= nk || idz >= static_cast<unsigned int>(nz)) return;
+  const unsigned int idy = k % naky;
+  const unsigned int idx = k / naky;
+  // the chain points: the unmasked (ky, kx) and (0, 0)
+  const bool unmasked_xy = (k > 0u);
+
+  // hyperdiff's coefficient, which depends on (kx, ky) only
+  const bool hyper = t.hyper && unmasked_xy;
+  float Dfac = 0.f;
+  if (hyper) Dfac = hyperdiff_coefficient(t.kx, t.ky, idx, idy, t.p_hyper, t.D_hyper);
+  // note: only damp ends of non-zonal (ky>0) modes, since ky=0 modes should be periodic
+  const bool damp = t.damp && idy > 0u;
+
+  const unsigned int idxyz = k + nk * idz;
+  const ChainGridPoint point = points[idxyz];
+  const bool has_line = point.line != nullptr;
+  if (!has_line && !hyper && !damp) return;
+
+  const float nu_amp = damp ? (point.damp_nu * t.amp) : 0.f;
+  const size_t grid_stride = static_cast<size_t>(nk) * nz;
+  const int m0_end = m_lo == 0 ? nl : 0;
+  const int m1_end = m_lo <= 1 ? (2 - m_lo) * nl : 0;
+
+  for (const unsigned int idlm : grid_stride_range_z(nMoms)) {
+    const bool chains = has_line && static_cast<int>(idlm) >= t.chains_first;
+    if (!chains && !hyper && !damp) continue;
+    const size_t globalIdx = static_cast<size_t>(idxyz) + grid_stride * idlm;
+
+    cuComplex v;
+    if (chains) {
+      if (t.accumulate) {
+        v = rhs[globalIdx] + t.scale * point.line[static_cast<size_t>(point.stride) * idlm];
+      } else {
+        v = point.line[static_cast<size_t>(point.stride) * idlm];
+      }
+    } else {
+      v = rhs[globalIdx];
+    }
+    if (hyper) v = v - Dfac * g[globalIdx];
+    if (damp) {
+      cuComplex H_ = g[globalIdx];
+      if (static_cast<int>(idlm) < m1_end) {
+        const int m = static_cast<int>(idlm) < m0_end ? 0 : 1;
+        const int l = static_cast<int>(idlm) - (m - m_lo) * nl;
+        const float b_ = kperp2[idxyz] * sp.rho2;
+        // the quantity we want to damp is h = g' + phi*FM - vpar*Apar*FM, so we need to adjust m=0 and m=1 with fields
+        H_ = h_moment(H_, m, l, b_, idxyz, phi, apar, bpar, sp.zt, sp.vt);
+      }
+      v = v - nu_amp * H_;
+    }
+    rhs[globalIdx] = v;
+  }
+}
+
+template __global__ void chain_grid_tail_coalesced<ChainGridTail>(const ChainGridPoint*, const ChainGridTail,
+                                                                  const cuComplex*, const cuComplex*,
+                                                                  const cuComplex*, const cuComplex*,
+                                                                  const float*, const specie, int, cuComplex*);
+template __global__ void chain_grid_tail_coalesced<ChainGridTailAt>(const ChainGridPoint*, const ChainGridTailAt,
+                                                                    const cuComplex*, const cuComplex*,
+                                                                    const cuComplex*, const cuComplex*,
+                                                                    const float*, const specie, int, cuComplex*);
+
 // rhs plus the parallel streaming term of global Hermite moment m at one (ky, kx, z, l): g_{m+1} and g_{m-1} at element
 // indices mp1 and mm1 of g (G() of the species; zero beyond the global moments), and the fields there for the m = 0, 1,
 // 2 terms. streaming_rhs and streaming_rhs_linked both evaluate the term here.
@@ -3710,33 +3901,39 @@ __global__ void __launch_bounds__(256) streaming_rhs_linked(const cuComplex* __r
   }
 }
 
-// main kernel function for calculating RHS
-// __launch_bounds__(256, 3): 24 warps per SM at 79 (sm_80) or 80 (sm_120) registers, no spills; a 64-register cap
-// (256, 4) was measured and dropped, slowing the linear decks (perf item B5; gx-notes
-// evidence/perf_plan_2026-10-29/ab/B5/probe/a100_job3/part2_table.md)
+// main kernel function for calculating RHS: shared body parameterized only by ElementsInFlight so both
+// instantiations execute the exact same floating-point statements in one copy (0-ULP identical).
+//   rhs_linear:      __launch_bounds__(256, 3), 3 elements in flight -> 79/80 registers, 0 spills (24 warps/SM; kept
+//                    for one-wave linear grids and SMEM-limited shapes where 64 registers adds no resident warps).
+//   rhs_linear_occ4: __launch_bounds__(256, 4), 2 elements in flight -> 64 registers (32 warps/SM on multi-wave
+//                    nonlinear grids; B5 part 2 measured -8.4% on cyc and -12.3% on w7x on A100).
 # define S_H(L, M) s_h[sidxyz + (sDimx)*(L) + (sDimx)*(sDimy)*(M)]
-__global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict__ g,
-                           const cuComplex* __restrict__ phi,
-                           const cuComplex* __restrict__ apar,
-                           const cuComplex* __restrict__ bpar,
-                           const cuComplex* __restrict__ upar_bar,
-                           const cuComplex* __restrict__ uperp_bar,
-                           const cuComplex* __restrict__ t_bar,
-                           const float* __restrict__ kperp2,
-                           const float* __restrict__ cv_d,
-                           const float* __restrict__ gb_d,
-                           const float* __restrict__ bmag,
-                           const float* __restrict__ bgrad,
-                           const float* __restrict__ ky,
-                           const specie sp,
-                           const specie sp_i,
-                           const bool has_main_ion,
-                           cuComplex* __restrict__ rhs,
-                           bool ei_colls,
-                           float rhoc,
-                           float g_pvg,
-                           float RBzeta,
-                           float qsf)
+template <int ElementsInFlight, bool LazyBars, bool FuseHyper>
+__device__ __forceinline__ void rhs_linear_body(const cuComplex* __restrict__ g,
+                                                const cuComplex* __restrict__ phi,
+                                                const cuComplex* __restrict__ apar,
+                                                const cuComplex* __restrict__ bpar,
+                                                const cuComplex* __restrict__ upar_bar,
+                                                const cuComplex* __restrict__ uperp_bar,
+                                                const cuComplex* __restrict__ t_bar,
+                                                const float* __restrict__ kperp2,
+                                                const float* __restrict__ cv_d,
+                                                const float* __restrict__ gb_d,
+                                                const float* __restrict__ bmag,
+                                                const float* __restrict__ bgrad,
+                                                const float* __restrict__ ky,
+                                                const specie sp,
+                                                const specie sp_i,
+                                                const bool has_main_ion,
+                                                cuComplex* __restrict__ rhs,
+                                                bool ei_colls,
+                                                float rhoc,
+                                                float g_pvg,
+                                                float RBzeta,
+                                                float qsf,
+                                                const float* __restrict__ kx,
+                                                float nu_hyper,
+                                                float D_hyper)
 {
   extern __shared__ cuComplex s_h[]; // aliased below by macro S_H, defined above
   
@@ -3756,7 +3953,7 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
     // since idxyz is linear, these accesses are coalesced.
     const cuComplex phi_  = phi[idxyz];
     const cuComplex apar_ = apar[idxyz];
-    const cuComplex bpar_ = bpar[idxyz];
+    const cuComplex bpar_ = LazyBars ? make_cuComplex(0.f, 0.f) : bpar[idxyz];
   
     // all threads in a block will likely have same value of idz, so they will be reading same value of bgrad[idz].
     // if bgrad were in shared memory, would have bank conflicts.
@@ -3801,10 +3998,12 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
     const cuComplex icv_d_s = tz_ * make_cuComplex(0., cv_d[idxyz]);
     const cuComplex igb_d_s = tz_ * make_cuComplex(0., gb_d[idxyz]);
 
-    // conservation terms (species-specific)
-    cuComplex upar_bar_  =  upar_bar[idxyz]; 
-    cuComplex uperp_bar_ = uperp_bar[idxyz];
-    cuComplex t_bar_     =     t_bar[idxyz];
+    // conservation terms (species-specific): with LazyBars (rhs_linear_occ4), defer uperp_bar (m == 0 only) and
+    // t_bar (m == 0, 2 only) to their branches so they do not hold 4 registers live across the fill and stencil loops;
+    // upar_bar stays hoisted to preserve exact m == 1 FMA contraction on sm_120.
+    cuComplex upar_bar_  =  upar_bar[idxyz];
+    cuComplex uperp_bar_ = LazyBars ? make_cuComplex(0.f, 0.f) : uperp_bar[idxyz];
+    cuComplex t_bar_     = LazyBars ? make_cuComplex(0.f, 0.f) :     t_bar[idxyz];
     
     // read tile of g into shared mem: this thread's elements (sl, sm) = (threadIdx.y + i blockDim.y,
     // threadIdx.z + j blockDim.z), sl fastest, are filled one at a time in that order, while the g loads of the next
@@ -3818,7 +4017,7 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
       int sl = threadIdx.y;
       int sm = threadIdx.y < nl_shared ? threadIdx.z : nm_shared; // the element filled next (none past the tile)
       int sl_ahead = sl, sm_ahead = sm;                           // the next element whose g is loaded
-      cuComplex g_ahead[rhs_linear_elements_in_flight];           // g of the element filled next and of those after it
+      cuComplex g_ahead[ElementsInFlight];                        // g of the element filled next and of those after it
       const auto load_ahead = [&](cuComplex& g_lm) {
         if (in_moments(sl_ahead, sm_ahead)) {
           int globalIdx = idxyz + nR*((sl_ahead-1) + nl*(sm_ahead-ghost));
@@ -3828,12 +4027,12 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
         if (sl_ahead >= nl_shared) { sl_ahead = threadIdx.y; sm_ahead += blockDim.z; }
       };
 #pragma unroll
-      for (int e = 0; e < rhs_linear_elements_in_flight - 1; e++) if (sm_ahead < nm_shared) load_ahead(g_ahead[e]);
+      for (int e = 0; e < ElementsInFlight - 1; e++) if (sm_ahead < nm_shared) load_ahead(g_ahead[e]);
       while (sm < nm_shared) {
-        if (sm_ahead < nm_shared) load_ahead(g_ahead[rhs_linear_elements_in_flight - 1]);
+        if (sm_ahead < nm_shared) load_ahead(g_ahead[ElementsInFlight - 1]);
         const cuComplex g_lm = g_ahead[0];
 #pragma unroll
-        for (int e = 0; e < rhs_linear_elements_in_flight - 1; e++) g_ahead[e] = g_ahead[e+1];
+        for (int e = 0; e < ElementsInFlight - 1; e++) g_ahead[e] = g_ahead[e+1];
         int l = sl-1;
         int m = sm-ghost+m_lo;
         if (!in_moments(sl, sm)) {
@@ -3842,7 +4041,7 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
           S_H(sl, sm) = g_lm;
           const JflrWindow Jw = (m <= 1) ? jflr_window(l, b_s) : JflrWindow{}; // read by the field terms of m <= 1 only
           // add phi term for m=0 to change g into h
-          if (m==0) S_H(sl, sm) = S_H(sl, sm) + zt_*Jw.J*phi_ + Jw.JB()*bpar_;
+          if (m==0) S_H(sl, sm) = S_H(sl, sm) + zt_*Jw.J*phi_ + Jw.JB()*(LazyBars ? bpar[idxyz] : bpar_);
           // add apar term for m=1 (this is only needed in the formulation without dA/dt)
           if (m==1) S_H(sl, sm) = S_H(sl, sm) - zt_*vt_*Jw.J*apar_;
         }
@@ -3852,6 +4051,11 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
     }
      
     __syncthreads();
+
+    float Dfac = 0.f;
+    if constexpr (FuseHyper) {
+      Dfac = hyperdiff_coefficient(kx, ky, idx, idy, nu_hyper, D_hyper);
+    }
     
     // stencil (on non-ghost cells): this thread's elements (l, m) = (threadIdx.y + i blockDim.y,
     // m_lo + threadIdx.z + j blockDim.z), l fastest, are computed one at a time in that order, while the rhs loads of
@@ -3862,7 +4066,7 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
     int l = threadIdx.y;
     int m = threadIdx.y < nl ? threadIdx.z + m_lo : m_up; // the element computed next (none past the moments)
     int l_ahead = l, m_ahead = m;                         // the next element whose rhs is loaded
-    cuComplex rhs_ahead[rhs_linear_elements_in_flight];   // rhs of the element computed next and of those after it
+    cuComplex rhs_ahead[ElementsInFlight];                // rhs of the element computed next and of those after it
     const auto load_ahead = [&](cuComplex& rhs_lm) {
       int globalIdx = idxyz + nR*(l_ahead + nl*(m_ahead - m_lo));
       rhs_lm = rhs[globalIdx];
@@ -3870,12 +4074,12 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
       if (l_ahead >= nl) { l_ahead = threadIdx.y; m_ahead += blockDim.z; }
     };
 #pragma unroll
-    for (int e = 0; e < rhs_linear_elements_in_flight - 1; e++) if (m_ahead < m_up) load_ahead(rhs_ahead[e]);
+    for (int e = 0; e < ElementsInFlight - 1; e++) if (m_ahead < m_up) load_ahead(rhs_ahead[e]);
     while (m < m_up) {
-      if (m_ahead < m_up) load_ahead(rhs_ahead[rhs_linear_elements_in_flight - 1]);
+      if (m_ahead < m_up) load_ahead(rhs_ahead[ElementsInFlight - 1]);
       const cuComplex rhs_lm = rhs_ahead[0];
 #pragma unroll
-      for (int e = 0; e < rhs_linear_elements_in_flight - 1; e++) rhs_ahead[e] = rhs_ahead[e+1];
+      for (int e = 0; e < ElementsInFlight - 1; e++) rhs_ahead[e] = rhs_ahead[e+1];
         int m_local = m - m_lo;
         int globalIdx = idxyz + nR*(l + nl*m_local);
         int sl = l + 1;             // offset to get past ghosts
@@ -3903,13 +4107,13 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
 	    + Jw.J*(fprim_ + 2*l*tprim_)
 	    + Jw.Jp1*(l+1)*tprim_
 	   )
-           + iky_/zt_ * bpar_ * (
+           + iky_/zt_ * (LazyBars ? bpar[idxyz] : bpar_) * (
               Jw.JBm1()*l*tprim_
 	    + Jw.JB()*(fprim_ + 2*l*tprim_)
 	    + Jw.JBp1()*(l+1)*tprim_
 	   )
-	   + nu_ * sqrtf(b_s) * Jw.JB() * uperp_bar_
-	   + ( nu_ + nuei_ ) * 2.f * Jw.JA() * t_bar_;
+	   + nu_ * sqrtf(b_s) * Jw.JB() * (LazyBars ? uperp_bar[idxyz] : uperp_bar_)
+	   + ( nu_ + nuei_ ) * 2.f * Jw.JA() * (LazyBars ? t_bar[idxyz] : t_bar_);
 	}
 
 	if (m==1) {
@@ -3926,8 +4130,8 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
 	}
 	if (m==2) {
 	  rhs[globalIdx] = rhs[globalIdx] + iky_*phi_*Jw.J/sqrtf(2.)*tprim_
-	     + iky_/zt_*bpar_*Jw.JB()/sqrtf(2.)*tprim_
-	     + ( nu_ + nuei_ ) * sqrtf(2.) * Jw.J * t_bar_;
+	     + iky_/zt_*(LazyBars ? bpar[idxyz] : bpar_)*Jw.JB()/sqrtf(2.)*tprim_
+	     + ( nu_ + nuei_ ) * sqrtf(2.) * Jw.J * (LazyBars ? t_bar[idxyz] : t_bar_);
 	}  
 
 	if (m==3) {
@@ -3947,13 +4151,139 @@ __global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict
 	if (g_pvg != 0.f && m <= 2) {
 	  const cuComplex iky_P = iky_ * (RBzeta * fabsf(qsf) * g_pvg / (rhoc * vt_ * bmag_));
 	  if (m==0) rhs[globalIdx] = rhs[globalIdx] + iky_P * vt_ * Jw.J * apar_;
-	  if (m==1) rhs[globalIdx] = rhs[globalIdx] - iky_P * ( Jw.J * phi_ + Jw.JB() / zt_ * bpar_ );
+	  if (m==1) rhs[globalIdx] = rhs[globalIdx] - iky_P * ( Jw.J * phi_ + Jw.JB() / zt_ * (LazyBars ? bpar[idxyz] : bpar_) );
 	  if (m==2) rhs[globalIdx] = rhs[globalIdx] + iky_P * sqrtf(2.f) * vt_ * Jw.J * apar_;
+	}
+	if constexpr (FuseHyper) {
+	  // For m >= 2, S_H(sl, sm) holds unmodified g[globalIdx] from the tile fill (only m == 0, 1 add field terms).
+	  const cuComplex g_val = (m <= 1) ? g[globalIdx] : S_H(sl, sm);
+	  rhs[globalIdx] = rhs[globalIdx] - Dfac * g_val;
 	}
       l += blockDim.y;
       if (l >= nl) { l = threadIdx.y; m += blockDim.z; }
     }
   } // idxyz < NakyNakxNz
+}
+
+__global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict__ g,
+                           const cuComplex* __restrict__ phi,
+                           const cuComplex* __restrict__ apar,
+                           const cuComplex* __restrict__ bpar,
+                           const cuComplex* __restrict__ upar_bar,
+                           const cuComplex* __restrict__ uperp_bar,
+                           const cuComplex* __restrict__ t_bar,
+                           const float* __restrict__ kperp2,
+                           const float* __restrict__ cv_d,
+                           const float* __restrict__ gb_d,
+                           const float* __restrict__ bmag,
+                           const float* __restrict__ bgrad,
+                           const float* __restrict__ ky,
+                           const specie sp,
+                           const specie sp_i,
+                           const bool has_main_ion,
+                           cuComplex* __restrict__ rhs,
+                           bool ei_colls,
+                           float rhoc,
+                           float g_pvg,
+                           float RBzeta,
+                           float qsf)
+{
+  rhs_linear_body<rhs_linear_elements_in_flight, false, false>(g, phi, apar, bpar, upar_bar, uperp_bar, t_bar, kperp2,
+                                                               cv_d, gb_d, bmag, bgrad, ky, sp, sp_i, has_main_ion, rhs,
+                                                               ei_colls, rhoc, g_pvg, RBzeta, qsf, nullptr, 0.f, 0.f);
+}
+
+__global__ void __launch_bounds__(256, 4) rhs_linear_occ4(const cuComplex* __restrict__ g,
+                                const cuComplex* __restrict__ phi,
+                                const cuComplex* __restrict__ apar,
+                                const cuComplex* __restrict__ bpar,
+                                const cuComplex* __restrict__ upar_bar,
+                                const cuComplex* __restrict__ uperp_bar,
+                                const cuComplex* __restrict__ t_bar,
+                                const float* __restrict__ kperp2,
+                                const float* __restrict__ cv_d,
+                                const float* __restrict__ gb_d,
+                                const float* __restrict__ bmag,
+                                const float* __restrict__ bgrad,
+                                const float* __restrict__ ky,
+                                const specie sp,
+                                const specie sp_i,
+                                const bool has_main_ion,
+                                cuComplex* __restrict__ rhs,
+                                bool ei_colls,
+                                float rhoc,
+                                float g_pvg,
+                                float RBzeta,
+                                float qsf)
+{
+  rhs_linear_body<rhs_linear_occ4_elements_in_flight, true, false>(g, phi, apar, bpar, upar_bar, uperp_bar, t_bar,
+                                                                   kperp2, cv_d, gb_d, bmag, bgrad, ky, sp, sp_i,
+                                                                   has_main_ion, rhs, ei_colls, rhoc, g_pvg, RBzeta,
+                                                                   qsf, nullptr, 0.f, 0.f);
+}
+
+__global__ void __launch_bounds__(256, 3) rhs_linear_hyper(const cuComplex* __restrict__ g,
+                                 const cuComplex* __restrict__ phi,
+                                 const cuComplex* __restrict__ apar,
+                                 const cuComplex* __restrict__ bpar,
+                                 const cuComplex* __restrict__ upar_bar,
+                                 const cuComplex* __restrict__ uperp_bar,
+                                 const cuComplex* __restrict__ t_bar,
+                                 const float* __restrict__ kperp2,
+                                 const float* __restrict__ cv_d,
+                                 const float* __restrict__ gb_d,
+                                 const float* __restrict__ bmag,
+                                 const float* __restrict__ bgrad,
+                                 const float* __restrict__ ky,
+                                 const specie sp,
+                                 const specie sp_i,
+                                 const bool has_main_ion,
+                                 cuComplex* __restrict__ rhs,
+                                 bool ei_colls,
+                                 float rhoc,
+                                 float g_pvg,
+                                 float RBzeta,
+                                 float qsf,
+                                 const float* __restrict__ kx,
+                                 float nu_hyper,
+                                 float D_hyper)
+{
+  rhs_linear_body<rhs_linear_elements_in_flight, false, true>(g, phi, apar, bpar, upar_bar, uperp_bar, t_bar, kperp2,
+                                                              cv_d, gb_d, bmag, bgrad, ky, sp, sp_i, has_main_ion, rhs,
+                                                              ei_colls, rhoc, g_pvg, RBzeta, qsf, kx, nu_hyper,
+                                                              D_hyper);
+}
+
+__global__ void __launch_bounds__(256, 4) rhs_linear_occ4_hyper(const cuComplex* __restrict__ g,
+                                      const cuComplex* __restrict__ phi,
+                                      const cuComplex* __restrict__ apar,
+                                      const cuComplex* __restrict__ bpar,
+                                      const cuComplex* __restrict__ upar_bar,
+                                      const cuComplex* __restrict__ uperp_bar,
+                                      const cuComplex* __restrict__ t_bar,
+                                      const float* __restrict__ kperp2,
+                                      const float* __restrict__ cv_d,
+                                      const float* __restrict__ gb_d,
+                                      const float* __restrict__ bmag,
+                                      const float* __restrict__ bgrad,
+                                      const float* __restrict__ ky,
+                                      const specie sp,
+                                      const specie sp_i,
+                                      const bool has_main_ion,
+                                      cuComplex* __restrict__ rhs,
+                                      bool ei_colls,
+                                      float rhoc,
+                                      float g_pvg,
+                                      float RBzeta,
+                                      float qsf,
+                                      const float* __restrict__ kx,
+                                      float nu_hyper,
+                                      float D_hyper)
+{
+  rhs_linear_body<rhs_linear_occ4_elements_in_flight, true, true>(g, phi, apar, bpar, upar_bar, uperp_bar, t_bar,
+                                                                  kperp2, cv_d, gb_d, bmag, bgrad, ky, sp, sp_i,
+                                                                  has_main_ion, rhs, ei_colls, rhoc, g_pvg, RBzeta, qsf,
+                                                                  kx, nu_hyper, D_hyper);
 }
 
 __global__ void rhs_linear_krehm(const cuComplex* g,
@@ -4187,55 +4517,128 @@ __global__ void __launch_bounds__(256) h_gather_linked(const cuComplex* __restri
   }
 }
 
-__global__ void __launch_bounds__(kz_combine_positions*kz_combine_rows) kz_combine(cuComplex* __restrict__ chains,
-                                                                                   IkzChains q, int ghost_slabs,
-                                                                                   KzParallelTerms t, float norm)
+__device__ __forceinline__ unsigned int fast_mod_u32(unsigned int x, unsigned int d, FastDivU32 fd)
 {
-  // tile row r = local Hermite moment m0 + r - 1 of the current tile, r = 0 .. kz_combine_tile_moments + 1
-  __shared__ cuComplex tile[(kz_combine_tile_moments + 2)*kz_combine_positions];
-  const unsigned int x = threadIdx.x;
-  const unsigned int pos = blockIdx.x*kz_combine_positions + x; // z + nz (p + nLinks n): point j = pos % n of chain pos / n
+  const unsigned int t = __umulhi(x, fd.mul);
+  const unsigned int q = (t + ((x - t) >> fd.sh1)) >> fd.sh2;
+  return x - q * d;
+}
+
+__device__ __forceinline__ float kz_shfl_32(float v, int lane)
+{
+#if defined(__HIPCC__)
+  return __shfl(v, lane, 32);
+#else
+  return __shfl_sync(0xffffffffu, v, lane, 32);
+#endif
+}
+
+template <bool SingleRow>
+__device__ __forceinline__ void kz_combine_body(cuComplex* __restrict__ chains, IkzChains q, FastDivU32 div_n,
+                                                int ghost_slabs, KzParallelTerms t, float norm)
+{
+  const unsigned int pos = blockIdx.x * blockDim.x + threadIdx.x;
   const unsigned int l = blockIdx.y;
-  const bool in = pos < q.n*q.nChains;
-  const long long moment_stride = static_cast<long long>(q.n)*q.nChains*nl; // one Hermite moment of the class array
-  cuComplex* const col = chains + pos + static_cast<long long>(q.n)*q.nChains*l;
+  const unsigned int n_pos = q.n * q.nChains;
+  const bool in = pos < n_pos;
+  const long long moment_stride = static_cast<long long>(n_pos) * nl; // one Hermite moment of the class array
   const auto held = [&](int m_local) { return in && ((m_local >= 0 && m_local < nm) || ghost_slabs > 0); };
-  const unsigned int j = pos % q.n;
+
+  const unsigned int j = fast_mod_u32(pos, q.n, div_n);
   const float kz = in ? q.kz[j] : 0.f;
-  const cuComplex ikz = make_cuComplex(0.f, kz);
-  const float akz = abs(kz);
   const int m_h = kz_operator_h_moments(nm_glob); // the moments that hold H: H_{m+1} = 0 from m = m_h - 1 on
-  if (threadIdx.y == 0) tile[x] = held(-1) ? col[-moment_stride] : make_cuComplex(0.f, 0.f);
-  for (int m0 = 0; m0 < nm; m0 += kz_combine_tile_moments) {
-    const int rows = min(kz_combine_tile_moments, nm - m0);
-    for (int r = 1 + threadIdx.y; r <= rows + 1; r += kz_combine_rows) {
-      const int m_local = m0 + r - 1;
-      tile[r*kz_combine_positions + x] = held(m_local) ? col[m_local*moment_stride] : make_cuComplex(0.f, 0.f);
-    }
-    __syncthreads();
-    if (in) {
-      for (int r = 1 + threadIdx.y; r <= rows; r += kz_combine_rows) {
-        const int mi = m0 + r - 1;
-        const int m = mi + m_lo;
-        cuComplex res = make_cuComplex(0.f, 0.f);
-        if (t.streaming && !(t.no_streaming && t.no_streaming[l + nl*mi])) {
-          cuComplex hp1 = make_cuComplex(0.f, 0.f);
-          cuComplex hm1 = make_cuComplex(0.f, 0.f);
-          if (m > 0) hm1 = tile[(r - 1)*kz_combine_positions + x];
-          if (m < m_h - 1) hp1 = tile[(r + 1)*kz_combine_positions + x];
-          const cuComplex s = make_cuComplex(0.f, 0.f) - t.vt * (sqrtf(m+1)*hp1 + sqrtf(m)*hm1) * t.gradpar;
-          res = s*ikz*norm;
-        }
-        if (t.hyper && m >= abs_dz_m_min)
-          res = res + hypercollision_kz_term(t.nu, t.p, m, tile[r*kz_combine_positions + x])*akz*norm;
-        col[mi*moment_stride] = res;
-      }
-    }
-    __syncthreads();
-    // the next tile's lower halo: this tile's last row as read (its moment's H, before the write above)
-    if (threadIdx.y == 0) tile[x] = tile[rows*kz_combine_positions + x];
+  const cuComplex zero = make_cuComplex(0.f, 0.f);
+
+  int m_start, m_end;
+  if constexpr (SingleRow) {
+    m_start = 0;
+    m_end = nm;
+  } else {
+    const int per_row = (nm + static_cast<int>(blockDim.y) - 1) / static_cast<int>(blockDim.y);
+    m_start = static_cast<int>(threadIdx.y) * per_row;
+    m_end = min(nm, m_start + per_row);
+  }
+  const bool active_row = m_start < m_end;
+
+  cuComplex* __restrict__ p_out = chains + pos + static_cast<long long>(n_pos) * l
+                                  + static_cast<long long>(m_start) * moment_stride;
+  cuComplex hm1 = (active_row && held(m_start - 1)) ? p_out[-moment_stride] : zero;
+  cuComplex h0  = (active_row && held(m_start))     ? p_out[0]              : zero;
+  cuComplex h_end = zero;
+  cuComplex hp1 = zero;
+  if constexpr (SingleRow) {
+    hp1 = (active_row && held(m_start + 1)) ? p_out[moment_stride] : zero;
+  } else {
+    // Preload this chunk's upper halo H[m_end] (which neighbor threadIdx.y + 1 will overwrite) into a register
+    // before the single barrier; interior elements [m_start + 1, m_end - 1] belong exclusively to this thread.
+    h_end = (active_row && held(m_end)) ? p_out[static_cast<long long>(m_end - m_start) * moment_stride] : zero;
+    hp1 = !active_row ? zero
+          : (m_start + 1 < m_end) ? (in ? p_out[moment_stride] : zero)
+                                  : h_end;
     __syncthreads();
   }
+
+  const int lane = static_cast<int>(threadIdx.x & 31u);
+  for (int m_base = m_start; m_base < m_end; m_base += 31) {
+    const int chunk = min(31, m_end - m_base);
+    const int m_lane = m_base + m_lo + lane;
+    // Warp-uniform SFU precompute: lane k in [0..chunk] computes sqrtf(m_base + m_lo + k), serving both sqrtf(m)
+    // and sqrtf(m+1); lane k in [0..chunk-1] computes powf((float)m, t.p) for hypercollision_kz_term.
+    const float warp_sqrt = (lane <= chunk) ? sqrtf(static_cast<float>(m_lane)) : 0.f;
+    const float warp_pow = (t.hyper && lane < chunk && m_lane >= abs_dz_m_min)
+                             ? powf(static_cast<float>(m_lane), t.p)
+                             : 0.f;
+#pragma unroll 1
+    for (int off = 0; off < chunk; ++off) {
+      const int mi = m_base + off;
+      const int m = mi + m_lo;
+      cuComplex hp2 = zero;
+      if constexpr (SingleRow) {
+        if (mi + 1 < m_end && held(mi + 2)) hp2 = p_out[moment_stride * 2LL];
+      } else {
+        if (mi + 2 < m_end) {
+          if (in) hp2 = p_out[moment_stride * 2LL];
+        } else if (mi + 2 == m_end) {
+          hp2 = h_end;
+        }
+      }
+      const float sqrt_m = kz_shfl_32(warp_sqrt, off);
+      const float sqrt_mp1 = kz_shfl_32(warp_sqrt, off + 1);
+      const float pow_m = t.hyper ? kz_shfl_32(warp_pow, off) : 0.f;
+      if (in) {
+        cuComplex res = zero;
+        if (t.streaming && !(t.no_streaming && t.no_streaming[l + nl * mi])) {
+          const cuComplex hp1_use = (m < m_h - 1) ? hp1 : zero;
+          const cuComplex hm1_use = (m > 0) ? hm1 : zero;
+          // Preserve baseline's exact FMA contraction on sm_80 & sm_120: fma(sqrt(m+1), hp1, sqrt(m)*hm1).
+          const cuComplex sum = make_cuComplex(fmaf(sqrt_mp1, hp1_use.x, sqrt_m * hm1_use.x),
+                                               fmaf(sqrt_mp1, hp1_use.y, sqrt_m * hm1_use.y));
+          const cuComplex s = make_cuComplex(0.f, 0.f) - t.vt * sum * t.gradpar;
+          res = s * make_cuComplex(0.f, kz) * norm;
+        }
+        if (t.hyper && m >= abs_dz_m_min)
+          res = res + (-t.nu * pow_m * h0) * abs(kz) * norm;
+        *p_out = res;
+      }
+      hm1 = h0;
+      h0 = hp1;
+      hp1 = hp2;
+      p_out += moment_stride;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(kz_combine_regwin_threads, 20)
+kz_combine(cuComplex* __restrict__ chains, IkzChains q, FastDivU32 div_n, int ghost_slabs, KzParallelTerms t, float norm)
+{
+  kz_combine_body<true>(chains, q, div_n, ghost_slabs, t, norm);
+}
+
+__global__ void __launch_bounds__(kz_combine_chunk_positions * kz_combine_max_rows, 4)
+kz_combine_chunked(cuComplex* __restrict__ chains, IkzChains q, FastDivU32 div_n, int ghost_slabs, KzParallelTerms t,
+                   float norm)
+{
+  kz_combine_body<false>(chains, q, div_n, ghost_slabs, t, norm);
 }
 
 __global__ void get_s1 (float* s10, float* s11, const float* kx, const float* ky, const cuComplex* df, float w_osc)
