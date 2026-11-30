@@ -21,6 +21,7 @@
 #include "thread_index.h"
 #include "kernel_limits_stop.h"
 #include "element_count.h"
+#include "zfft_fused.h"
 #include <cstring>
 
 namespace {
@@ -62,6 +63,7 @@ GradParallelLinked::GradParallelLinked(Parameters* pars, Grids* grids, ParallelF
   p_map = nullptr; n_map = nullptr; c_map = nullptr; nLinks_map = nullptr; nChains_map = nullptr;
   hyperz_cb_data = nullptr;
   chain_grid_ = nullptr;
+  zfft_fused_ = nullptr;
  
   fft_plans = nullptr;
 
@@ -324,7 +326,15 @@ GradParallelLinked::GradParallelLinked(Parameters* pars, Grids* grids, ParallelF
     damp_ends_nu_linked_launch(chain_grid_->points(), p_map, nLinks_map, pars_->damp_ends_widthfrac, grid, block,
                                grids_->Nz, pars_->iproc, pars_->mpcom);
   }
-  
+
+  if (ZfftFused::enabled(pars_->use_fft_callbacks)) {
+    const ZfftGridDims zdims{grids_->Nakx, grids_->Naky, grids_->Nz, grids_->Nl,
+                             grids_->Nm, grids_->m_lo, grids_->Nm_glob, kz_ghost_slabs};
+    zfft_fused_ = new ZfftFused(nClasses, nLinks, nChains, ikxLinked_h, ikyLinked_h, kzLinked,
+                                G_linked, G_linked_kz, G_linked_abs_dz, grids_->Nx, zdims,
+                                prop.multiProcessorCount);
+  }
+
   if(pars_->debug && pars_->iproc == 0)  this->linkPrint();
   free(nLinks_map_h);
   free(nChains_map_h);
@@ -381,6 +391,7 @@ GradParallelLinked::~GradParallelLinked()
   if (ikz_chains_h) free(ikz_chains_h);
   if (ikz_chains)   cudaFree(ikz_chains);
   if (chain_grid_)  delete chain_grid_;
+  if (zfft_fused_)  delete zfft_fused_;
   cudaEventDestroy(main_ready_);
   cudaEventDestroy(class_done_);
 }
@@ -656,12 +667,44 @@ void GradParallelLinked::join_classes(cudaStream_t main_stream)
   }
 }
 
+void GradParallelLinked::fork_class_list(const std::vector<int>& classes, cudaStream_t main_stream)
+{
+  if (main_stream == 0 || classes.empty()) return;
+  checkCuda( cudaEventRecord(main_ready_, main_stream) );
+  for (int c : classes) checkCuda( cudaStreamWaitEvent(stream[c], main_ready_, 0) );
+}
+
+void GradParallelLinked::join_class_list(const std::vector<int>& classes, cudaStream_t main_stream)
+{
+  if (main_stream == 0 || classes.empty()) return;
+  for (int c : classes) {
+    checkCuda( cudaEventRecord(class_done_, stream[c]) );
+    checkCuda( cudaStreamWaitEvent(main_stream, class_done_, 0) );
+  }
+}
+
 // The producer of the chains ran on main_stream (stream contract, grad_parallel.h)
 void GradParallelLinked::dz_from_chains(MomentsG* res, bool accumulate, cudaStream_t main_stream)
 {
-  fork_classes(main_stream);
-  for(int c=0; c<nClasses; c++) dz_chain_transform(c);
-  join_classes(main_stream);
+  if (zfft_fused_ && zfft_fused_->all_classes_supported() && zfft_fused_->direct_io()) {
+    zfft_fused_->dz_from_chains(res->G(), accumulate, main_stream);
+    return;
+  }
+  if (zfft_fused_ && zfft_fused_->any_class_supported()) {
+    const auto& fb = zfft_fused_->fallback_classes();
+    const bool has_fb = !fb.empty();
+    const int zfft_streams = zfft_fused_->dz_chains_inplace(main_stream, has_fb);
+    if (has_fb) {
+      fork_class_list(fb, main_stream);
+      for (int c : fb) dz_chain_transform(c);
+      zfft_fused_->join_work_streams(zfft_streams, main_stream);
+      join_class_list(fb, main_stream);
+    }
+  } else {
+    fork_classes(main_stream);
+    for(int c=0; c<nClasses; c++) dz_chain_transform(c);
+    join_classes(main_stream);
+  }
   if (use_coalesced_scatter) {
     if(accumulate) {
       linkedAccumulateBackAll_coalesced <<< dG_scatter, dB_scatter, 0, main_stream >>> (G_linked_d, res->G(), p_map, n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms, 1.0);
@@ -690,21 +733,48 @@ void GradParallelLinked::parallel_terms(const cuComplex* g, const cuComplex* phi
                                         const KzParallelTerms& t, cuComplex* rhs, cudaStream_t main_stream,
                                         const float* damp_amp)
 {
-  h_gather_linked <<< dG_gather, dB_gather, 0, main_stream >>> (g, phi, apar, bpar, kperp2, sp, kz_chains());
-  fork_classes(main_stream);
-  for(int c=0; c<nClasses; c++) {
-    checkCuda( cufftExecC2C (plan(ChainFFT::kz_operator_forward, c), G_linked_kz[c], G_linked_kz[c], CUFFT_FORWARD) );
-    const float norm = static_cast<float>(1. / (grids_->Nz * nLinks[c]));
-    if (kz_combine_use_chunked) {
-      kz_combine_chunked <<< dG_combine[c], dB_combine, 0, stream[c] >>> (G_linked[c], ikz_chains_h[c],
-                                                                          kz_combine_div[c], kz_ghost_slabs, t, norm);
-    } else {
-      kz_combine <<< dG_combine[c], dB_combine, 0, stream[c] >>> (G_linked[c], ikz_chains_h[c], kz_combine_div[c],
-                                                                  kz_ghost_slabs, t, norm);
-    }
-    checkCuda( cufftExecC2C (plan(ChainFFT::dz_inverse, c), G_linked[c], G_linked[c], CUFFT_INVERSE) );
+  if (zfft_fused_ && zfft_fused_->all_classes_supported() && zfft_fused_->direct_io()) {
+    zfft_fused_->parallel_terms_direct(g, phi, apar, bpar, kperp2, sp, t, rhs, main_stream, damp_amp);
+    return;
   }
-  join_classes(main_stream);
+  h_gather_linked <<< dG_gather, dB_gather, 0, main_stream >>> (g, phi, apar, bpar, kperp2, sp, kz_chains());
+  if (zfft_fused_ && zfft_fused_->any_class_supported() && zfft_fused_->coalesced_kz_enabled()) {
+    const auto& fb = zfft_fused_->fallback_classes();
+    const bool has_fb = !fb.empty();
+    const int zfft_streams = zfft_fused_->kz_fused_chains(t, main_stream, has_fb);
+    if (has_fb) {
+      fork_class_list(fb, main_stream);
+      for (int c : fb) {
+        checkCuda( cufftExecC2C (plan(ChainFFT::kz_operator_forward, c), G_linked_kz[c], G_linked_kz[c], CUFFT_FORWARD) );
+        const float norm = static_cast<float>(1. / (grids_->Nz * nLinks[c]));
+        if (kz_combine_use_chunked) {
+          kz_combine_chunked <<< dG_combine[c], dB_combine, 0, stream[c] >>> (G_linked[c], ikz_chains_h[c],
+                                                                              kz_combine_div[c], kz_ghost_slabs, t, norm);
+        } else {
+          kz_combine <<< dG_combine[c], dB_combine, 0, stream[c] >>> (G_linked[c], ikz_chains_h[c], kz_combine_div[c],
+                                                                      kz_ghost_slabs, t, norm);
+        }
+        checkCuda( cufftExecC2C (plan(ChainFFT::dz_inverse, c), G_linked[c], G_linked[c], CUFFT_INVERSE) );
+      }
+      zfft_fused_->join_work_streams(zfft_streams, main_stream);
+      join_class_list(fb, main_stream);
+    }
+  } else {
+    fork_classes(main_stream);
+    for(int c=0; c<nClasses; c++) {
+      checkCuda( cufftExecC2C (plan(ChainFFT::kz_operator_forward, c), G_linked_kz[c], G_linked_kz[c], CUFFT_FORWARD) );
+      const float norm = static_cast<float>(1. / (grids_->Nz * nLinks[c]));
+      if (kz_combine_use_chunked) {
+        kz_combine_chunked <<< dG_combine[c], dB_combine, 0, stream[c] >>> (G_linked[c], ikz_chains_h[c],
+                                                                            kz_combine_div[c], kz_ghost_slabs, t, norm);
+      } else {
+        kz_combine <<< dG_combine[c], dB_combine, 0, stream[c] >>> (G_linked[c], ikz_chains_h[c], kz_combine_div[c],
+                                                                    kz_ghost_slabs, t, norm);
+      }
+      checkCuda( cufftExecC2C (plan(ChainFFT::dz_inverse, c), G_linked[c], G_linked[c], CUFFT_INVERSE) );
+    }
+    join_classes(main_stream);
+  }
   if (use_coalesced_scatter) {
     if (t.damp && damp_amp) {
       scatter_damp_linked_coalesced <<< dG_scatter, dB_scatter, 0, main_stream >>> (G_linked_d, rhs, g, phi, apar, bpar, kperp2, sp, p_map,
@@ -745,6 +815,18 @@ void GradParallelLinked::parallel_terms(const cuComplex* g, const cuComplex* phi
 void GradParallelLinked::abs_dz_transform(cudaStream_t main_stream)
 {
   if (abs_dz_range.count == 0) return;
+  if (zfft_fused_ && zfft_fused_->any_class_supported()) {
+    const auto& fb = zfft_fused_->fallback_classes();
+    const bool has_fb = !fb.empty();
+    const int zfft_streams = zfft_fused_->abs_dz_transform(abs_dz_range.count, main_stream, has_fb);
+    if (has_fb) {
+      fork_class_list(fb, main_stream);
+      for (int c : fb) abs_dz_chain_transform(c);
+      zfft_fused_->join_work_streams(zfft_streams, main_stream);
+      join_class_list(fb, main_stream);
+    }
+    return;
+  }
   fork_classes(main_stream);
   for(int c=0; c<nClasses; c++) abs_dz_chain_transform(c);
   join_classes(main_stream);
