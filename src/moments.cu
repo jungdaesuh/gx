@@ -351,7 +351,7 @@ void MomentsG::syncMPI(int m_ghost)
 
     // send one to right
     if(grids_->iproc_m+1 < grids_->nprocs_m) {
-      MPI_Send(Gm(grids_->Nm-m_ghost), size, MPI_BYTE, grids_->procRight(), 1, MPI_COMM_WORLD);
+      MPI_Send(Gm(0), size, MPI_BYTE, grids_->procRight(), 1, MPI_COMM_WORLD);
     }
     // receive from one to left
     if(grids_->iproc_m-1 >= 0) {
