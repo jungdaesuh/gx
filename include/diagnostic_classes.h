@@ -175,6 +175,8 @@ class GrowthRateDiagnostic {
   GrowthRateDiagnostic(Parameters* pars, Grids* grids, NetCDF* ncdf);
   ~GrowthRateDiagnostic();
   void calculate_and_write(Fields* f, Fields* f_old, double dt);
+  // Writes per-ky complex frequencies omega_ky[iky] = (omega, gamma) directly to omega_kxkyt for eigensolver runs.
+  void write_direct(const cuComplex* omega_ky);
  private:
   void dealias_and_reorder(cuComplex* fold, float* fnew);
 

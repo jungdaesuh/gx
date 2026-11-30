@@ -1,4 +1,5 @@
 #include "run_gx.h"
+#include "eigensolver.h"
 #include "restart_schedule.h"
 #include "scratch_arena.h"
 
@@ -125,6 +126,92 @@ int run_gx(Parameters *pars, Grids *grids, Geometry *geo)
   checkCuda(cudaGetLastError());
   
   checkCuda(cudaGetLastError());
+
+  if (pars->scheme_opt == Tmethod::eigensolver) {
+    fflush(stdout);
+    MPI_Barrier(pars->mpcom);
+    printDeviceMemoryUsage(pars->iproc);
+    MPI_Barrier(pars->mpcom);
+    fflush(stdout);
+
+    if (pars->save_for_restart) diagnostics->restart_check_writable();
+
+    float timer = 0;
+    cudaEvent_t start, stop;
+    unsigned int* nonfinite_flag = nullptr;
+    checkCuda(cudaMalloc(reinterpret_cast<void**>(&nonfinite_flag), sizeof(unsigned int)));
+    cudaEventCreate(&start);
+    cudaEventCreate(&stop);
+    cudaEventRecord(start, 0);
+
+    cudaDeviceSynchronize();
+    checkCuda(cudaGetLastError());
+
+    LinearEigensolver eigensolver(linear, solver, pars, grids, geo);
+    scratch_arena.poison_async(0);
+    const EigensolverReport report = eigensolver.solve(G, fields);
+    checkCuda(cudaGetLastError());
+
+    const bool diverged = !solution_is_finite(G, grids, pars, nonfinite_flag);
+    int exit_code = 0;
+    if (diverged) {
+      exit_code = 1;
+      if (pars->iproc == 0) {
+        printf(ANSI_COLOR_RED "Error: eigensolver produced a non-finite distribution function (NaN or Inf).\n" ANSI_COLOR_RESET);
+        fflush(stdout);
+      }
+    } else {
+      scratch_arena.poison_async(0);
+      diagnostics->write_eigenvalues(G, fields, report, time);
+      if (report.empty_active_set || report.failed_modes > 0) {
+        exit_code = 3;
+      } else if (!report.all_converged) {
+        exit_code = 2;
+      }
+      if (pars->save_for_restart) {
+        if (report.all_converged) {
+          diagnostics->restart_write(G, &time);
+        } else if (pars->eig_allow_partial_restart && !report.empty_active_set && report.failed_modes == 0) {
+          if (!diagnostics->restart_write_partial(G, &time)) {
+            exit_code = 1;
+          }
+        } else if (pars->iproc == 0) {
+          printf("Warning: eigensolver did not fully converge (%d/%d converged, %d roundoff-limited, %d failed); "
+                 "skipping restart write to avoid overwriting checkpoint "
+                 "(set [Eigensolver] allow_partial_restart = true to write <run_name>.partial.restart.nc).\n",
+                 report.converged_modes, report.active_modes, report.roundoff_limited_modes, report.failed_modes);
+          fflush(stdout);
+        }
+      }
+    }
+
+    checkCuda(cudaFree(nonfinite_flag));
+    cudaEventRecord(stop, 0);
+    cudaEventSynchronize(stop);
+    cudaEventElapsedTime(&timer, start, stop);
+    checkCuda(cudaEventDestroy(start));
+    checkCuda(cudaEventDestroy(stop));
+
+    if (pars->iproc == 0) {
+      printf("Total runtime = %f min (eigensolver: %lld matvecs, %lld RK4 steps, %lld RHS evals, exit_code=%d)\n",
+             timer / 1000. / 60., static_cast<long long>(report.total_matvecs),
+             static_cast<long long>(report.total_rk4_steps), static_cast<long long>(report.total_rhs_evals), exit_code);
+    }
+
+    diagnostics->finish(G, fields, time);
+    for (int is = 0; is < grids->Nspecies; is++) {
+      if (G[is]) delete G[is];
+    }
+    free(G);
+    if (diagnostics) delete diagnostics;
+    if (linear) delete linear;
+    if (nonlinear) delete nonlinear;
+    if (exb) delete exb;
+    if (solver) delete solver;
+    if (fields) delete fields;
+    if (forcing) delete forcing;
+    return exit_code;
+  }
 
   Timestepper * timestep = nullptr;
   switch (pars->scheme_opt)

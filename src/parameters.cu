@@ -6,6 +6,8 @@
 #include "toml.hpp"
 #include "toml_input.h"
 #include <iostream>
+#include <cmath>
+#include <limits>
 #include "version.h"
 #include <unistd.h>
 using namespace std;
@@ -123,6 +125,17 @@ try {
   int nwrite_time  = toml_input::find_or <int>   (tnml, "nwrite",   1000    ); // included for backwards-compat. nwrite now specified in Diagnostics
   int navg_time    = toml_input::find_or <int>   (tnml, "navg",       10    ); // included for backwards-compat. navg now specified in Diagnostics
 
+  tnml = root;
+  if (nml.contains("Eigensolver")) tnml = {toml::find(nml, "Eigensolver"), "Eigensolver"};
+  eig_tol                   = toml_input::find_or <float> (tnml, "tol",                   1.0e-5f);
+  eig_tau                   = toml_input::find_or <float> (tnml, "tau",                   0.0f   );
+  eig_krylov_dim            = toml_input::find_or <int>   (tnml, "krylov_dim",            0      );
+  eig_keep_dim              = toml_input::find_or <int>   (tnml, "keep_dim",              0      );
+  eig_max_restarts          = toml_input::find_or <int>   (tnml, "max_restarts",          20     );
+  eig_nev                   = toml_input::find_or <int>   (tnml, "nev",                   1      );
+  eig_allow_partial_restart = toml_input::find_or <bool>  (tnml, "allow_partial_restart", false  );
+
+  tnml = root;
   if (nml.contains("Initialization")) tnml = {toml::find(nml, "Initialization"), "Initialization"};
   init_field = toml_input::find_or <string> (tnml, "init_field", "density");
   init_amp   = toml_input::find_or <float>  (tnml, "init_amp",   1.0e-5   );
@@ -677,13 +690,14 @@ try {
     exit(1);
   }
   
-  if      (scheme == "sspx3") scheme_opt = Tmethod::sspx3;
-  else if (scheme == "k10")   scheme_opt = Tmethod::k10;
-  else if (scheme == "rk4")   scheme_opt = Tmethod::rk4;
-  else if (scheme == "rk3")   scheme_opt = Tmethod::rk3;
-  else if (scheme == "sspx2") scheme_opt = Tmethod::sspx2;
+  if      (scheme == "sspx3")       scheme_opt = Tmethod::sspx3;
+  else if (scheme == "k10")         scheme_opt = Tmethod::k10;
+  else if (scheme == "rk4")         scheme_opt = Tmethod::rk4;
+  else if (scheme == "rk3")         scheme_opt = Tmethod::rk3;
+  else if (scheme == "sspx2")       scheme_opt = Tmethod::sspx2;
+  else if (scheme == "eigensolver") scheme_opt = Tmethod::eigensolver;
   else {
-    if(iproc==0) printf("Error: scheme = \"%s\" is invalid; use sspx2, sspx3, rk3, rk4 or k10.\n", scheme.c_str());
+    if(iproc==0) printf("Error: scheme = \"%s\" is invalid; use sspx2, sspx3, rk3, rk4, k10 or eigensolver.\n", scheme.c_str());
     exit(1);
   }
 
@@ -700,6 +714,79 @@ try {
   if( source == "phiext_full") {
     source_option = PHIEXT;
     if(iproc==0) printf("Running Rosenbluth-Hinton zonal flow calculation\n");
+  }
+
+  if (scheme_opt == Tmethod::eigensolver) {
+    if (nonlinear_mode) {
+      if(iproc==0) printf("Error: scheme = \"eigensolver\" requires a linear simulation (nonlinear_mode = false).\n");
+      exit(1);
+    }
+    if (ExBshear) {
+      if(iproc==0) printf("Error: scheme = \"eigensolver\" does not support ExBshear = true (time-dependent kx*(t)).\n");
+      exit(1);
+    }
+    if (forcing_init) {
+      if(iproc==0) printf("Error: scheme = \"eigensolver\" does not support forcing_init = true.\n");
+      exit(1);
+    }
+    if (HB_hyper) {
+      if(iproc==0) printf("Error: scheme = \"eigensolver\" does not support HB_hyper = true (nonlinear in phi).\n");
+      exit(1);
+    }
+    if (source_option != SOURCE_DEFAULT) {
+      if(iproc==0) printf("Error: scheme = \"eigensolver\" does not support external field sources (source = \"%s\").\n", source.c_str());
+      exit(1);
+    }
+    if (krehm) {
+      if(iproc==0) printf("Error: scheme = \"eigensolver\" supports gyrokinetic (gx) runs only (krehm = false).\n");
+      exit(1);
+    }
+    if (!(eig_tol > 0.0f) || !std::isfinite(eig_tol)) {
+      if(iproc==0) printf("Error: [Eigensolver] tol = %g is invalid; it must be a finite positive number.\n", eig_tol);
+      exit(1);
+    }
+    if (eig_tau < 0.0f || !std::isfinite(eig_tau)) {
+      if(iproc==0) printf("Error: [Eigensolver] tau = %g is invalid; it must be 0 (auto) or a finite positive number.\n", eig_tau);
+      exit(1);
+    }
+    if (eig_krylov_dim < 0 || (eig_krylov_dim > 0 && eig_krylov_dim < 2)) {
+      if(iproc==0) printf("Error: [Eigensolver] krylov_dim = %d is invalid; it must be 0 (auto) or >= 2.\n", eig_krylov_dim);
+      exit(1);
+    }
+    if (eig_keep_dim < 0) {
+      if(iproc==0) printf("Error: [Eigensolver] keep_dim = %d is invalid; it must be 0 (auto) or >= 1.\n", eig_keep_dim);
+      exit(1);
+    }
+    if (eig_max_restarts < 1) {
+      if(iproc==0) printf("Error: [Eigensolver] max_restarts = %d is invalid; it must be >= 1.\n", eig_max_restarts);
+      exit(1);
+    }
+    if (eig_nev != 1) {
+      if(iproc==0) printf("Error: [Eigensolver] nev = %d is not supported; only nev = 1 per ky is implemented.\n", eig_nev);
+      exit(1);
+    }
+    if (eig_krylov_dim > 128) {
+      if(iproc==0) printf("Error: [Eigensolver] krylov_dim = %d exceeds maximum supported dimension 128.\n", eig_krylov_dim);
+      exit(1);
+    }
+    if (eig_keep_dim > 0 && eig_krylov_dim > 0 && (eig_keep_dim < eig_nev || eig_keep_dim >= eig_krylov_dim)) {
+      if(iproc==0) printf("Error: [Eigensolver] keep_dim = %d is invalid (must satisfy nev <= keep_dim < krylov_dim).\n", eig_keep_dim);
+      exit(1);
+    }
+    if (fixed_dt && (!std::isfinite(dt) || !(dt > 0.0f))) {
+      if(iproc==0) printf("Error: scheme = \"eigensolver\" with fixed_dt = true requires finite dt > 0 (got %g).\n", dt);
+      exit(1);
+    }
+    if (fixed_dt && eig_tau > 0.0f) {
+      const double ratio = static_cast<double>(eig_tau) / static_cast<double>(dt);
+      const double max_int_d = static_cast<double>(std::numeric_limits<int>::max());
+      if (!std::isfinite(ratio) || ratio > max_int_d ||
+          std::llround(ratio) < 1LL || std::llround(ratio) > static_cast<long long>(std::numeric_limits<int>::max())) {
+        if(iproc==0) printf("Error: [Eigensolver] tau / dt = %.6e exceeds valid 32-bit substep range [1, %d] (tau=%g, dt=%g).\n",
+                            ratio, std::numeric_limits<int>::max(), eig_tau, dt);
+        exit(1);
+      }
+    }
   }
 
   if(iproc==0) {

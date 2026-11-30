@@ -208,6 +208,84 @@ TEST(InputRejects, BaseDeckIsAccepted) {
 TEST(InputRejects, UnknownScheme) {
   expect_reject(deck("", " scheme = \"rk5\"\n"),
                 "Error: scheme = \"rk5\" is invalid");
+  expect_reject(deck("", " scheme = \"rk3_2s\"\n"),
+                "Error: scheme = \"rk3_2s\" is invalid");
+  expect_reject(deck("", " scheme = \"rk4_2s\"\n"),
+                "Error: scheme = \"rk4_2s\" is invalid");
+}
+
+TEST(EigensolverInput, ValidAndRejectedConfigurations) {
+  // Valid opt-in linear eigensolver deck with defaults and explicit [Eigensolver] values.
+  {
+    DeckFile file(deck("", " scheme = \"eigensolver\"\n"));
+    Parameters pars(0, 1, MPI_COMM_WORLD);
+    pars.get_nml_vars(file.name());
+    EXPECT_EQ(pars.scheme_opt, Tmethod::eigensolver);
+    EXPECT_FLOAT_EQ(pars.eig_tol, 1.0e-5f);
+    EXPECT_FLOAT_EQ(pars.eig_tau, 0.0f);
+    EXPECT_EQ(pars.eig_krylov_dim, 0);
+    EXPECT_EQ(pars.eig_max_restarts, 20);
+    EXPECT_EQ(pars.eig_nev, 1);
+  }
+  {
+    DeckFile file(deck("", " scheme = \"eigensolver\"\n[Eigensolver]\n tol = 2.0e-5\n tau = 0.25\n"
+                           " krylov_dim = 24\n keep_dim = 8\n max_restarts = 15\n nev = 1\n"
+                           " allow_partial_restart = true\n"));
+    Parameters pars(0, 1, MPI_COMM_WORLD);
+    pars.get_nml_vars(file.name());
+    EXPECT_EQ(pars.scheme_opt, Tmethod::eigensolver);
+    EXPECT_FLOAT_EQ(pars.eig_tol, 2.0e-5f);
+    EXPECT_FLOAT_EQ(pars.eig_tau, 0.25f);
+    EXPECT_EQ(pars.eig_krylov_dim, 24);
+    EXPECT_EQ(pars.eig_keep_dim, 8);
+    EXPECT_EQ(pars.eig_max_restarts, 15);
+    EXPECT_EQ(pars.eig_nev, 1);
+    EXPECT_TRUE(pars.eig_allow_partial_restart);
+  }
+
+  // Unsupported physics / invalid eigensolver options must fail loudly with exit(1).
+  expect_reject(deck("", " scheme = \"eigensolver\"\n", "", "", SPECIES, " nonlinear_mode = true\n"),
+                "Error: scheme = \"eigensolver\" requires a linear simulation");
+  expect_reject(deck("", " scheme = \"eigensolver\"\n", "", "", SPECIES, " g_exb = 0.1\n"),
+                "Error: scheme = \"eigensolver\" does not support ExBshear = true");
+  expect_reject(deck("", " scheme = \"eigensolver\"\n", "", " forcing_init = true\n"),
+                "Error: scheme = \"eigensolver\" does not support forcing_init = true");
+  expect_reject(deck("", " scheme = \"eigensolver\"\n", "", "", SPECIES, "[Dissipation]\n HB_hyper = true\n"),
+                "Error: scheme = \"eigensolver\" does not support HB_hyper = true");
+  expect_reject(deck("", " scheme = \"eigensolver\"\n", "", "", SPECIES, "[Expert]\n source = \"phiext_full\"\n"),
+                "Error: scheme = \"eigensolver\" does not support external field sources");
+  expect_reject(deck("", " scheme = \"eigensolver\"\n", "", "", SPECIES, "[KREHM]\n krehm = true\n"),
+                "Error: scheme = \"eigensolver\" supports gyrokinetic");
+  expect_reject(deck("", " scheme = \"eigensolver\"\n[Eigensolver]\n tol = 0.0\n"),
+                "Error: \\[Eigensolver\\] tol = 0 is invalid");
+  expect_reject(deck("", " scheme = \"eigensolver\"\n[Eigensolver]\n tau = -0.5\n"),
+                "Error: \\[Eigensolver\\] tau = -0.5 is invalid");
+  expect_reject(deck("", " scheme = \"eigensolver\"\n[Eigensolver]\n krylov_dim = 1\n"),
+                "Error: \\[Eigensolver\\] krylov_dim = 1 is invalid");
+  expect_reject(deck("", " scheme = \"eigensolver\"\n[Eigensolver]\n krylov_dim = 200\n"),
+                "Error: \\[Eigensolver\\] krylov_dim = 200 exceeds maximum");
+  expect_reject(deck("", " scheme = \"eigensolver\"\n[Eigensolver]\n max_restarts = 0\n"),
+                "Error: \\[Eigensolver\\] max_restarts = 0 is invalid");
+  expect_reject(deck("", " scheme = \"eigensolver\"\n[Eigensolver]\n nev = 2\n"),
+                "Error: \\[Eigensolver\\] nev = 2 is not supported");
+  expect_reject(deck("", " scheme = \"eigensolver\"\n[Eigensolver]\n nev = 0\n"),
+                "Error: \\[Eigensolver\\] nev = 0 is not supported");
+  {
+    std::string zero_dt_deck = deck("", " scheme = \"eigensolver\"\n fixed_dt = true\n");
+    const std::size_t pos = zero_dt_deck.find(" dt = 0.05\n");
+    ASSERT_NE(pos, std::string::npos);
+    zero_dt_deck.replace(pos, std::string(" dt = 0.05\n").size(), " dt = 0.0\n");
+    expect_reject(zero_dt_deck,
+                  "Error: scheme = \"eigensolver\" with fixed_dt = true requires finite dt > 0");
+  }
+  {
+    std::string ovf_deck = deck("", " scheme = \"eigensolver\"\n fixed_dt = true\n[Eigensolver]\n tau = 4194304.0\n");
+    const std::size_t pos = ovf_deck.find(" dt = 0.05\n");
+    ASSERT_NE(pos, std::string::npos);
+    ovf_deck.replace(pos, std::string(" dt = 0.05\n").size(), " dt = 0.0009765625\n");
+    expect_reject(ovf_deck,
+                  "Error: \\[Eigensolver\\] tau / dt = .* exceeds valid 32-bit substep range");
+  }
 }
 
 TEST(InputRejects, UnknownInitField) {
