@@ -85,12 +85,8 @@ Grids::Grids(Parameters* pars) :
       m_lo = (iproc_m    )*Nm;
       m_up = (iproc_m + 1)*Nm;
 
-      // add ghosts in m
-      if(pars->slab && Nm>1) {
-        m_ghost = 1;
-      } else {
-        m_ghost = 2;
-      }
+      // rhs_linear loads m +/- 2 even when slab curvature is zero. Keep its full stencil populated by sync().
+      m_ghost = 2;
     }
   }
 
