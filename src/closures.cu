@@ -4,6 +4,14 @@
 Beer42::Beer42(Parameters* pars, Grids* grids, Geometry* geo, GradParallel* grad_par_in): 
   pars_(pars), grids_(grids), grad_par_(grad_par_in), omegad_(geo->omegad), gpar_(geo->gradpar), tmp(nullptr), nu(nullptr)
 {
+  // These closure accesses require all four global Hermite moments on each species' rank.
+  if (grids_->nprocs_m > 1) {
+    fprintf(stderr, "ERROR: closure_model = \"beer4+2\" is not available when the Hermite moments are split over "
+                    "%d ranks (nprocs > nspecies); run it with nprocs <= nspecies.\n", grids_->nprocs_m);
+    // Every rejecting rank flushes before aborting, so an earlier abort cannot silence rank zero's diagnostic.
+    fflush(stderr);
+    MPI_Abort(pars_->mpcom, 1);
+  }
   cudaMalloc ((void**) &tmp, sizeof(cuComplex)*grids_->NxNycNz);
 
   D_par    = 2.*sqrt(M_PI)/(3.0*M_PI-8.0);

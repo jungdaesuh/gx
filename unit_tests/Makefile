@@ -36,7 +36,7 @@ GTEST_FLAGS += -isystem $(GTEST_DIR)/include
 # created to the list.
 UNIT_TESTS = test_main test_gpu_defs test_grids test_moments test_laguerre_transform test_grad_perp test_grad_parallel_linked test_nonlinear  test_linear test_solver # test_geometry test_trinity_interface test_grad_parallel_periodic test_grad_parallel_linked test_moments test_laguerre_transform test_grad_perp
 REGRESSION_TESTS = #test_cyclone_linear_beer
-STANDALONE_TESTS = test_moments_mpi
+STANDALONE_TESTS = test_moments_mpi test_beer_decomposition
 TESTS = $(UNIT_TESTS) $(REGRESSION_TESTS) $(STANDALONE_TESTS)
 
 # All Google Test headers.  Usually you shouldn't change this
@@ -93,6 +93,9 @@ obj/device_test.o: device_test.cu
 
 # Standalone MPI/setup binaries that define their own main().
 test_moments_mpi: obj/test_moments_mpi.o obj/gtest.a $(GX_LIB)
+	$(NVCC) -o $@ $^ $(CFLAGS) $(NVCCFLAGS) $(LDFLAGS)
+
+test_beer_decomposition: obj/test_beer_decomposition.o $(GX_LIB)
 	$(NVCC) -o $@ $^ $(CFLAGS) $(NVCCFLAGS) $(LDFLAGS)
 
 test_%: obj/test_%.o obj/gtest_main.a $(GX_LIB) obj/device_test.o
