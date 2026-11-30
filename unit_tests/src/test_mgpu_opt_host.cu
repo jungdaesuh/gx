@@ -1145,7 +1145,7 @@ TEST(MgpuOptHost, MixedEnvAcrossRanksCollectivelyDisablesWithoutDeadlock) {
   }
 }
 
-TEST(MgpuOptHost, CaptureCleanupAndRollbackErrorsEscalateToCoordinatedFatal) {
+TEST(MgpuOptHost, BeginCaptureRollbackErrorsEscalateToCoordinatedFatal) {
   int rank = 0, wsize = 1;
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
   MPI_Comm_size(MPI_COMM_WORLD, &wsize);
@@ -1155,8 +1155,8 @@ TEST(MgpuOptHost, CaptureCleanupAndRollbackErrorsEscalateToCoordinatedFatal) {
 
   FatalHandlerGuard handler_guard([](const char* msg) { throw FatalAbortSentinel{msg ? msg : ""}; });
 
-  // Part 1: Begin-capture rollback failures on rank 0 while peer rank failed begin_capture recoverably
-  //         (on np=1, rank 0 itself fails begin_capture and then fails post-status query).
+  // Begin-capture rollback failures on rank 0 while peer rank failed begin_capture recoverably
+  // (on np=1, rank 0 itself fails begin_capture and then fails post-status query).
   struct BeginRollbackCase {
     const char* name;
     bool requires_multi_rank;
@@ -1222,9 +1222,20 @@ TEST(MgpuOptHost, CaptureCleanupAndRollbackErrorsEscalateToCoordinatedFatal) {
     EXPECT_TRUE(g_rt.live_graphs.empty()) << c.name;
     EXPECT_TRUE(g_rt.live_execs.empty()) << c.name;
   }
+}
 
-  // Part 2: end_capture query failure, Invalidated status, combined recoverable-issue + fatal-cleanup,
-  //         and NcclGroupGuard unwind failure (all injected on peer_rank only).
+TEST(MgpuOptHost, EndCaptureAndNcclUnwindErrorsEscalateToCoordinatedFatal) {
+  int rank = 0, wsize = 1;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  MPI_Comm_size(MPI_COMM_WORLD, &wsize);
+  const int nprocs = wsize > 1 ? wsize : 2;
+  if (8 % nprocs != 0) GTEST_SKIP() << "Test requires nprocs dividing nhermite=8";
+  const int peer_rank = (wsize > 1) ? 1 : 0;
+
+  FatalHandlerGuard handler_guard([](const char* msg) { throw FatalAbortSentinel{msg ? msg : ""}; });
+
+  // end_capture query failure, Invalidated status, combined recoverable-issue + fatal-cleanup,
+  // and NcclGroupGuard unwind failure (all injected on peer_rank only).
   struct EndEscalationCase {
     const char* name;
     cudaError_t issue_ev_err;
@@ -1306,9 +1317,20 @@ TEST(MgpuOptHost, CaptureCleanupAndRollbackErrorsEscalateToCoordinatedFatal) {
     EXPECT_TRUE(g_rt.live_graphs.empty()) << c.name;
     EXPECT_TRUE(g_rt.live_execs.empty()) << c.name;
   }
+}
 
-  // Part 3: Re-key old-exec drain/destroy failure on peer_rank only -> folded into collective vote (no local exit
-  //         after peers proceed to launch).
+TEST(MgpuOptHost, RekeyOldExecCleanupErrorsEscalateToCoordinatedFatal) {
+  int rank = 0, wsize = 1;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  MPI_Comm_size(MPI_COMM_WORLD, &wsize);
+  const int nprocs = wsize > 1 ? wsize : 2;
+  if (8 % nprocs != 0) GTEST_SKIP() << "Test requires nprocs dividing nhermite=8";
+  const int peer_rank = (wsize > 1) ? 1 : 0;
+
+  FatalHandlerGuard handler_guard([](const char* msg) { throw FatalAbortSentinel{msg ? msg : ""}; });
+
+  // Re-key old-exec drain/destroy failure on peer_rank only -> folded into collective vote (no local exit
+  // after peers proceed to launch).
   for (bool fail_sync : {true, false}) {
     const char* label = fail_sync ? "re-key: old exec drain fails" : "re-key: old exec destroy fails";
     g_rt = Runtime{};
