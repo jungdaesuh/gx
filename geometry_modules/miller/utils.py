@@ -5,7 +5,6 @@ This script contains all the functions that are called by the main script local_
 
 
 import numpy as np
-from scipy.signal import find_peaks
 
 def derm(arr, ch, par='e'):
     # Finite difference subroutine
@@ -222,49 +221,6 @@ def reflect_n_append(arr, ch):
 
 
 
-
-def find_optim_theta_arr(arr, theta_arr, res_par):
-        # The purpose of this routine is to optimize the size of the theta array so that one can keep all the important features 
-        # with the minimum number of theta points. This routine is only used when one wants to save a grid.out file for a GS2 run
-        rows, colms = np.shape(arr)
-        idx = []
-        idx2 = []
-        idx3 = []
-        idx4 = []
-        for i in range(rows):
-            peaks, _ = find_peaks(arr[i], height=-1E10)
-            peaks = peaks.astype(np.int)
-            idx.append(np.ndarray.tolist(peaks))
-            peaks2, _ = find_peaks(-arr[i], height=-1E10)
-            idx.append(np.ndarray.tolist(peaks2))
-
-        idx.append([0, len(theta_arr)-1])    
-        idx = np.sum(idx)
-        idx = list(set(idx))
-        idx.sort()
-        comb_peaks = np.array(idx)
-        diff_peaks = np.sort(np.unique(np.diff(np.sort(comb_peaks))))
-        diff_peaks = diff_peaks[diff_peaks>8]
-        #pdb.set_trace()
-        diff = int(diff_peaks[0]/2)
-        comb_peaks = np.sort(np.abs(np.concatenate((peaks-diff, peaks, peaks+diff, peaks2-diff, peaks2, peaks2+diff, np.array([0, len(theta_arr)-1-diff])))))
-        diff2 = int(np.mean(np.diff(comb_peaks)))-2
-
-        comb_peaks_diff = np.diff(comb_peaks)
-        idx_gt_diff2 = np.where(comb_peaks_diff>diff2)[0][:]
-        for i in idx_gt_diff2:
-            j = comb_peaks[i]
-            #pdb.set_trace()
-            while j < comb_peaks[i+1]:
-                idx2.append(j+diff2)
-                j = j + diff2
-        comb_peaks = np.concatenate((comb_peaks, np.array(idx2)))
-        comb_peaks = np.concatenate((comb_peaks, np.array([len(theta_arr)-1])))
-        comb_peaks = comb_peaks[comb_peaks < len(theta_arr)]
-        comb_peaks = np.sort(np.unique(comb_peaks))
-        #pdb.set_trace()
-
-        return theta_arr[comb_peaks]
 
 def lambda_create(arr, fac):
     arr1 = np.sort(np.unique(1/arr))

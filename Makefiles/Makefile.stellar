@@ -24,7 +24,7 @@ MPI_LIB = -L ${OMPI_DIR}/lib64 -lmpi
 
 # paths to cuda 
 CUDA_INC = -I ${CUDA_HOME}/include -I ${NVHPC_ROOT}/math_libs/include -I ${NVHPC_ROOT}/comm_libs/include
-CUDA_LIB = -L ${NVHPC_ROOT}/math_libs/lib64 -lcufft_static -lcublas -lcusolver -lgomp -lcutensor -L ${NVHPC_ROOT}/comm_libs/nccl/lib -lnccl -L ${CUDA_HOME}/lib64 -lculibos -lnvToolsExt -lcudart 
+CUDA_LIB = -L ${NVHPC_ROOT}/math_libs/lib64 -lcufft_static -lcublas -lcusolver -lgomp -L ${NVHPC_ROOT}/comm_libs/nccl/lib -lnccl -L ${CUDA_HOME}/lib64 -lculibos -lnvToolsExt -lcudart 
 
 GSL_LIB = -lgsl -lgslcblas
 

@@ -52,21 +52,32 @@ VPATH=.:src:geometry_modules/vmec/src
 .SUFFIXES: .c .cpp .cu .o .d
 .DEFAULT_GOAL := $(TARGET)
 
-HEADERS=$(wildcard include/*.h) 
-VMEC_GEO_HEADERS = $(wildcard geometry_modules/vmec/include*.h)
+HEADERS=$(wildcard include/*.h include/*.cuh)
+VMEC_GEO_HEADERS = $(wildcard geometry_modules/vmec/include/*.h)
 
-WARNING_FLAGS = -Wall -Wno-unused-local-typedefs -Wno-deprecated-declarations -Wno-parentheses -Wno-unused-result
+WARNING_FLAGS = -Wall -Wno-unused-local-typedefs -Wno-deprecated-declarations -Wno-parentheses
+# CUDA builds: a dropped [[nodiscard]] result (the complex operators in include/device_funcs.h; e.g. a term cut off by
+# a stray ";") is a build error: -Werror=unused-result for g++ (nvcc forwards it) and diagnostic 2809 of nvcc's own
+# front end, the only pass that sees device code. HIP builds keep -Wno-unused-result: ROCm 5.7-6.x declares
+# hipError_t [[nodiscard]] under C++17 and GX discards it at hundreds of unchecked runtime calls.
+ifeq ($(NVCC), hipcc)
+UNUSED_RESULT_FLAGS = -Wno-unused-result
+NVCC_UNUSED_RESULT_FLAGS = $(UNUSED_RESULT_FLAGS)
+else
+UNUSED_RESULT_FLAGS = -Werror=unused-result
+NVCC_UNUSED_RESULT_FLAGS = -Xcompiler $(UNUSED_RESULT_FLAGS) --diag-error=2809
+endif
 
 ifdef GS2_PATH
-obj/%.o: %.cu $(HEADERS)
-	$(NVCC) $(WARNING_FLAGS) -c -o $@ $< $(NVCCFLAGS) -I. -I include -I geometry_modules/vmec/include $(INCS) -DGX_PATH=\"${PWD}\" -DGS2_PATH=\"${GS2_PATH}\"
+obj/%.o: %.cu $(HEADERS) $(VMEC_GEO_HEADERS)
+	$(NVCC) $(WARNING_FLAGS) $(NVCC_UNUSED_RESULT_FLAGS) -c -o $@ $< $(NVCCFLAGS) -I. -I include -I geometry_modules/vmec/include $(INCS) -DGX_PATH=\"$(CURDIR)\" -DGS2_PATH=\"${GS2_PATH}\"
 else
-obj/%.o: %.cu $(HEADERS)
-	$(NVCC) $(WARNING_FLAGS) -c -o $@ $< $(NVCCFLAGS) -I. -I include -I geometry_modules/vmec/include $(INCS) -DGX_PATH=\"${PWD}\"
+obj/%.o: %.cu $(HEADERS) $(VMEC_GEO_HEADERS)
+	$(NVCC) $(WARNING_FLAGS) $(NVCC_UNUSED_RESULT_FLAGS) -c -o $@ $< $(NVCCFLAGS) -I. -I include -I geometry_modules/vmec/include $(INCS) -DGX_PATH=\"$(CURDIR)\"
 endif
 
 obj/%.o: %.cpp $(HEADERS)
-	$(CXX) $(WARNING_FLAGS) -c -o $@ $< $(CFLAGS) $(INCS) -I. -I include -I geometry_modules/vmec/include
+	$(CXX) $(WARNING_FLAGS) $(UNUSED_RESULT_FLAGS) -c -o $@ $< $(CFLAGS) $(INCS) -I. -I include -I geometry_modules/vmec/include
 
 .SILENT: src/version.c obj/version.o
 
@@ -82,10 +93,10 @@ src/version.c:
 #######################################
 # Rules for building gx
 ####################################
-OBJS = device_funcs.o parameters.o grids.o reductions.o grad_perp.o fields.o moments.o forcing.o grad_parallel.o grad_parallel_linked.o geometry.o laguerre_transform.o nca.o ncdf.o solver.o smith_par_closure.o closures.o linear.o nonlinear.o ts_sspx2.o ts_sspx3.o ts_rk3.o ts_rk4.o ts_k10.o diagnostics.o run_gx.o version.o trinity_interface.o diagnostic_classes.o spectra_calc.o grad_parallel_NTFT.o exb.o
+OBJS = device_funcs.o parameters.o grids.o reductions.o grad_perp.o fields.o moments.o forcing.o grad_parallel.o grad_parallel_linked.o geometry.o laguerre_transform.o nca.o ncdf.o solver.o smith_par_closure.o closures.o linear.o nonlinear.o step_graph.o step_dt.o ts_sspx2.o ts_sspx3.o ts_rk3.o ts_rk4.o ts_k10.o diagnostics.o run_gx.o version.o trinity_interface.o diagnostic_classes.o spectra_calc.o grad_parallel_NTFT.o exb.o nl_fused.o
 
 VMEC_GEO_OBJS = solver.o vmec_variables.o geometric_coefficients.o
-VMEC_GEO_HEADERS = $(wildcard geometry_modules/vmec/include*.h)
+VMEC_GEO_HEADERS = $(wildcard geometry_modules/vmec/include/*.h)
 
 obj/geo/%.o: %.cpp $(VMEC_GEO_HEADERS)
 	$(CXX) -c -o $@ $< $(CFLAGS) $(INCS) -I. -I geometry_modules/vmec/include
@@ -139,7 +150,6 @@ test_make:
 	@echo NVCC_FLAGS= $(NVCC_FLAGS)
 	@echo CUDA_INC=  $(CUDA_INC)
 	@echo CUDA_LIB=  $(CUDA_LIB)
-	@echo CUTENSOR_LIB=  $(CUTENSOR_LIB)
 
 
 

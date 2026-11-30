@@ -1,3 +1,6 @@
+#include <filesystem>
+#include <string>
+
 #include "gtest/gtest.h"
 #include "device_test.h"
 #include "parameters.h"
@@ -9,41 +12,26 @@
 int main(int argc, char* argv[]) {
   ::testing::InitGoogleTest(&argc, argv);
   MPI_Init(&argc, &argv);
-  RUN_ALL_TESTS();
+  const int rc = RUN_ALL_TESTS();
   MPI_Finalize();
-}
-
-bool masked(int idx, int idy, int nx, int ny) {
-  int ikx;
-  if (idx < nx/2+1)
-    ikx = idx;
-  else
-    ikx = idx-nx;
-  if ( idx < nx           // index should be in range to be actively masked
-    && idy < ny           // index should be in range to be actively masked
-       && ( (idx==0 && idy==0) || idy > (ny-1)/3  || ikx > (nx-1)/3 || ikx < -(nx-1)/3 ))
-    return true;
-  else
-    return false;
+  return rc;
 }
 
 class TestMomentsG : public ::testing::Test {
 
 protected:
   virtual void SetUp() {
-    char** argv;
-    int argc = 0;
     MPI_Comm mpcom = MPI_COMM_WORLD;
     MPI_Comm_rank(mpcom, &iproc);
     MPI_Comm_size(mpcom, &nprocs);
 
-    int devid = 0; // This should be determined (optionally) on the command line
     int nGPUs = 0;
     cudaGetDeviceCount(&nGPUs);
     checkCuda(cudaSetDevice(iproc%nGPUs));
     cudaDeviceSynchronize();
     pars = new Parameters(iproc, nprocs, mpcom);
-    pars->get_nml_vars("inputs/cyc_nl");
+    std::string deck = std::filesystem::exists("inputs/cyc_nl.in") ? "inputs/cyc_nl" : "unit_tests/inputs/cyc_nl";
+    pars->get_nml_vars(deck.data());
     pars->nx_in = 4;
     pars->ny_in = 4;
     pars->nz_in = 4;
@@ -64,10 +52,10 @@ protected:
   }
 
   virtual void TearDown() {
-    delete pars;
+    delete diagnostics;
     delete geo;
     delete grids;
-    delete diagnostics;
+    delete pars;
   }
 
   Parameters* pars;
@@ -86,13 +74,13 @@ TEST_F(TestMomentsG, InitConditions) {
   pars->ikpar_init = 2;
   pars->random_init = false;
 
-  cuComplex* init_check = (cuComplex*) malloc(sizeof(cuComplex)*grids->NxNycNz);
+  cuComplex* init_check = (cuComplex*) malloc(sizeof(cuComplex)*grids->NakyNakxNz);
   float *z_h = grids->z_h;
 
-  for(int i=0; i<grids->Nyc; i++) {
-    for(int j=0; j<grids->Nx; j++) {
+  for(int i=0; i<grids->Naky; i++) {
+    for(int j=0; j<grids->Nakx; j++) {
       for(int k=0; k<grids->Nz; k++) {
-        int index = i + grids->Nyc*j + grids->NxNyc*k;
+        int index = i + grids->Naky*j + grids->NakyNakx*k;
         init_check[index].x = 0.;
         init_check[index].y = 0.;
       }
@@ -113,10 +101,10 @@ TEST_F(TestMomentsG, InitConditions) {
         if (i==0) {
           idx = i;
         } else {
-          idx = (js==0) ? i : grids->Nx-i;
+          idx = (js==0) ? i : grids->Nakx-i;
         }
         for(int k=0; k<grids->Nz; k++) {
-          int index = j + grids->Nyc*(idx + grids->Nx*k);
+          int index = j + grids->Naky*(idx + grids->Nakx*k);
           if (js == 0) {
     	init_check[index].x = ra;		init_check[index].y = rb;
           } else {
@@ -142,10 +130,10 @@ TEST_F(TestMomentsG, InitConditions) {
   G->initialConditions();
 
   // check initial condition
-  for(int i=0; i<grids->Nyc; i++) {
-    for(int j=0; j<grids->Nx; j++) {
+  for(int i=0; i<grids->Naky; i++) {
+    for(int j=0; j<grids->Nakx; j++) {
       for(int k=0; k<grids->Nz; k++) {
-        int index = i + grids->Nyc*j + grids->NxNyc*k;
+        int index = i + grids->Naky*j + grids->NakyNakx*k;
         if(G->upar_ptr) {
 	  EXPECT_FLOAT_EQ_D(&G->upar_ptr[index].x, init_check[index].x); 
           EXPECT_FLOAT_EQ_D(&G->upar_ptr[index].y, init_check[index].y);
@@ -159,10 +147,10 @@ TEST_F(TestMomentsG, InitConditions) {
   G->initialConditions();
 
   // check initial condition
-  for(int i=0; i<grids->Nyc; i++) {
-    for(int j=0; j<grids->Nx; j++) {
+  for(int i=0; i<grids->Naky; i++) {
+    for(int j=0; j<grids->Nakx; j++) {
       for(int k=0; k<grids->Nz; k++) {
-        int index = i + grids->Nyc*j + grids->NxNyc*k;
+        int index = i + grids->Naky*j + grids->NakyNakx*k;
         if(G->dens_ptr) {
           EXPECT_FLOAT_EQ_D(&G->dens_ptr[index].x, init_check[index].x);
           EXPECT_FLOAT_EQ_D(&G->dens_ptr[index].y, init_check[index].y);
@@ -187,14 +175,14 @@ TEST_F(TestMomentsG, SyncG)
   cuComplex* init = (cuComplex*) malloc(size);
   cuComplex* res = (cuComplex*) malloc(size);
   float* check = (float*) malloc(size);
-  for(int i=0; i<grids->NxNycNz; i++) {
+  for(int i=0; i<grids->NakyNakxNz; i++) {
     for(int l=0; l<grids->Nl; l++) {
       for(int m_loc=-grids->m_ghost; m_loc<grids->Nm+grids->m_ghost; m_loc++) {
         int m = m_loc + grids->m_lo;
-        int index = i + grids->NxNycNz*l + grids->Nl*grids->NxNycNz*(m_loc+grids->m_ghost);
+        int index = i + grids->NakyNakxNz*l + grids->Nl*grids->NakyNakxNz*(m_loc+grids->m_ghost);
         int fac = 1;
         if(m_loc < 0 || m_loc >= grids->Nm) fac = -1;
-        init[index].x = fac*(i+grids->NxNycNz*l);
+        init[index].x = fac*(i+grids->NakyNakxNz*l);
         init[index].y = fac*m;
 	check[index] = m;
         //if(i=0) printf("GPU %d: f(%d, %d, %d) = (%d, %d)\n", grids->iproc, i, l, m_loc, (int) init[index].x, (int) init[index].y);
@@ -212,14 +200,13 @@ TEST_F(TestMomentsG, SyncG)
 
     CP_TO_CPU(res, G[is]->Gghost(), size);
     cudaDeviceSynchronize();
-    for(int i=0; i<grids->NxNycNz; i++) {
+    for(int i=0; i<grids->NakyNakxNz; i++) {
       for(int l=0; l<grids->Nl; l++) {
         for(int m_loc=-grids->m_ghost; m_loc<grids->Nm+grids->m_ghost; m_loc++) {
-          int m = m_loc + grids->m_lo;
-          int index = i + grids->NxNycNz*l + grids->Nl*grids->NxNycNz*(m_loc+grids->m_ghost);
+          int index = i + grids->NakyNakxNz*l + grids->Nl*grids->NakyNakxNz*(m_loc+grids->m_ghost);
           int fac = 1;
           if((grids->iproc_m-1 < 0 && m_loc<0) || (grids->iproc_m+1 >= grids->nprocs_m && m_loc>=grids->Nm)) fac = -1;
-          EXPECT_FLOAT_EQ_D(&G[is]->Gghost()[index].x, fac*(i+grids->NxNycNz*l));
+          EXPECT_FLOAT_EQ_D(&G[is]->Gghost()[index].x, fac*(i+grids->NakyNakxNz*l));
           EXPECT_FLOAT_EQ_D(&G[is]->Gghost()[index].y, fac*check[index]);
           //if(i=0) printf("GPU %d: g(%d, %d, %d) = (%d, %d) == (%d)\n", grids->iproc, i, l, m_loc, (int) res[index].x, (int) res[index].y, (int) (fac*check[index]));
         }
@@ -238,20 +225,18 @@ TEST_F(TestMomentsG, SyncG)
 TEST_F(TestMomentsG, Restart) {
   MomentsG  ** G = (MomentsG**) malloc(sizeof(void*)*grids->Nspecies);
 
-  size_t size = grids->NxNycNz*grids->Nmoms*sizeof(cuComplex);
+  size_t size = grids->NakyNakxNz*grids->Nmoms*sizeof(cuComplex);
   cuComplex* init = (cuComplex*) malloc(size);
   for(int is=0; is<grids->Nspecies; is++) {
     int is_glob = is+grids->is_lo;
     G[is] = new MomentsG (pars, grids, is_glob);
 
-    for(int i=0; i<grids->NxNycNz; i++) {
+    for(int i=0; i<grids->NakyNakxNz; i++) {
       for(int l=0; l<grids->Nl; l++) {
         for(int m_loc=0; m_loc<grids->Nm; m_loc++) {
           int m = m_loc + grids->m_lo;
-          int index = i + grids->NxNycNz*l + grids->Nl*grids->NxNycNz*(m_loc);
-          int fac = 1;
-          if(m_loc < 0 || m_loc >= grids->Nm) fac = -1;
-          init[index].x = (is_glob+1)*( i+grids->NxNycNz*l+grids->NxNycNz*grids->Nl*m );
+          int index = i + grids->NakyNakxNz*l + grids->Nl*grids->NakyNakxNz*(m_loc);
+          init[index].x = (is_glob+1)*( i+grids->NakyNakxNz*l+grids->NakyNakxNz*grids->Nl*m );
           init[index].y = (is_glob+1)*m;
         }
       }
@@ -272,13 +257,13 @@ TEST_F(TestMomentsG, Restart) {
     for(int m_loc=0; m_loc<grids->Nm; m_loc++) {
       for(int l=0; l<grids->Nl; l++) {
         for(int k=0; k<grids->Nz; k++) {
-          for (int i=0; i < grids->Nx; i++) {
-            for (int j=0; j < grids->Nyc; j++) {
+          for (int i=0; i < grids->Nakx; i++) {
+            for (int j=0; j < grids->Naky; j++) {
               int m = m_loc + grids->m_lo;
-              unsigned int index = j + grids->Nyc *(i  + grids->Nx  *(k + grids->Nz*(l + grids->Nl*m_loc)));
+              unsigned int index = j + grids->Naky *(i  + grids->Nakx  *(k + grids->Nz*(l + grids->Nl*m_loc)));
               int fac = is_glob + 1;
-              if(masked(i, j, grids->Nx, grids->Ny)) fac = 0.;
-              EXPECT_FLOAT_EQ_D(&G[is]->G()[index].x, fac* ( j + grids->Nyc*(i+grids->Nx*k)+grids->NxNycNz*l+grids->NxNycNz*grids->Nl*m) );
+              if(i == 0 && j == 0) fac = 0;
+              EXPECT_FLOAT_EQ_D(&G[is]->G()[index].x, fac* ( j + grids->Naky*(i+grids->Nakx*k)+grids->NakyNakxNz*l+grids->NakyNakxNz*grids->Nl*m) );
               EXPECT_FLOAT_EQ_D(&G[is]->G()[index].y, fac*m);
             }
           }

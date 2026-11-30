@@ -1,9 +1,13 @@
 #include "ncdf.h"
 #include "moments.h"
+#include "kernel_limits_stop.h"
+#include <algorithm>
+#include <cstdlib>
 #define GALL <<< dG_all, dB_all >>>
+#define GALL_ON(stream) <<< dG_all, dB_all, 0, stream >>>
 
 MomentsG::MomentsG(Parameters* pars, Grids* grids, int is_glob) : 
-  grids_(grids), pars_(pars), species(is_glob>=0? &(pars->species_h[is_glob]) : nullptr), is_glob_(is_glob)
+  species(is_glob>=0? &(pars->species_h[is_glob]) : nullptr), grids_(grids), pars_(pars), is_glob_(is_glob)
 {
   G_lm       = nullptr;  dens_ptr   = nullptr;  upar_ptr   = nullptr;  tpar_ptr   = nullptr;
   tprp_ptr   = nullptr;  qpar_ptr   = nullptr;  qprp_ptr   = nullptr;
@@ -44,48 +48,31 @@ MomentsG::MomentsG(Parameters* pars, Grids* grids, int is_glob) :
 
   int nn1, nn2, nn3, nt1, nt2, nt3, nb1, nb2, nb3;
   
-nn1 = grids_->Nyc*grids_->Nx;    nt1 = min(nn1, WARPSIZE);    nb1 = (nn1-1)/nt1 + 1;
+  nn1 = grids_->NakyNakx;          nt1 = min(nn1, WARPSIZE);              nb1 = (nn1-1)/nt1 + 1;
   nn2 = grids_->Nz;                nt2 = min(nn2, (int) 512/WARPSIZE);    nb2 = (nn2-1)/nt2 + 1;
-  nn3 = grids_->Nm*grids_->Nl;     nt3 = min(nn3,  1);    nb3 = (nn3-1)/nt3 + 1;
+  nn3 = grids_->Nm*grids_->Nl;     nt3 = min(nn3,  1);                    nb3 = (nn3-1)/nt3 + 1;
   
   dB_all = dim3(nt1, nt2, nt3);
   dG_all = dim3(nb1, nb2, nb3);	 
+  check_launch_grid(dG_all, "MomentsG dG_all (moments.cu): scale, add_scaled, mask, stage_rebuild_kernel, "
+                    "stage_rebuild_acc_kernel, stage_final_kernel, final_through_zero_kernel", pars_->iproc, pars_->mpcom);
 
   cudaStreamCreateWithFlags(&syncStream, cudaStreamNonBlocking);
   cudaEventCreateWithFlags(&finished_sync, cudaEventDisableTiming);
+  cudaEventCreateWithFlags(&exchange_ready, cudaEventDisableTiming);
   checkCuda(cudaGetLastError());
 }
 
 MomentsG::~MomentsG() {
   if ( G_lm     ) cudaFree ( G_lm );
+  cudaEventDestroy(exchange_ready);
+  cudaEventDestroy(finished_sync);
   cudaStreamDestroy(syncStream);
 }
 
-void MomentsG::set_zero(void) {
-  cudaMemset(G_lm, 0., grids_->size_G);
-}
-
-void MomentsG::initVP(double *time) {
-
-  cuComplex *init_h = nullptr;
-  init_h = (cuComplex*) malloc(sizeof(cuComplex)*grids_->Nyc*grids_->Nm);
-
-  for (int ig = 0; ig<grids_->Nyc*grids_->Nm; ig++) {
-    init_h[ig].x = 0.;
-    init_h[ig].y = 0.;
-  }
-  
-  // start with something simple:
-
-  if (!pars_->restart) init_h[0].x = 1.; // This is the Maxwellian background
-  init_h[1 + grids_->Nyc * 2].x = pars_->init_amp; // This is a temperature perturbation (up to a factor of sqrt(2)).
-  
-  CP_TO_GPU(G_lm, init_h, sizeof(cuComplex)*grids_->Nyc*grids_->Nm);
-  free(init_h);
-
-  if (pars_->restart) restart_read(time);
-
-  cudaDeviceSynchronize();
+// By default stream 0: ordered with the kernels that write and read G by the default stream, as copyFrom.
+void MomentsG::set_zero(cudaStream_t stream) {
+  cudaMemsetAsync(G_lm, 0, grids_->size_G, stream);
 }
 
 void MomentsG::initialConditions(double* time) {
@@ -95,11 +82,11 @@ void MomentsG::initialConditions(double* time) {
 
   float *z_h = grids_->z_h;
 
-  size_t momsize = sizeof(cuComplex)*grids_->NxNycNz;
+  size_t momsize = sizeof(cuComplex)*grids_->NakyNakxNz;
   cuComplex *init_h = nullptr;
   init_h = (cuComplex*) malloc(momsize);
 
-  for (int idx=0; idx<grids_->NxNycNz; idx++) {
+  for (int idx=0; idx<grids_->NakyNakxNz; idx++) {
     init_h[idx].x = 0.;
     init_h[idx].y = 0.;
   }
@@ -107,49 +94,49 @@ void MomentsG::initialConditions(double* time) {
   {
   
     if(pars_->init_single) {
-      //initialize single mode
+      //initialize single mode (ikx_single, iky_single specified in FFT index space)
       int iky = pars_->iky_single;
       int ikx = pars_->ikx_single;
-		int ikz = pars_->ikpar_init;
-      int NKX = 1;
-      if (iky == 0 && ikx<1+(grids_->Nx-1)/3) NKX = 2; // reality condition for tertiary tests
-		for (int j = 0; j<NKX; j++) {
-			if (j==1) ikx = grids_->Nx-ikx;
-			DEBUG_PRINT("ikx, iky: %d \t %d \n",ikx, iky);
-			for(int k=0; k<grids_->Nz; k++) {
-				int index = iky + grids_->Nyc*ikx + grids_->NxNyc*k;
+      int ikz = pars_->ikpar_init;
+      if (!fft_mode_is_active(ikx, iky, grids_->Nx, grids_->Ny)) {
+        printf("Error: init_single mode (ikx_single = %d, iky_single = %d) is outside the active dealiased spectral grid (Nx = %d, Ny = %d, Nakx = %d, Naky = %d).\n",
+               ikx, iky, grids_->Nx, grids_->Ny, grids_->Nakx, grids_->Naky);
+        exit(1);
+      }
+      int iakx = fft_kx_to_compact_kx(ikx, grids_->Nx, grids_->Nakx);
+      int NKX = (iky == 0 && iakx > 0 && iakx <= grids_->Nakx / 2) ? 2 : 1; // reality condition for tertiary tests
+      for (int n = 0; n < NKX; n++) {
+        int iakx_cur = (n == 0) ? iakx : (grids_->Nakx - iakx);
+        DEBUG_PRINT("iakx, iky: %d \t %d \n", iakx_cur, iky);
+        for (int k = 0; k < grids_->Nz; k++) {
+          size_t index = compact_idx(iky, iakx_cur, k, grids_->Naky, grids_->Nakx);
 
-				init_h[index].x = pars_->init_amp;
-				init_h[index].y = 0.0;
+          init_h[index].x = pars_->init_amp;
+          init_h[index].y = 0.0;
 
-				// Negative ikpar init means k_|| & k_|| + 1, where k_|| = |kpar_init|
-				if (ikz < 0) {		
-					int ikpar = -ikz;
-					init_h[index].x *= ( cos(ikpar*z_h[k]/pars_->Zp) + cos((ikpar + 1)*z_h[k]/pars_->Zp) );
-					init_h[index].y *= ( cos(ikpar*z_h[k]/pars_->Zp) + cos((ikpar + 1)*z_h[k]/pars_->Zp) );
-				} else {
-					init_h[index].x *= cos(ikz*z_h[k]/pars_->Zp);
-					init_h[index].y *= cos(ikz*z_h[k]/pars_->Zp);
-				}	
-			}
-		}
+          // Negative ikpar init means k_|| & k_|| + 1, where k_|| = |kpar_init|
+          if (ikz < 0) {
+            int ikpar = -ikz;
+            init_h[index].x *= ( cos(ikpar*z_h[k]/pars_->Zp) + cos((ikpar + 1)*z_h[k]/pars_->Zp) );
+            init_h[index].y *= ( cos(ikpar*z_h[k]/pars_->Zp) + cos((ikpar + 1)*z_h[k]/pars_->Zp) );
+          } else {
+            init_h[index].x *= cos(ikz*z_h[k]/pars_->Zp);
+            init_h[index].y *= cos(ikz*z_h[k]/pars_->Zp);
+          }
+        }
+      }
     } else if(pars_->gaussian_init) {
-      for(int ikx=0; ikx < 1 + (grids_->Nx - 1)/3; ikx++) {
+      for(int ikx=0; ikx <= grids_->Nakx / 2; ikx++) {
         // No perturbation inserted for ky=0 mode because loop starts with j=1
-        for(int jky=1; jky < 1 + (grids_->Ny - 1)/3; jky++) {
+        for(int jky=1; jky < grids_->Naky; jky++) {
           for (int js=0; js < 2; js++) {
-            int idx;
-            if (ikx==0) {
-              idx = ikx;
-            } else {
-              idx = (js==0) ? ikx : grids_->Nx-ikx;
-            }
+            int idx = (js == 0 || ikx == 0) ? ikx : (grids_->Nakx - ikx);
 
             float theta0 = grids_->kx_h[ikx]/(pars_->shat*grids_->ky_h[jky]);
             for (int k=0; k<grids_->Nz; k++) {
               float envelope = pars_->gauss_env_const_coeff + pars_->gauss_env_sin_coeff * sin( z_h[k] - theta0 );
 
-              int index = jky + grids_->Nyc*(idx + grids_->Nx*k);
+              size_t index = compact_idx(jky, idx, k, grids_->Naky, grids_->Nakx);
 
               init_h[index].x = envelope * pars_->init_amp * exp(-pow((z_h[k] - theta0)/pars_->gaussian_width,2));
               init_h[index].y = envelope * pars_->init_amp * exp(-pow((z_h[k] - theta0)/pars_->gaussian_width,2));
@@ -165,21 +152,17 @@ void MomentsG::initialConditions(double* time) {
       //
       // Loop over the kx>=0 modes. Below, the kx<=0 modes are handled explicitly, to help with
       // specific phase relationships
-      for(int i=0; i < 1 + (grids_->Nx - 1)/3; i++) {
+      for(int i=0; i <= grids_->Nakx / 2; i++) {
 	// No perturbation inserted for ky=0 mode because loop starts with j=1
-	for(int j=1; j < 1 + (grids_->Ny - 1)/3; j++) {
+	for(int j=1; j < grids_->Naky; j++) {
 	  samp = pars_->init_amp;
 	  float ra = (float) (samp * (rand()-RAND_MAX/2) / RAND_MAX);
 	  float rb = (float) (samp * (rand()-RAND_MAX/2) / RAND_MAX);
 	  // js used to find positive and negative kx indices, primarily
 	  for (int js=0; js < 2; js++) {
-	    if (i==0) {
-	      idx = i;
-	    } else {
-	      idx = (js==0) ? i : grids_->Nx-i;
-	    }
+	    idx = (js == 0 || i == 0) ? i : (grids_->Nakx - i);
 	    for(int k=0; k<grids_->Nz; k++) {
-	      int index = j + grids_->Nyc*(idx + grids_->Nx*k);
+	      size_t index = compact_idx(j, idx, k, grids_->Naky, grids_->Nakx);
 	      if (js == 0) {
 		init_h[index].x = ra;		init_h[index].y = rb;
 	      } else {
@@ -202,7 +185,7 @@ void MomentsG::initialConditions(double* time) {
 	    }
 	    if (pars_->random_init) {
 	      for (int k=0; k<grids_->Nz; k++) {
-		int index = j + grids_->Nyc*(idx + grids_->Nx*k);
+		size_t index = compact_idx(j, idx, k, grids_->Naky, grids_->Nakx);
 		init_h[index].x = 0.;
 		init_h[index].y = 0.;
 	      }
@@ -213,7 +196,7 @@ void MomentsG::initialConditions(double* time) {
 		float kb = (float) (samp * (float) rand() / RAND_MAX);
 		float pb = (float) (M_PI * ((float) rand()-RAND_MAX/2) / RAND_MAX);
 		for (int k=0; k<grids_->Nz; k++) {
-		  int index = j + grids_->Nyc*(idx + grids_->Nx*k);
+		  size_t index = compact_idx(j, idx, k, grids_->Naky, grids_->Nakx);
 		  
 		  init_h[index].x += ka*sin(static_cast<float>(jj)*z_h[k] + pa);
 		  init_h[index].y += kb*sin(static_cast<float>(jj)*z_h[k] + pb);
@@ -236,29 +219,32 @@ void MomentsG::initialConditions(double* time) {
     case inits::qpar    : if(qpar_ptr) CP_TO_GPU(qpar_ptr, init_h, momsize); break;
     case inits::qperp   : if(qprp_ptr) CP_TO_GPU(qprp_ptr, init_h, momsize); break;
     case inits::all     :
-      if(dens_ptr) {
-        CP_TO_GPU(dens_ptr, init_h, momsize);
-        scale_singlemom_kernel <<< grids_->NxNycNz/256 + 1, 256 >>> (dens_ptr, dens_ptr, pars_->densfac);
-      }
-      if(upar_ptr) {
-        CP_TO_GPU(upar_ptr, init_h, momsize);
-        scale_singlemom_kernel <<< grids_->NxNycNz/256 + 1, 256 >>> (upar_ptr, upar_ptr, pars_->uparfac);
-      }
-      if(tpar_ptr) {
-        CP_TO_GPU(tpar_ptr, init_h, momsize);
-        scale_singlemom_kernel <<< grids_->NxNycNz/256 + 1, 256 >>> (tpar_ptr, tpar_ptr, 1/sqrtf(2.)*pars_->tparfac);
-      }
-      if(tprp_ptr) {
-        CP_TO_GPU(tprp_ptr, init_h, momsize);
-        scale_singlemom_kernel <<< grids_->NxNycNz/256 + 1, 256 >>> (tprp_ptr, tprp_ptr, pars_->tprpfac);
-      }
-      if(qpar_ptr) {
-        CP_TO_GPU(qpar_ptr, init_h, momsize);
-        scale_singlemom_kernel <<< grids_->NxNycNz/256 + 1, 256 >>> (qpar_ptr, qpar_ptr, 1/sqrtf(6.)*pars_->qparfac);
-      }
-      if(qprp_ptr) {
-        CP_TO_GPU(qprp_ptr, init_h, momsize);
-        scale_singlemom_kernel <<< grids_->NxNycNz/256 + 1, 256 >>> (qprp_ptr, qprp_ptr, pars_->qprpfac);
+      {
+        const int nblocks = (grids_->NakyNakxNz - 1)/256 + 1;
+        if(dens_ptr) {
+          CP_TO_GPU(dens_ptr, init_h, momsize);
+          scale_singlemom_kernel <<< nblocks, 256 >>> (dens_ptr, dens_ptr, pars_->densfac);
+        }
+        if(upar_ptr) {
+          CP_TO_GPU(upar_ptr, init_h, momsize);
+          scale_singlemom_kernel <<< nblocks, 256 >>> (upar_ptr, upar_ptr, pars_->uparfac);
+        }
+        if(tpar_ptr) {
+          CP_TO_GPU(tpar_ptr, init_h, momsize);
+          scale_singlemom_kernel <<< nblocks, 256 >>> (tpar_ptr, tpar_ptr, 1/sqrtf(2.)*pars_->tparfac);
+        }
+        if(tprp_ptr) {
+          CP_TO_GPU(tprp_ptr, init_h, momsize);
+          scale_singlemom_kernel <<< nblocks, 256 >>> (tprp_ptr, tprp_ptr, pars_->tprpfac);
+        }
+        if(qpar_ptr) {
+          CP_TO_GPU(qpar_ptr, init_h, momsize);
+          scale_singlemom_kernel <<< nblocks, 256 >>> (qpar_ptr, qpar_ptr, 1/sqrtf(6.)*pars_->qparfac);
+        }
+        if(qprp_ptr) {
+          CP_TO_GPU(qprp_ptr, init_h, momsize);
+          scale_singlemom_kernel <<< nblocks, 256 >>> (qprp_ptr, qprp_ptr, pars_->qprpfac);
+        }
       }
       break;
     }
@@ -284,14 +270,27 @@ void MomentsG::scale(cuComplex scalar) {scale_kernel GALL (G(), scalar);}
 void MomentsG::mask(void) {maskG GALL (G());}
 
 void MomentsG::add_scaled(double c1, MomentsG* G1,
-			  double c2, MomentsG* G2) {
-  add_scaled_kernel GALL (G(), c1, G1->G(), c2, G2->G());
+			  double c2, MomentsG* G2, cudaStream_t stream) {
+  add_scaled(StepArg<rk_arith::Scaled2>(rk_arith::scaled2(c1, c2)), G1, G2, stream);
 }
 
 void MomentsG::add_scaled(double c1, MomentsG* G1,
 			  double c2, MomentsG* G2,
-			  double c3, MomentsG* G3) {
-  add_scaled_kernel GALL (G(), c1, G1->G(), c2, G2->G(), c3, G3->G());
+			  double c3, MomentsG* G3, cudaStream_t stream) {
+  add_scaled(StepArg<rk_arith::Scaled3>(rk_arith::Scaled3{static_cast<float>(c1), static_cast<float>(c2),
+                                                          static_cast<float>(c3)}), G1, G2, G3, stream);
+}
+
+void MomentsG::add_scaled(StepArg<rk_arith::Scaled2> c, MomentsG* G1, MomentsG* G2, cudaStream_t stream)
+{
+  if (c.on_device()) add_scaled_kernel GALL_ON(stream) (G(), c.at, G1->G(), G2->G());
+  else               add_scaled_kernel GALL_ON(stream) (G(), c.value.c1, G1->G(), c.value.c2, G2->G());
+}
+
+void MomentsG::add_scaled(StepArg<rk_arith::Scaled3> c, MomentsG* G1, MomentsG* G2, MomentsG* G3, cudaStream_t stream)
+{
+  if (c.on_device()) add_scaled_kernel GALL_ON(stream) (G(), c.at, G1->G(), G2->G(), G3->G());
+  else add_scaled_kernel GALL_ON(stream) (G(), c.value.c1, G1->G(), c.value.c2, G2->G(), c.value.c3, G3->G());
 }
 
 void MomentsG::add_scaled(double c1, MomentsG* G1,
@@ -310,12 +309,57 @@ void MomentsG::add_scaled(double c1, MomentsG* G1,
   add_scaled_kernel GALL (G(), c1, G1->G(), c2, G2->G(), c3, G3->G(), c4, G4->G(), c5, G5->G());
 }
 
+void MomentsG::add_scaled_rebuild(StageX x, const StepArgSet<rk_arith::Scaled2, 2>& ck, MomentsG* L, MomentsG* G0,
+                                  MomentsG* R, cudaStream_t stream)
+{
+  const bool copy = x == StageX::copy_of_G;
+  if (ck.on_device()) {
+    if (copy) stage_rebuild_kernel<true>  GALL_ON(stream) (G(), G0->G(), L->G(), R->G(), ck.at(0), ck.at(1));
+    else      stage_rebuild_kernel<false> GALL_ON(stream) (G(), G0->G(), L->G(), R->G(), ck.at(0), ck.at(1));
+  } else {
+    if (copy) stage_rebuild_kernel<true>  GALL_ON(stream) (G(), G0->G(), L->G(), R->G(), ck.value(0), ck.value(1));
+    else      stage_rebuild_kernel<false> GALL_ON(stream) (G(), G0->G(), L->G(), R->G(), ck.value(0), ck.value(1));
+  }
+}
+
+void MomentsG::add_scaled_rebuild_acc(StageX x, const StepArgSet<rk_arith::Scaled2, 3>& cka, MomentsG* L, MomentsG* G0,
+                                      MomentsG* A, cudaStream_t stream)
+{
+  const bool copy = x == StageX::copy_of_G;
+  if (cka.on_device()) {
+    if (copy) stage_rebuild_acc_kernel<true>  GALL_ON(stream) (G(), G0->G(), L->G(), A->G(), cka.at(0), cka.at(1),
+                                                                cka.at(2));
+    else      stage_rebuild_acc_kernel<false> GALL_ON(stream) (G(), G0->G(), L->G(), A->G(), cka.at(0), cka.at(1),
+                                                                cka.at(2));
+  } else {
+    if (copy) stage_rebuild_acc_kernel<true>  GALL_ON(stream) (G(), G0->G(), L->G(), A->G(), cka.value(0),
+                                                                cka.value(1), cka.value(2));
+    else      stage_rebuild_acc_kernel<false> GALL_ON(stream) (G(), G0->G(), L->G(), A->G(), cka.value(0),
+                                                                cka.value(1), cka.value(2));
+  }
+}
+
+void MomentsG::add_scaled_final(const StepArgSet<rk_arith::Scaled2, 2>& cd, MomentsG* X, MomentsG* L, MomentsG* D,
+                                cudaStream_t stream)
+{
+  if (cd.on_device())
+    stage_final_kernel GALL_ON(stream) (G(), X->G(), L->G(), D->G(), cd.at(0), cd.at(1));
+  else
+    stage_final_kernel GALL_ON(stream) (G(), X->G(), L->G(), D->G(), cd.value(0), cd.value(1));
+}
+
+void MomentsG::add_scaled_final_through_zero(rk_arith::Scaled3 s, MomentsG* H, rk_arith::Scaled2 e, MomentsG* L,
+                                             cudaStream_t stream)
+{
+  final_through_zero_kernel GALL_ON(stream) (G(), H->G(), L->G(), rk_arith::Scaled2{s.c1, s.c2}, s.c3, e);
+}
+
 void MomentsG::reality()
 {
   dim3 dB;
   dim3 dG;
 
-  int ngx = (grids_->Nx-1)/3 + 1;
+  int ngx = (grids_->Nakx-1)/2 + 1;
   
   dB.x = 32;
   dG.x = (ngx-1)/dB.x + 1;
@@ -340,70 +384,108 @@ void MomentsG::sync(bool blocking, int m_ghost)
   else syncMPI(m_ghost);
 }
 
+namespace {
+
+// MPI-3.1 §3.2.1 takes a signed 32-bit `int count`; slice large ghost slabs into <= 1 GiB MPI_BYTE transfers so
+// compact-admitted multi-rank Hermite-split grids with > 2 GiB ghost slabs never narrow `size_t` to 32-bit `int`.
+constexpr size_t kMaxMpiChunkBytes = size_t{1} << 30;
+
+void mpi_send_bytes(const void* buf, size_t total_bytes, int dest, int tag, MPI_Comm comm)
+{
+  const char* p = static_cast<const char*>(buf);
+  size_t offset = 0;
+  do {
+    const size_t chunk = std::min(total_bytes - offset, kMaxMpiChunkBytes);
+    MPI_Send(p + offset, static_cast<int>(chunk), MPI_BYTE, dest, tag, comm);
+    offset += chunk;
+  } while (offset < total_bytes);
+}
+
+void mpi_recv_bytes(void* buf, size_t total_bytes, int source, int tag, MPI_Comm comm)
+{
+  char* p = static_cast<char*>(buf);
+  size_t offset = 0;
+  do {
+    const size_t chunk = std::min(total_bytes - offset, kMaxMpiChunkBytes);
+    MPI_Status stat{};
+    MPI_Recv(p + offset, static_cast<int>(chunk), MPI_BYTE, source, tag, comm, &stat);
+    offset += chunk;
+  } while (offset < total_bytes);
+}
+
+}  // namespace
+
 void MomentsG::syncMPI(int m_ghost)
 {
-  if(grids_->nprocs_m==1) return;
+  if(!exchanges_ghosts()) return;
+
+  // MPI_Send and MPI_Recv below run on the host over G's device memory, so the host first waits for all earlier work
+  // on G; MPI's own calls are not stream-ordered, so this wait is their only ordering after the writes and reads of G.
+  // On CUDA the record on the legacy stream also covers the blocking streams' earlier work (G_stream, f_stream: e.g.
+  // NL_apar's R2C), as in syncNCCL. On HIP that null-stream record semantics is stated only in hipEventElapsedTime's
+  // documentation and is not verified at run time (FOLLOWUPS HIP-a). KREHM's work before this sync (the stage updates
+  // of G, the broadcast, the field kernels) is all on stream 0 and does not rely on it.
+  cudaEventRecord(exchange_ready, 0);
+  cudaEventSynchronize(exchange_ready);
 
   // handle special case of nprocs_m == Nm_glob && m_ghost == 2
   if(grids_->Nm_glob == grids_->nprocs_m && m_ghost == 2) {
-    size_t size = sizeof(cuComplex)*grids_->NxNycNz*grids_->Nl;
-    MPI_Status stat;
+    size_t size = sizeof(cuComplex)*element_count(grids_->NakyNakxNz, grids_->Nl);
 
     // send one to right
     if(grids_->iproc_m+1 < grids_->nprocs_m) {
-      MPI_Send(Gm(grids_->Nm-m_ghost), size, MPI_BYTE, grids_->procRight(), 1, MPI_COMM_WORLD);
+      mpi_send_bytes(Gm(0), size, grids_->procRight(), 1, MPI_COMM_WORLD);
     }
     // receive from one to left
     if(grids_->iproc_m-1 >= 0) {
-      MPI_Recv(Gm(-1),           size, MPI_BYTE, grids_->procLeft(), 1, MPI_COMM_WORLD, &stat);
+      mpi_recv_bytes(Gm(-1), size, grids_->procLeft(), 1, MPI_COMM_WORLD);
     }
 
     // send one to left
     if(grids_->iproc_m-1 >= 0) {
-      MPI_Send(Gm(0),          size, MPI_BYTE, grids_->procLeft(), 2, MPI_COMM_WORLD);
+      mpi_send_bytes(Gm(0), size, grids_->procLeft(), 2, MPI_COMM_WORLD);
     }
     // receive from one to right
     if(grids_->iproc_m+1 < grids_->nprocs_m) {
-      MPI_Recv(Gm(1), size, MPI_BYTE, grids_->procRight(), 2, MPI_COMM_WORLD, &stat);
+      mpi_recv_bytes(Gm(1), size, grids_->procRight(), 2, MPI_COMM_WORLD);
     }
 
     // send two to right
     if(grids_->iproc_m+2 < grids_->nprocs_m) {
-      MPI_Send(Gm(0), size, MPI_BYTE, grids_->procRight2(), 1, MPI_COMM_WORLD);
+      mpi_send_bytes(Gm(0), size, grids_->procRight2(), 1, MPI_COMM_WORLD);
     }
     // receive from two to left
     if(grids_->iproc_m-2 >= 0) {
-      MPI_Recv(Gm(-2),           size, MPI_BYTE, grids_->procLeft2(), 1, MPI_COMM_WORLD, &stat);
+      mpi_recv_bytes(Gm(-2), size, grids_->procLeft2(), 1, MPI_COMM_WORLD);
     }
 
     // send two to left
     if(grids_->iproc_m-2 >= 0) {
-      MPI_Send(Gm(0),          size, MPI_BYTE, grids_->procLeft2(), 2, MPI_COMM_WORLD);
+      mpi_send_bytes(Gm(0), size, grids_->procLeft2(), 2, MPI_COMM_WORLD);
     }
     // receive from two to right
     if(grids_->iproc_m+2 < grids_->nprocs_m) {
-      MPI_Recv(Gm(2), size, MPI_BYTE, grids_->procRight2(), 2, MPI_COMM_WORLD, &stat);
+      mpi_recv_bytes(Gm(2), size, grids_->procRight2(), 2, MPI_COMM_WORLD);
     }
   } else {
-    size_t size = sizeof(cuComplex)*grids_->NxNycNz*grids_->Nl*m_ghost;
-    MPI_Status stat;
+    size_t size = sizeof(cuComplex)*element_count(grids_->NakyNakxNz, grids_->Nl, m_ghost);
 
     // send to right
     if(grids_->iproc_m+1 < grids_->nprocs_m) {
-      MPI_Send(Gm(grids_->Nm-m_ghost), size, MPI_BYTE, grids_->procRight(), 1, MPI_COMM_WORLD);
+      mpi_send_bytes(Gm(grids_->Nm-m_ghost), size, grids_->procRight(), 1, MPI_COMM_WORLD);
     }
     // receive from left
     if(grids_->iproc_m-1 >= 0) {
-      MPI_Recv(Gm(-m_ghost),           size, MPI_BYTE, grids_->procLeft(), 1, MPI_COMM_WORLD, &stat);
+      mpi_recv_bytes(Gm(-m_ghost), size, grids_->procLeft(), 1, MPI_COMM_WORLD);
     }
 
     // send to left
     if(grids_->iproc_m-1 >= 0) {
-      MPI_Send(Gm(0),          size, MPI_BYTE, grids_->procLeft(), 2, MPI_COMM_WORLD);
+      mpi_send_bytes(Gm(0), size, grids_->procLeft(), 2, MPI_COMM_WORLD);
     }
     // receive from right
     if(grids_->iproc_m+1 < grids_->nprocs_m) {
-      MPI_Recv(Gm(grids_->Nm), size, MPI_BYTE, grids_->procRight(), 2, MPI_COMM_WORLD, &stat);
+      mpi_recv_bytes(Gm(grids_->Nm), size, grids_->procRight(), 2, MPI_COMM_WORLD);
     }
   }
   cudaDeviceSynchronize();
@@ -411,13 +493,20 @@ void MomentsG::syncMPI(int m_ghost)
 
 void MomentsG::syncNCCL(bool blocking, int m_ghost)
 {
-  if(grids_->nprocs_m==1) return;
+  if(!exchanges_ghosts()) return;
+
+  // syncStream is non-blocking, so order the exchange after all earlier work on G on the device: the
+  // ncclSend reads after the last writes, the ncclRecv writes to the ghost planes after earlier reads.
+  // A record on the legacy stream also covers writes on G_stream/f_stream (e.g. NL_apar by R2C), as
+  // those are blocking (cudaStreamDefault) streams and no build uses --default-stream per-thread.
+  cudaEventRecord(exchange_ready, 0);
+  cudaStreamWaitEvent(syncStream, exchange_ready, 0);
 
   // handle special case of nprocs_m == Nm_glob && m_ghost == 2
   if(grids_->Nm_glob == grids_->nprocs_m && m_ghost == 2) {
     // since nccl does not support cuComplex directly, we will use float type
     // factor of 2 here is for real and imag part of cuComplex
-    size_t count = 2*grids_->NxNycNz*grids_->Nl;
+    size_t count = element_count(2, grids_->NakyNakxNz, grids_->Nl);
 
     ncclGroupStart();
     // send one to right
@@ -462,7 +551,7 @@ void MomentsG::syncNCCL(bool blocking, int m_ghost)
   } else {
     // since nccl does not support cuComplex directly, we will use float type
     // factor of 2 here is for real and imag part of cuComplex
-    size_t count = 2*grids_->NxNycNz*grids_->Nl*m_ghost;
+    size_t count = element_count(2, grids_->NakyNakxNz, grids_->Nl, m_ghost);
 
     ncclGroupStart();
     // send to right
@@ -493,15 +582,10 @@ void MomentsG::syncNCCL(bool blocking, int m_ghost)
 
 void MomentsG::restart_write(int ncres, int id_G)
 {
-  float* G_out;
-  cuComplex* G_h;
-
   int retval;
-  
-  int Nx   = grids_->Nx;
+
   int Nakx = grids_->Nakx;
   int Naky = grids_->Naky;
-  int Nyc  = grids_->Nyc;
   int Nz   = grids_->Nz;
   int Nm   = grids_->Nm;
   int Nl   = grids_->Nl;
@@ -512,80 +596,49 @@ void MomentsG::restart_write(int ncres, int id_G)
   count[0] = 1;
   count[1] = Nm;
   count[2] = Nl;
-  count[3] = Nz;  
+  count[3] = Nz;
   count[4] = Nakx;
   count[5] = Naky;
   count[6] = ri;
 
-  start[0] = is_glob_; 
-  start[1] = grids_->m_lo; 
-  start[2] = 0; 
-  start[3] = 0; 
+  start[0] = is_glob_;
+  start[1] = grids_->m_lo;
+  start[2] = 0;
+  start[3] = 0;
   start[4] = 0;
   start[5] = 0;
   start[6] = 0;
-  
-  unsigned int itot, jtot;
-  jtot = Nx   * Nyc  * Nz * Nm * Nl;
-  itot = Nakx * Naky * Nz * Nm * Nl;
-  G_h = (cuComplex*) malloc(sizeof(cuComplex) * jtot); 
-  G_out = (float*) malloc(sizeof(float) * itot * 2);
 
-  for (unsigned int index=0; index <   jtot; index++) {G_h[index].x = 0.; G_h[index].y = 0.;}
-  for (unsigned int index=0; index < 2*itot; index++) G_out[index] = 0.;
-  
-  CP_TO_CPU(G_h, G(), sizeof(cuComplex)*jtot);
-  
-  for (int m=0; m < Nm; m++) {
-    for (int l=0; l < Nl; l++) {
-      for (int k=0; k < Nz; k++) {	  
-        for (int i=0; i < 1 + (Nx-1)/3; i++) {
-          for (int j=0; j < Naky; j++) {
-            unsigned int index     = j + Nyc *(i + Nx  *(k + Nz*(l + Nl*m)));
-            unsigned int index_out = j + Naky*(i + Nakx*(k + Nz*(l + Nl*m)));
-            G_out[2*index_out]   = G_h[index].x; 
-            G_out[2*index_out+1] = G_h[index].y;
-          }
-        }
-        
-        for (int i=2*Nx/3+1; i < Nx; i++) {
-          for (int j=0; j < Naky; j++) {
-            int it = i-2*Nx/3+(Nx-1)/3; // not very clear, depends on arcane integer math rules
-            unsigned int index     = j + Nyc *(i  + Nx  *(k + Nz*(l + Nl*m)));
-            unsigned int index_out = j + Naky*(it + Nakx*(k + Nz*(l + Nl*m)));
-            G_out[2*index_out]   = G_h[index].x;
-            G_out[2*index_out+1] = G_h[index].y;
-          }
-        }
-      }
-    }
+  // Compact interior G() already has layout [Nm, Nl, Nz, Nakx, Naky] matching NetCDF's [Ns, Nm, Nl, Nz, Nakx, Naky, 2].
+  const size_t itot = element_count(grids_->NakyNakxNz, Nm, Nl);
+  cuComplex* G_h = (cuComplex*) malloc(sizeof(cuComplex) * itot);
+  float* G_out   = (float*) malloc(sizeof(float) * itot * 2);
+
+  CP_TO_CPU(G_h, G(), sizeof(cuComplex) * itot);
+
+  for (size_t index = 0; index < itot; index++) {
+    G_out[2 * index]     = G_h[index].x;
+    G_out[2 * index + 1] = G_h[index].y;
   }
 
   if (retval = nc_put_vara(ncres, id_G, start, count, G_out)) ERR(retval);
-      
+
   free(G_out);
   free(G_h);
 }
 
 void MomentsG::restart_read(double* time)
 {
-  float scale;
-  float* G_in;
-  cuComplex* G_h;
-  cuComplex* G_hold;
-
   int retval;
   int ncres;
   size_t start[7];
   size_t count[7];
-  
-  size_t lhsize = grids_->size_G;
+
   size_t ldum;
   int Nx   = grids_->Nx;
   int Nakx = grids_->Nakx;
   int Naky = grids_->Naky;
   int Ny   = grids_->Ny;
-  int Nyc  = grids_->Nyc;
   int Nz   = grids_->Nz;
   int Nm   = grids_->Nm;
   int Nm_glob = grids_->Nm_glob;
@@ -628,56 +681,65 @@ void MomentsG::restart_read(double* time)
     printf("Cannot restart because of nz mismatch: %d \t %zu \n", Nz, ldum*pars_->ntheta_mult);
     exit (1);
   }
+  if (pars_->domain_change && pars_->ntheta_mult != 1) {
+    printf("Cannot restart with nz_mult = %d: resampling the restart state in z is not implemented.\n",
+           pars_->ntheta_mult);
+    exit (1);
+  }
   
   if (retval = nc_inq_dim(ncres, id_Nkx, stra, &ldum))  ERR(retval);
-  if (1 + 2*((Nx/pars_->nx_mult-1)/3) != (int) ldum) {
+  if (evolved_kx_count(Nx / pars_->nx_mult) != (int) ldum) {
     printf("Cannot restart because of Nkx mismatch: %d \t %zu \n", Nakx, ldum);
     exit (1);
   }
   
   if (retval = nc_inq_dim(ncres, id_Nky, stra, &ldum))  ERR(retval);
-  if (1 + (Ny/pars_->ny_mult-1)/3 != (int) ldum) {
+  if (evolved_ky_count(Ny / pars_->ny_mult) != (int) ldum) {
     printf("Cannot restart because of Nky mismatch: %d \t %zu \n", Naky, ldum);
     exit (1);
   }
-  
-  unsigned int itot;
-  itot = Nx * Nyc * Nz * Nm * Nl;
 
-  unsigned int iitot = Nakx * Naky * Nz * Nm * Nl;
+  const size_t itot = element_count(grids_->NakyNakxNz, Nm, Nl);
+  int old_Nakx = Nakx;
+  int old_Naky = Naky;
+  int old_Nz   = Nz;
+  int old_Nl   = Nl;
+  int read_Nm  = Nm;
   if (pars_->domain_change) {
-    int old_Nakx = 1 + 2 * ((Nx/pars_->nx_mult - 1)/3);
-    int old_Naky = 1 +     ((Ny/pars_->ny_mult - 1)/3);
-    int old_Nz = Nz/pars_->ntheta_mult;
-    int old_Nl = Nl - pars_->nl_add;
-    int old_Nm = Nm - pars_->nm_add;
-    iitot = old_Nakx * old_Naky * old_Nz * old_Nm * old_Nl;
+    old_Nakx = evolved_kx_count(Nx / pars_->nx_mult);
+    old_Naky = evolved_ky_count(Ny / pars_->ny_mult);
+    old_Nz   = Nz / pars_->ntheta_mult;
+    old_Nl   = Nl - pars_->nl_add;
+    read_Nm  = std::max(0, std::min(Nm, (Nm_glob - pars_->nm_add) - grids_->m_lo));
   }
-  G_hold = (cuComplex*) malloc(lhsize);
-  G_h = (cuComplex*) malloc(lhsize);
-  G_in = (float*) malloc(sizeof(float) * iitot * 2);
-  
-  for (unsigned int index=0; index < itot;  index++) {G_hold[index].x = 0.; G_hold[index].y = 0.;}
-  for (unsigned int index=0; index < itot;  index++) {G_h[index].x = 0.; G_h[index].y = 0.;}
-  for (unsigned int index=0; index<2*iitot; index++) {G_in[index] = 0.;}
-  CP_TO_CPU(G_hold, G(), sizeof(cuComplex)*itot);
-  
-  start[0] = is_glob_; 
-  start[1] = grids_->m_lo; 
-  start[2] = 0; 
-  start[3] = 0; 
-  start[4] = 0; 
-  start[5] = 0; 
-  start[6] = 0; 
+  const size_t iitot = element_count(read_Nm, old_Nl, old_Nz, old_Nakx, old_Naky);
+
+  cuComplex* G_hold = (cuComplex*) malloc(sizeof(cuComplex) * itot);
+  cuComplex* G_h    = (cuComplex*) malloc(sizeof(cuComplex) * itot);
+  float* G_in       = iitot > 0 ? (float*) malloc(sizeof(float) * iitot * 2) : nullptr;
+
+  CP_TO_CPU(G_hold, G(), sizeof(cuComplex) * itot);
+  for (size_t index = 0; index < itot; index++) G_h[index] = G_hold[index];
+  for (size_t index = 0; index < 2 * iitot; index++) G_in[index] = 0.;
+
+  start[0] = is_glob_;
+  start[1] = grids_->m_lo;
+  start[2] = 0;
+  start[3] = 0;
+  start[4] = 0;
+  start[5] = 0;
+  start[6] = 0;
   count[0] = 1;
-  count[1] = Nm;
-  count[2] = Nl;
-  count[3] = Nz; 
-  count[4] = Nakx;
-  count[5] = Naky;
+  count[1] = static_cast<size_t>(read_Nm);
+  count[2] = static_cast<size_t>(old_Nl);
+  count[3] = static_cast<size_t>(old_Nz);
+  count[4] = static_cast<size_t>(old_Nakx);
+  count[5] = static_cast<size_t>(old_Naky);
   count[6] = 2;
-  
-  if (retval = nc_get_vara(ncres, id_G, start, count, G_in)) ERR(retval);
+
+  if (iitot > 0) {
+    if (retval = nc_get_vara(ncres, id_G, start, count, G_in)) ERR(retval);
+  }
   if (retval = nc_get_var(ncres, id_time, time)) ERR(retval);
   if (retval = nc_close(ncres)) ERR(retval);
 
@@ -687,80 +749,35 @@ void MomentsG::restart_read(double* time)
   }
   DEBUG_PRINT("Restart time = %f\n", time[0]);
 
-  scale = pars_->scale;
+  const float scale = pars_->scale;
 
   if (!pars_->domain_change) {
-    for (int m=0; m < Nm; m++) {
-      for (int l=0; l < Nl; l++) {
-        for (int k=0; k < Nz; k++) {
-          for (int i=0; i < 1 + (Nx-1)/3; i++) {
-            for (int j=0; j < Naky; j++) {
-	      unsigned int index    = j + Nyc *(i + Nx  *(k + Nz*(l + Nl*m)));
-	      unsigned int index_in = j + Naky*(i + Nakx*(k + Nz*(l + Nl*m)));
-	      G_h[index].x = scale * G_in[2*index_in]   + G_hold[index].x;
-	      G_h[index].y = scale * G_in[2*index_in+1] + G_hold[index].y;
-            }
-          }
-          
-          for (int i=2*Nx/3+1; i < Nx; i++) {
-            for (int j=0; j < Naky; j++) {
-	      int it = i-2*Nx/3+(Nx-1)/3; // not very clear, depends on arcane integer math rules
-	      unsigned int index    = j + Nyc *(i  + Nx  *(k + Nz*(l + Nl*m)));
-	      unsigned int index_in = j + Naky*(it + Nakx*(k + Nz*(l + Nl*m)));
-	      G_h[index].x = scale * G_in[2*index_in]   + G_hold[index].x;
-	      G_h[index].y = scale * G_in[2*index_in+1] + G_hold[index].y;
-            }
-          }
-        }
-      }
+    for (size_t index = 0; index < itot; index++) {
+      G_h[index].x = scale * G_in[2 * index]     + G_hold[index].x;
+      G_h[index].y = scale * G_in[2 * index + 1] + G_hold[index].y;
     }
   } else {
-    int old_Naky = 1 +    (Ny/pars_->ny_mult - 1)/3;    int jj; 
-    int old_Nakx = 1 + 2*((Nx/pars_->nx_mult - 1)/3);   int ii; 
-    int old_Nx = Nx/pars_->nx_mult;
     // TODO: rescaling from an old Nz (Nz/ntheta_mult) is not yet implemented.
-    int old_Nm = Nm - pars_->nm_add;
-    int old_Nl = Nl - pars_->nl_add;
-    
-    for (int m=0; m < min(old_Nm, Nm); m++) {
-      for (int l=0; l < min(old_Nl, Nl); l++) {
-        for (int k=0; k < Nz; k++) {
-          
-          for (int i=0; i < 1 + old_Nakx/2; i++) {
-            ii = i * pars_->x0_mult;
-            if (ii < 1 + Nakx/2) {
-      	
-      	for (int j=0; j < old_Naky; j++) {
-      	  jj = j * pars_->y0_mult;
-      	  if (jj < Naky) {
-      	    
-      	    unsigned int index    = jj +     Nyc *(ii +     Nx  *(k + Nz*(l +     Nl*m)));
-      	    unsigned int index_in = j  + old_Naky*(i  + old_Nakx*(k + Nz*(l + old_Nl*m)));
-      	    
-      	    G_h[index].x = scale * G_in[2*index_in]   + G_hold[index].x;
-      	    G_h[index].y = scale * G_in[2*index_in+1] + G_hold[index].y;
-      	    
-      	  }
-      	}
-            }
-          }
-          
-          for (int i=2*old_Nx/3+1; i < old_Nx; i++) {
-            ii =(i-old_Nx) * pars_->x0_mult + Nx;
-            if ((i-old_Nx) * pars_->x0_mult + 1 + Nakx/2 > 0) {
-      	
-      	for (int j=0; j < old_Naky; j++) {
-      	  jj = j * pars_->y0_mult;
-      	  if (jj < Naky) {
-      	    
-      	    int it = i-2*old_Nx/3+(old_Nx-1)/3; // not very clear, depends on arcane integer math rules
-      	    
-      	    unsigned int index    = jj +     Nyc *(ii +     Nx  *(k + Nz*(l +     Nl*m)));
-      	    unsigned int index_in = j  + old_Naky*(it + old_Nakx*(k + Nz*(l + old_Nl*m)));
-      	    G_h[index].x = scale * G_in[2*index_in]   + G_hold[index].x;
-      	    G_h[index].y = scale * G_in[2*index_in+1] + G_hold[index].y;
-      	  }
-      	}
+    for (int m = 0; m < read_Nm; m++) {
+      for (int l = 0; l < std::min(old_Nl, Nl); l++) {
+        for (int k = 0; k < std::min(old_Nz, Nz); k++) {
+          for (int iakx_old = 0; iakx_old < old_Nakx; iakx_old++) {
+            const int ikx_signed_new = compact_kx_to_signed_kx(iakx_old, old_Nakx) * pars_->x0_mult;
+            if (std::abs(ikx_signed_new) <= Nakx / 2) {
+              const int iakx_new = signed_kx_to_compact_kx(ikx_signed_new, Nakx);
+              for (int j = 0; j < old_Naky; j++) {
+                const int jj = j * pars_->y0_mult;
+                if (jj < Naky) {
+                  const size_t index = compact_idx(jj, iakx_new,
+                                                   k + static_cast<size_t>(Nz) * (l + static_cast<size_t>(Nl) * m),
+                                                   Naky, Nakx);
+                  const size_t index_in = compact_idx(j, iakx_old,
+                                                      k + static_cast<size_t>(old_Nz) * (l + static_cast<size_t>(old_Nl) * m),
+                                                      old_Naky, old_Nakx);
+                  G_h[index].x = scale * G_in[2 * index_in]     + G_hold[index].x;
+                  G_h[index].y = scale * G_in[2 * index_in + 1] + G_hold[index].y;
+                }
+              }
             }
           }
         }
@@ -769,10 +786,9 @@ void MomentsG::restart_read(double* time)
   }
   free(G_in);
   free(G_hold);
-  
-  unsigned int jtot = Nx * Nyc * Nz * Nm * Nl;
-  CP_TO_GPU(G(), G_h, sizeof(cuComplex)*jtot);
+
+  CP_TO_GPU(G(), G_h, sizeof(cuComplex) * itot);
   mask();
-  
+
   free(G_h);
 }

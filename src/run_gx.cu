@@ -1,9 +1,30 @@
 #include "run_gx.h"
+#include "restart_schedule.h"
+#include "scratch_arena.h"
 
-void run_gx(Parameters *pars, Grids *grids, Geometry *geo)
+// True when every local species' distribution function is finite, on every rank. Checked every nwrite steps, before
+// each restart write and at the end of the run, so that a diverging run stops, exits with status 1 and never
+// overwrites the last good restart file.
+static bool solution_is_finite(MomentsG** G, Grids* grids, Parameters* pars, unsigned int* flag_d)
+{
+  checkCuda(cudaDeviceSynchronize());
+  checkCuda(cudaMemset(flag_d, 0, sizeof(unsigned int)));
+  size_t n = element_count(grids->NakyNakxNz, grids->Nmoms);
+  for(int is=0; is<grids->Nspecies; is++) {
+    flag_nonfinite <<< 1024, 256 >>> (G[is]->G(), n, flag_d);
+  }
+  unsigned int flag_h;
+  CP_TO_CPU(&flag_h, flag_d, sizeof(unsigned int));
+  int finite = flag_h == 0;
+  MPI_Allreduce(MPI_IN_PLACE, &finite, 1, MPI_INT, MPI_MIN, pars->mpcom);
+  return finite == 1;
+}
+
+int run_gx(Parameters *pars, Grids *grids, Geometry *geo)
 {
   double time = 0;
 
+  ScratchArena scratch_arena;
   Fields    * fields    = nullptr;
   Solver    * solver    = nullptr;
   Linear    * linear    = nullptr;
@@ -34,19 +55,25 @@ void run_gx(Parameters *pars, Grids *grids, Geometry *geo)
   // Most equation sets are undocumented, as they are exploratory or pedagogical in nature
   // 
   if (pars->gx) {
-    linear = new Linear_GK(pars, grids, geo);          
-    if (!pars->linear) nonlinear = new Nonlinear_GK(pars, grids, geo); 
-    if (pars->ExBshear)   exb       = new ExB_GK(pars, grids, geo);
+    Linear_GK::reserve_scratch(pars, grids, scratch_arena.cursor(ScratchPhase::rhs));
+    if (!pars->linear) Nonlinear_GK::reserve_scratch(pars, grids, &scratch_arena);
+    Solver_GK::reserve_scratch(pars, grids, scratch_arena.cursor(ScratchPhase::rhs));
+    Diagnostics_GK::reserve_scratch(pars, grids, scratch_arena.cursor(ScratchPhase::cfl_write));
+    scratch_arena.allocate();
+
+    linear = new Linear_GK(pars, grids, geo, &scratch_arena.cursor(ScratchPhase::rhs));
+    if (!pars->linear) nonlinear = new Nonlinear_GK(pars, grids, geo, &scratch_arena);
+    solver = new Solver_GK(pars, grids, geo, &scratch_arena.cursor(ScratchPhase::rhs));
     checkCuda(cudaGetLastError());
 
-    solver = new Solver_GK(pars, grids, geo);    
+    if (pars->ExBshear)   exb       = new ExB_GK(pars, grids, geo, solver);
     checkCuda(cudaGetLastError());
 
     if (pars->forcing_init) {
       std::cout << "Forcing being ran: " << pars->forcing_type << std::endl;
-      if (pars->forcing_type == "Kz")        forcing = new KzForcing(pars);        
-      if (pars->forcing_type == "KzImpulse") forcing = new KzForcingImpulse(pars); 
-      if (pars->forcing_type == "general")   forcing = new genForcing(pars);       
+      if (pars->forcing_type == "Kz")        forcing = new KzForcing(pars, grids);        
+      if (pars->forcing_type == "KzImpulse") forcing = new KzForcingImpulse(pars, grids); 
+      if (pars->forcing_type == "general")   forcing = new genForcing(pars, grids);       
       if (pars->forcing_type == "HeliInj")   forcing = new HeliInjForcing(pars, grids); 
    }
 
@@ -62,7 +89,8 @@ void run_gx(Parameters *pars, Grids *grids, Geometry *geo)
 
     // set up diagnostics
     if(grids->iproc==0) DEBUGPRINT("Initializing diagnostics...\n");
-    diagnostics = new Diagnostics_GK(pars, grids, geo, linear, nonlinear);
+    diagnostics = new Diagnostics_GK(pars, grids, geo, linear, nonlinear, &scratch_arena.cursor(ScratchPhase::cfl_write));
+    scratch_arena.seal();
     if(grids->iproc==0) CUDA_DEBUG("Initializing diagnostics: %s \n");    
     checkCuda(cudaGetLastError());    
   }
@@ -77,9 +105,9 @@ void run_gx(Parameters *pars, Grids *grids, Geometry *geo)
     if (!pars->linear) nonlinear = new Nonlinear_KREHM(pars, grids);    
     if (pars->forcing_init) {
       std::cout << "Forcing being ran: " << pars->forcing_type << std::endl;
-      if (pars->forcing_type == "Kz")        forcing = new KzForcing(pars);
-      if (pars->forcing_type == "KzImpulse") forcing = new KzForcingImpulse(pars);
-      if (pars->forcing_type == "general")   forcing = new genForcing(pars);
+      if (pars->forcing_type == "Kz")        forcing = new KzForcing(pars, grids);
+      if (pars->forcing_type == "KzImpulse") forcing = new KzForcingImpulse(pars, grids);
+      if (pars->forcing_type == "general")   forcing = new genForcing(pars, grids);
       if (pars->forcing_type == "HeliInj")   forcing = new HeliInjForcing(pars, grids);
    }
     solver = new Solver_KREHM(pars, grids);
@@ -118,8 +146,14 @@ void run_gx(Parameters *pars, Grids *grids, Geometry *geo)
   fflush(stdout);
 
 
+  // the first checkpoint may come only at the end of the run: find out now if it cannot be written
+  if (pars->save_for_restart) diagnostics -> restart_check_writable();
+
   // TIMESTEP LOOP
   int counter = 0;           float timer = 0;          cudaEvent_t start, stop;    bool checkstop = false;
+  bool diverged = false;     unsigned int* nonfinite_flag;  int nsteps_taken = 0;
+  bool step_refused = false; // a timestep refused to advance (ExB shear above the kx remap limit); it reported why
+  checkCuda(cudaMalloc((void**) &nonfinite_flag, sizeof(unsigned int)));
   cudaEventCreate(&start);   cudaEventCreate(&stop);   cudaEventRecord(start,0);
 
   cudaDeviceSynchronize();
@@ -127,29 +161,59 @@ void run_gx(Parameters *pars, Grids *grids, Geometry *geo)
 
   while(counter<pars->nstep && time<pars->t_max) {
 
+    scratch_arena.poison_async(0);
     checkstop = diagnostics -> loop(G, fields, timestep->get_dt(), counter, time);
 
     checkCuda(cudaGetLastError());
 
-    timestep -> advance(&time, G, fields);
+    scratch_arena.poison_async(0);
+    if (!timestep -> advance(&time, G, fields)) {
+      step_refused = true;
+      break;
+    }
+    nsteps_taken++;
 
     checkCuda(cudaGetLastError());
 
     if (checkstop) break;
 
-    if (pars->save_for_restart && counter % pars->nsave == 0) diagnostics -> restart_write(G, &time);
+    const StepCheckpoint step = checkpoint_after_step(pars->save_for_restart, counter, pars->nstep, pars->nsave,
+                                                      time >= pars->t_max);
+    if ((counter % pars->nwrite == 0 || step.write) && !solution_is_finite(G, grids, pars, nonfinite_flag)) {
+      diverged = true;
+      break;
+    }
+    if (step.write) diagnostics -> restart_write(G, &time);
 
     // this will catch any error in the timestep loop, but it won't be able to identify where the error occurred.
     checkCuda(cudaGetLastError());
     counter++;
-    if (counter==pars->nstep || time>=pars->t_max) {
+    if (step.last_step) {
+      scratch_arena.poison_async(0);
       [[maybe_unused]] auto unused = diagnostics -> loop(G, fields, timestep->get_dt(), counter, time);
     }
   }
 
-  if (pars->save_for_restart) diagnostics -> restart_write(G, &time);
+  // the final state, which the in-loop checks may not have seen (last steps, checkstop, t_max)
+  bool stopped_early = diverged;
+  if (!diverged && !step_refused && !solution_is_finite(G, grids, pars, nonfinite_flag)) diverged = true;
+  if (final_checkpoint_due(pars->save_for_restart, diverged, step_refused)) diagnostics -> restart_write(G, &time);
+  if (diverged && pars->iproc==0) {
+    printf(ANSI_COLOR_RED "Error: the distribution function became non-finite (NaN or Inf) within the first %d steps (t = %f); %s.%s\n" ANSI_COLOR_RESET,
+           nsteps_taken, time, stopped_early ? "the run was stopped there" : "found at the end of the run",
+           pars->save_for_restart ? " The restart file was not overwritten with the non-finite state." : "");
+    fflush(stdout);
+  }
+  if (step_refused && pars->iproc==0) {
+    fprintf(stderr, "Error: the run was stopped after %d steps (t = %f), before the step that could not be taken.%s\n",
+            nsteps_taken, time, pars->save_for_restart ? " The restart file was not overwritten." : "");
+  }
+  checkCuda(cudaFree(nonfinite_flag));
 
   cudaEventRecord(stop,0);    cudaEventSynchronize(stop);    cudaEventElapsedTime(&timer,start,stop);
+
+  checkCuda(cudaEventDestroy(start));
+  checkCuda(cudaEventDestroy(stop));
 
   // counter is zero if the loop never ran (nstep = 0, or t_max already reached), in which case
   // there is no per-timestep figure to report -- dividing by it would print inf.
@@ -175,9 +239,13 @@ void run_gx(Parameters *pars, Grids *grids, Geometry *geo)
   if (solver)    delete solver;
   if (fields)    delete fields;
   if (forcing)   delete forcing;     
+
+  return diverged ? 1 : step_refused ? 2 : 0;
 }    
 
 void uuid_print(cudaUUID_t a){
+  // std::hex is sticky: restore std::cout's format after the hex digits (FS-32)
+  const std::ios_base::fmtflags cout_flags = std::cout.flags();
   std::cout << "GPU ID: ";
   std::vector<std::tuple<int, int> > r = {{0,4}, {4,6}, {6,8}, {8,10}, {10,16}};
   bool first = true;
@@ -187,15 +255,7 @@ void uuid_print(cudaUUID_t a){
     for (int i = std::get<0>(t); i < std::get<1>(t); i++)
       std::cout << std::hex << (unsigned)(unsigned char)a.bytes[i];
   }
-}
-
-void printDeviceID()
-{
-  int dev;
-  cudaDeviceProp prop;
-  checkCuda( cudaGetDevice(&dev) );
-  checkCuda( cudaGetDeviceProperties(&prop, dev) );
-  uuid_print(prop.uuid);
+  std::cout.flags(cout_flags);
 }
 
 void printDeviceMemoryUsage(int iproc)
@@ -219,7 +279,7 @@ void printDeviceMemoryUsage(int iproc)
   double used_db = total_db - free_db ;
   printf(ANSI_COLOR_GREEN);
   printf("Device %d: ", iproc);
-  printDeviceID();
+  uuid_print(prop.uuid);
   printf(", GPU type: %s, ", prop.name);
   printf("GPU memory usage: used = %f MB (%f %%), free = %f MB (%f %%)\n",
 	 used_db /1024.0/1024.0, used_db/total_db*100.,

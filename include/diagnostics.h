@@ -10,6 +10,8 @@
 #include "grad_parallel.h"
 #include "grad_perp.h"
 #include "diagnostic_classes.h"
+#include "g_old_moments.h"
+#include "scratch_arena.h"
 #include "spectra_calc.h"
 #include <memory>
 
@@ -21,8 +23,8 @@ class Diagnostics {
   virtual bool loop(MomentsG** G, Fields* fields, double dt, int counter, double time) = 0 ;
   virtual void finish(MomentsG** G, Fields* fields, double time) = 0;  
   void restart_write(MomentsG** G, double *time);
+  void restart_check_writable();
   bool checkstop();
-  void print_growth_rates_to_screen (cuComplex *w);
 
  protected:
   Parameters   * pars_         ;
@@ -33,7 +35,13 @@ class Diagnostics {
 
 class Diagnostics_GK : public Diagnostics {
  public:
-  Diagnostics_GK(Parameters *pars, Grids *grids, Geometry *geo, Linear *linear, Nonlinear *nonlinear);
+  // Two-pass ScratchPhase::cfl_write contract (scratch_arena.h): Pass 1 reserves (when write_free_energy) tmpG, tmpf,
+  // and (when write_moms) tmpC; Pass 2 slices them from scratch (must outlive Diagnostics_GK), or allocates standalone
+  // buffers when scratch == nullptr.
+  static void reserve_scratch(const Parameters* pars, const Grids* grids, PhaseCursor& scratch);
+
+  Diagnostics_GK(Parameters *pars, Grids *grids, Geometry *geo, Linear *linear, Nonlinear *nonlinear,
+                 PhaseCursor* scratch = nullptr);
   ~Diagnostics_GK();
 
   bool loop(MomentsG** G, Fields* fields, double dt, int counter, double time) ;
@@ -44,11 +52,12 @@ private:
   float * tmpf;
   cuComplex * tmpC;
   float * tmpG;
+  bool scratch_owned_ = false;
   Geometry     * geo_          ;
   GradPerp     * grad_perp     ; 
   GradParallel * grad_par      ;
   Fields       * fields_old    ;
-  MomentsG     ** G_old    ;
+  std::unique_ptr<GOldMoments> G_old;
   NetCDF       * ncdf_         ;
   NetCDF       * ncdf_big_         ;
   AllSpectraCalcs * allSpectra_;

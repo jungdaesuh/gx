@@ -43,7 +43,7 @@ MPI_LIB = -L ${MPI_DIR}/lib -lmpi
 # paths to cuda 
 #NCCL_HOME = ${NVIDIA_PATH}/comm_libs/${CUDA_VERSION}/nccl
 CUDA_INC = -I ${NVIDIA_PATH}/math_libs/${CUDA_VERSION}/include -I ${NCCL_HOME}/include
-CUDA_LIB = -L ${NVIDIA_PATH}/math_libs/${CUDA_VERSION}/lib64 -lcufft_static -lcublas -lcublasLt -lcusolver -lgomp -lcutensor -L ${NCCL_HOME}/lib -lnccl -L ${NVIDIA_PATH}/cuda/${CUDA_VERSION}/lib64 -lcudart -lculibos -lnvToolsExt
+CUDA_LIB = -L ${NVIDIA_PATH}/math_libs/${CUDA_VERSION}/lib64 -lcufft_static -lcublas -lcublasLt -lcusolver -lgomp -L ${NCCL_HOME}/lib -lnccl -L ${NVIDIA_PATH}/cuda/${CUDA_VERSION}/lib64 -lcudart -lculibos -lnvToolsExt
 
 # paths to gsl 
 GSL_INC = -I ${GSL_ROOT_DIR}/include

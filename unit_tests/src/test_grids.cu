@@ -1,3 +1,6 @@
+#include <filesystem>
+#include <string>
+
 #include "gtest/gtest.h"
 #include "device_test.h"
 #include "parameters.h"
@@ -8,15 +11,14 @@
 int main(int argc, char* argv[]) {
   ::testing::InitGoogleTest(&argc, argv);
   MPI_Init(&argc, &argv);
-  RUN_ALL_TESTS();
+  const int rc = RUN_ALL_TESTS();
   MPI_Finalize();
+  return rc;
 }
 
 class TestGrids : public ::testing::Test {
 protected:
   virtual void SetUp() {
-    char** argv;
-    int argc = 0;
     MPI_Comm mpcom = MPI_COMM_WORLD;
     MPI_Comm_rank(mpcom, &iproc);
     MPI_Comm_size(mpcom, &nprocs);
@@ -25,7 +27,8 @@ protected:
     checkCuda(cudaSetDevice(devid));
     cudaDeviceSynchronize();
     pars = new Parameters(iproc, nprocs, mpcom);
-    pars->get_nml_vars("inputs/cyc_nl");
+    std::string deck = std::filesystem::exists("inputs/cyc_nl.in") ? "inputs/cyc_nl" : "unit_tests/inputs/cyc_nl";
+    pars->get_nml_vars(deck.data());
     checkCuda(cudaGetLastError());
 //    pars->nx_in = 20;
 //    pars->ny_in = 48;
@@ -55,11 +58,15 @@ protected:
 
 TEST_F(TestGrids, Dimensions) {
 
-  EXPECT_EQ(grids->Nx, 256);
-  EXPECT_EQ(grids->Ny, 256);
-  EXPECT_EQ(grids->Nyc, 129);
+  EXPECT_EQ(grids->Nx, 128);
+  EXPECT_EQ(grids->Ny, 96);
+  EXPECT_EQ(grids->Nyc, 49);
   EXPECT_EQ(grids->Nz, 64);
-  EXPECT_EQ(grids->NxNycNz, 256*129*64);
+  EXPECT_EQ(grids->NxNycNz, 128*49*64);
+  EXPECT_EQ(grids->Nakx, 85);
+  EXPECT_EQ(grids->Naky, 32);
+  EXPECT_EQ(grids->NakyNakx, 85*32);
+  EXPECT_EQ(grids->NakyNakxNz, 85*32*64);
   
 }
 

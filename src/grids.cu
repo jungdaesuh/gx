@@ -1,28 +1,40 @@
 #include "grids.h"
 #include "laguerre_transform.h"
+#include "kperp_min.h"
+#include "kernel_limits_stop.h"
+#include "hermite_planes_m0.h"
+#include "grid_sizes.h"
+#include <cstdlib>
 
-Grids::Grids(Parameters* pars) :
+Grids::Grids(Parameters* pars) try :
   // copy from input parameters
   Nx       ( pars->nx_in       ),
   Ny       ( pars->ny_in       ),
   Nz       ( pars->nz_in       ),
   Nl       ( pars->nl_in       ),
-  Nj       ( max(1, 3*pars->nl_in/2-1) ),
-
-  Nyc      ( 1 + Ny/2          ),
-  Naky     ( 1 + (Ny-1)/3      ),
-  Nakx     ( 1 + 2*((Nx-1)/3)  ), 
-  NxNyc    ( Nx * Nyc          ),
-  NxNy     ( Nx * Ny           ),
-  NxNycNz  ( Nx * Nyc * Nz     ),
-  NxNyNz   ( Nx * Ny * Nz      ),
-  NxNz     ( Nx * Nz           ),
-  NycNz    ( Nyc * Nz          ),
   Zp(pars->Zp),
   iproc(pars->iproc),
   nprocs(pars->nprocs),
   pars_(pars)
 {
+  const GridDimensions dimensions(Nx, Ny, Nz, Nl);
+  Nj = dimensions.nj;
+  Nyc = dimensions.nyc;
+  Naky = dimensions.naky;
+  Nakx = dimensions.nakx;
+  NakyNakx = dimensions.compact_plane;
+  NakyNakxNz = dimensions.compact_slab;
+  NxNyc = dimensions.nxnyc;
+  NxNy = dimensions.nxny;
+  NxNycNz = dimensions.nxnycnz;
+  NxNyNz = dimensions.nxnynz;
+  NxNz = dimensions.nxnz;
+  NycNz = dimensions.nycnz;
+  positive_grid_size(pars->nm_in, "nhermite");
+  positive_grid_size(pars->nspec_in, "nspecies");
+  positive_grid_size(nprocs, "nprocs");
+  if (iproc < 0 || iproc >= nprocs) throw GridSizeError("rank is outside [0, nprocs)");
+
   ky              = nullptr;  kx              = nullptr;  kz              = nullptr;
   ky_h            = nullptr;  kx_h            = nullptr;  kz_h            = nullptr;
   kx_outh         = nullptr;
@@ -33,6 +45,7 @@ Grids::Grids(Parameters* pars) :
   iKx             = nullptr;  x               = nullptr;
   kxstar          = nullptr;  kxbar_ikx_new   = nullptr;  kxbar_ikx_old   = nullptr;
   phasefac_exb    = nullptr;  phasefacminus_exb = nullptr; 
+  ncclComm        = nullptr;  ncclComm_s      = nullptr;  ncclComm_m      = nullptr;  ncclComm_m0 = nullptr;
 
 
   Nspecies = pars->nspec_in;
@@ -85,18 +98,38 @@ Grids::Grids(Parameters* pars) :
       m_lo = (iproc_m    )*Nm;
       m_up = (iproc_m + 1)*Nm;
 
-      // add ghosts in m
-      if(pars->slab && Nm>1) {
-        m_ghost = 1;
-      } else {
-        m_ghost = 2;
-      }
+      // rhs_linear loads m +/- 2 even when slab curvature is zero. Keep its full stencil populated by sync().
+      m_ghost = 2;
     }
   }
 
   //
-  Nmoms = Nm * Nl;
-  size_G = sizeof(cuComplex) * NxNycNz * (Nm + 2*m_ghost) * Nl; // this includes ghosts on either end of m grid
+  // Validate before the moment count is formed in int.
+  stop_on_kernel_limits(state_index_violations(Nx, Ny, Nz, Nl, Nm, m_ghost), iproc, pars->mpcom);
+  Nmoms = grid_size_int(grid_size_product(Nm, Nl), "Nl Nm");
+
+  // The state-size check above bounds one species through its upper ghosts and the real-space grid (FS-45).
+  // stop now if the heat flux's A_par term needs a Hermite moment the rank holding m = 0 does not hold (FS-55): only
+  // where that term can be nonzero (A_par solved by fieldSolve, beta != 0, a ky > 0 mode); elsewhere its coefficient
+  // is zero
+  const bool apar_nonzero = heat_flux_apar_term_nonzero(
+      apar_can_be_nonzero(field_solve_writes_apar(pars->no_fields, pars->fapar > 0., pars->all_kinetic,
+                                                  pars->Boltzmann_opt == BOLTZMANN_IONS),
+                          pars->beta),
+      Naky);
+  if (flux_moment_missing(pars->gx && pars->write_fluxes, apar_nonzero, Nm_glob, Nm, m_ghost)) {
+    fprintf(stderr, "ERROR (rank %d): fluxes = true with A_par (fapar = %g, beta = %g) needs Hermite moment m = %d on "
+                    "the rank holding m = 0, which holds m = 0 .. %d only: nhermite = %d is split over %d ranks (%d "
+                    "moment per rank). Use at most %d ranks in m (nprocs/nspecies, a divisor of nhermite), or "
+                    "fluxes = false.\n",
+            iproc, pars->fapar, pars->beta, kDiagnosticHermiteReach, Nm + m_ghost - 1, Nm_glob, nprocs_m, Nm,
+            hermite_ranks_holding_reach(Nm_glob));
+    // every rank flushes before aborting, so that an earlier abort cannot silence another rank's message
+    fflush(stderr);
+    MPI_Abort(pars->mpcom, 1);
+  }
+  size_G = grid_size_bytes(sizeof(cuComplex),
+      grid_size_product(NakyNakxNz, Nl, std::uint64_t(Nm) + 2ULL * m_ghost), "G with both ghost blocks");
   // kz is defined without the factor of gradpar
   
   checkCuda(cudaGetLastError());
@@ -144,46 +177,44 @@ Grids::Grids(Parameters* pars) :
 
   checkCuda(cudaDeviceSynchronize());
 
-  DEBUGPRINT("Initializing NCCL comms...\n");
-  if(iproc == 0) ncclGetUniqueId(&ncclId);
+  // NCCL communicators, only for a multi-rank run (see the invariant at the ncclComm members in grids.h). ncclComm is
+  // the one bootstrapped communicator; the others are ncclCommSplit children of it, which share its resources
+  // (channels, buffers, proxy thread) when every rank is on one node (why: grids.h). NCCL shares them only if the
+  // parent was created with splitShare = 1: the parent's config decides, and the children inherit it (config nullptr).
+  // Needs NCCL >= 2.18 (RCCL: ROCm >= 6.0).
   if(nprocs > 1) {
+    DEBUGPRINT("Initializing NCCL comms...\n");
+    ncclUniqueId ncclId;
+    if(iproc == 0) ncclGetUniqueId(&ncclId);
     MPI_Bcast((void *)&ncclId, sizeof(ncclId), MPI_BYTE, 0, MPI_COMM_WORLD);
-  }
-  // set up some additional ncclIds
-  if(iproc == 0) ncclGetUniqueId(&ncclId_m0);
-  if(nprocs > 1) {
-    MPI_Bcast((void *)&ncclId_m0, sizeof(ncclId_m0), MPI_BYTE, 0, MPI_COMM_WORLD);
-  }
-  ncclId_s.resize(nprocs_s);
-  for(int i=0; i<nprocs_s; i++) {
-    if(iproc == 0) ncclGetUniqueId(&ncclId_s[i]);
-    if(nprocs > 1) {
-      MPI_Bcast((void *)&ncclId_s[i], sizeof(ncclId_s[i]), MPI_BYTE, 0, MPI_COMM_WORLD);
-    }
-  }
-  ncclId_m.resize(nprocs_m);
-  for(int i=0; i<nprocs_m; i++) {
-    if(iproc == 0) ncclGetUniqueId(&ncclId_m[i]);
-    if(nprocs > 1) {
-      MPI_Bcast((void *)&ncclId_m[i], sizeof(ncclId_m[i]), MPI_BYTE, 0, MPI_COMM_WORLD);
-    }
-  }
-
-  DEBUGPRINT("Got NCCL IDs\n");
-
-  checkCuda(ncclCommInitRank(&ncclComm, nprocs, ncclId, iproc));
-  // set up NCCL communicator that is per-species
-  checkCuda(ncclCommInitRank(&ncclComm_s, nprocs_m, ncclId_s[iproc_s], iproc_m));
-  // set up NCCL communicator that is per-m block
-  checkCuda(ncclCommInitRank(&ncclComm_m, nprocs_s, ncclId_m[iproc_m], iproc_s));
-  // set up NCCL communicator that involves only GPUs containing m=0, i.e. grids_->proc(0, iproc_s)
-  if(iproc_m == 0) {
+    MPI_Comm node_comm;  // this rank's node: the ranks that share its memory
+    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, iproc, MPI_INFO_NULL, &node_comm);
+    int node_ranks;
+    MPI_Comm_size(node_comm, &node_ranks);
+    MPI_Comm_free(&node_comm);
+    ncclConfig_t config = NCCL_CONFIG_INITIALIZER;
+    config.splitShare = (node_ranks == nprocs) ? 1 : 0;
+    checkCuda(ncclCommInitRankConfig(&ncclComm, nprocs, ncclId, iproc, &config));
+    // ncclCommSplit is collective over ncclComm, so every rank makes each split, in this order. A color selects a
+    // child's ranks and its key, unique within the color, is the rank in the child (iproc = proc(iproc_m, iproc_s)):
+    //   ncclComm_s, per species block: color iproc_s, rank iproc_m, size nprocs_m;
+    //   ncclComm_m, per m block:       color iproc_m, rank iproc_s, size nprocs_s;
+    //   ncclComm_m0, the ranks holding m = 0 (proc(0, iproc_s)): color 0 where iproc_m == 0, rank iproc_s; the other
+    //   ranks pass NCCL_SPLIT_NOCOLOR and get a null communicator.
+    checkCuda(ncclCommSplit(ncclComm, iproc_s, iproc_m, &ncclComm_s, nullptr));
+    checkCuda(ncclCommSplit(ncclComm, iproc_m, iproc_s, &ncclComm_m, nullptr));
     if(nprocs_m > 1)
-      checkCuda(ncclCommInitRank(&ncclComm_m0, nprocs_s, ncclId_m0, iproc_s));
+      checkCuda(ncclCommSplit(ncclComm, iproc_m == 0 ? 0 : NCCL_SPLIT_NOCOLOR, iproc_s, &ncclComm_m0, nullptr));
     else
       ncclComm_m0 = ncclComm;
+    DEBUGPRINT("Finished initializaing NCCL comms.\n");
   }
-  DEBUGPRINT("Finished initializaing NCCL comms.\n");
+}
+ catch (const GridSizeError& error) {
+  fprintf(stderr, "ERROR (rank %d): %s\n", pars->iproc, error.what());
+  fflush(stderr);
+  MPI_Abort(pars->mpcom, 1);
+  std::abort();
 }
 
 Grids::~Grids() {
@@ -215,14 +246,18 @@ Grids::~Grids() {
   if (m0_h)            free(m0_h);
   if (theta0_h)        free(theta0_h); 
  
-  ncclCommDestroy(ncclComm);
-  ncclCommDestroy(ncclComm_s);
-  ncclCommDestroy(ncclComm_m);
-  if(nprocs_m > 1 && iproc_m == 0) ncclCommDestroy(ncclComm_m0);
+  // The split children before their parent, in one order on every rank (ncclCommDestroy is an intra-node collective)
+  if(nprocs > 1) {
+    if(nprocs_m > 1 && iproc_m == 0) ncclCommDestroy(ncclComm_m0);
+    ncclCommDestroy(ncclComm_m);
+    ncclCommDestroy(ncclComm_s);
+    ncclCommDestroy(ncclComm);
+  }
 }
 
 void Grids::init_ks_and_coords()
-{
+try {
+  grid_laguerre_table_elements(Nl, Nj);
   // initialize k arrays
   int Nmax = max(max(Nx, Nyc), Nz);
   int nt = min(32, Nmax);
@@ -243,11 +278,13 @@ void Grids::init_ks_and_coords()
                      nt3 = 1;                nb3 = 1;
     dB = dim3(nt1, nt2, nt3);
     dG = dim3(nb1, nb2, nb3);
+    check_launch_grid(dG, "Grids init_kxstar_kxbar_phasefac (grids.cu)", iproc, pars_->mpcom);
     init_kxstar_kxbar_phasefac <<< dG, dB >>> (kxstar, kxbar_ikx_new, kxbar_ikx_old, phasefac_exb, phasefacminus_exb, kx); // Do we really need th0 here? // JFP
   }
   
   if (Nx<4) {
-    for (int i=0; i<Nx; i++) kx_outh[i] = kx_h[i];
+    // Nakx = 1 (kx = 0 alone is evolved): kx_outh has 1 entry, not Nx
+    for (int i=0; i<Nakx; i++) kx_outh[i] = kx_h[i];
   } else {    
     kx_outh[Nakx/2] = 0.;
     for (int i=1; i<Nakx/2+1; i++) {
@@ -295,6 +332,11 @@ void Grids::init_ks_and_coords()
   kx_max = kx_h[(Nx-1)/3];
   ky_max = ky_h[(Ny-1)/3];
   kz_max = kz_h[Nz/2];
-  kperp_min = min(kx_h[1], ky_h[1]);
+  kperp_min = evolved_kperp_min(Nakx, Naky, kx_h, ky_h);
   delete laguerre;
+} catch (const GridSizeError& error) {
+  fprintf(stderr, "ERROR (rank %d): %s\n", iproc, error.what());
+  fflush(stderr);
+  MPI_Abort(pars_->mpcom, 1);
+  std::abort();
 }

@@ -26,8 +26,9 @@ GSL_LIB = -L${GSL_DIR}/lib -lgsl -lgslcblas -lm
 
 # paths to cuda 
 NVHPC_ROOT = /opt/nvidia/hpc_sdk/Linux_x86_64/22.5
+# GX needs NCCL >= 2.18 (ncclCommSplit): the NCCL of NVHPC 22.5 (and of 20.7 above) is older; link a newer one
 CUDA_INC = -I ${NVHPC_ROOT}/math_libs/include -I ${NVHPC_ROOT}/comm_libs/include
-CUDA_LIB = -L ${NVHPC_ROOT}/math_libs/lib64 -lcudart -lcufft_static -lculibos -lnvToolsExt -lcublas -lcusolver -lgomp -lcutensor -L ${NVHPC_ROOT}/comm_libs/nccl/lib -lnccl
+CUDA_LIB = -L ${NVHPC_ROOT}/math_libs/lib64 -lcudart -lcufft_static -lculibos -lnvToolsExt -lcublas -lcusolver -lgomp -L ${NVHPC_ROOT}/comm_libs/nccl/lib -lnccl
 
 NVCC=nvcc
 CUDAARCH=70

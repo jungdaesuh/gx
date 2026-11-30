@@ -15,16 +15,16 @@ GradParallelPeriodic::GradParallelPeriodic(Grids* grids) :
   cufftCreate(&abs_dz_plan_forward);
 
   int n = grids_->Nz; 			// size of FFT
-  int isize = grids_->NxNycNz;		// size of input data
-  int osize = grids_->NxNycNz;		// size of output data
+  int isize = grids_->NakyNakxNz;	// size of input data
+  int osize = grids_->NakyNakxNz;	// size of output data
   int dim = 1;				// 1 dimensional
-  int istride = grids_->NxNyc;		// distance between two elements in a batch 
-					// = distance between (ky,kx,z=1) and (ky,kx,z=2) = Nx*(Ny/2+1)
+  int istride = grids_->NakyNakx;	// distance between two elements in a batch 
+					// = distance between (ky,kx,z=1) and (ky,kx,z=2) = Naky*Nakx
   int idist = 1;			// idist = distance between first element of consecutive batches 
 					// = distance between (ky=1,kx=1,z=1) and (ky=2,kx=1,z=1) = 1
-  int ostride = grids_->NxNyc;
+  int ostride = grids_->NakyNakx;
   int odist = 1;
-  int batchsize = grids_->NxNyc;	// number of consecutive transforms
+  int batchsize = grids_->NakyNakx;	// number of consecutive transforms
   size_t workSize;
 
   cufftMakePlanMany(zft_plan_forward, dim, &n, &isize, istride, idist, &osize, ostride, odist, CUFFT_C2C, batchsize, &workSize);
@@ -55,14 +55,14 @@ GradParallelPeriodic::GradParallelPeriodic(Grids* grids) :
 
   int nn1, nt1, nb1, nn2, nt2, nb2, nn3, nt3, nb3;
 
-  nn1 = grids_->NxNyc;                          nt1 = min(nn1, 32);         nb1 = 1 + (nn1-1)/nt1;
+  nn1 = grids_->NakyNakx;                       nt1 = min(nn1, 32);         nb1 = 1 + (nn1-1)/nt1;
   nn2 = grids_->Nz;                             nt2 = min(nn2, 32);         nb2 = 1 + (nn2-1)/nt2;
   nn3 = grids_->Nmoms;                          nt3 = min(nn3, 1);          nb3 = 1 + (nn3-1)/nt3;
 
   dBd = dim3(nt1, nt2, nt3);
   dGd = dim3(nb1, nb2, nb3);
   
-  nn1 = grids_->NxNyc;                          nt1 = min(nn1, 32);         nb1 = 1 + (nn1-1)/nt1;
+  nn1 = grids_->NakyNakx;                       nt1 = min(nn1, 32);         nb1 = 1 + (nn1-1)/nt1;
   nn2 = grids_->Nz;                             nt2 = min(nn2, 32);         nb2 = 1 + (nn2-1)/nt2;
 
   dBf = dim3(nt1, nt2, 1);
@@ -188,7 +188,7 @@ GradParallelLocal::GradParallelLocal(Grids* grids) :
   grids_(grids)
 {
   dB = 512;
-  dG = 1 + (grids_->NxNycNz-1)/dB.x;
+  dG = 1 + (grids_->NakyNakxNz-1)/dB.x;
   kpar = 1./((float) grids_->Zp);
   mkpar2 = -kpar/((float) grids_->Zp);
 }

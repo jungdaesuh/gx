@@ -24,7 +24,7 @@ MPI_LIB = -L ${MPI_ROOT}/lib  -lmpich
 
 # paths to rocm 
 CUDA_INC = -I ${ROCM_PATH}/include
-CUDA_LIB = -L ${ROCM_PATH}/lib -lhipfft -lhipblas -lhipsolver -lrccl -lhiptensor 
+CUDA_LIB = -L ${ROCM_PATH}/lib -lhipfft -lhipblas -lhipsolver -lrccl 
 
 # paths to gsl 
 # GSL_ROOT is defined by gsl module

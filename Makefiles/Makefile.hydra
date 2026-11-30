@@ -14,7 +14,7 @@ NETCDF_LIB = -L $(LIBRARY_PATH) -lnetcdf
 
 CUDA_INC = -I $(INCLUDE)
 
-CUDA_LIB = -L $(LIBRARY_PATH) -L/usr/local/shared/cuda/hpc_sdk_25.1/Linux_x86_64/25.1/comm_libs/nccl/lib -L/usr/local/shared/cuda/hpc_sdk_25.1/Linux_x86_64/25.1/math_libs/lib64 -lcudart -lcufft_static -lculibos -lnvToolsExt -lcublas -lcusolver -lgomp -lcutensor -lnccl 
+CUDA_LIB = -L $(LIBRARY_PATH) -L/usr/local/shared/cuda/hpc_sdk_25.1/Linux_x86_64/25.1/comm_libs/nccl/lib -L/usr/local/shared/cuda/hpc_sdk_25.1/Linux_x86_64/25.1/math_libs/lib64 -lcudart -lcufft_static -lculibos -lnvToolsExt -lcublas -lcusolver -lgomp -lnccl 
 
 GSL_INC = -I $(INCLUDE)
 GSL_LIB = -L $(LIBRARY_PATH) -lgsl -lgslcblas 

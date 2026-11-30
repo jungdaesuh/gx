@@ -23,9 +23,8 @@ The following external dependencies are required to build GX:
 	- cuFFT
 	- cuBLAS
 	- cuSOLVER
-	- cuTENSOR
 	- cuLIBOS
-	- NCCL
+	- NCCL >= 2.18 (`ncclCommSplit`; on AMD GPUs, RCCL from ROCm >= 6.0)
 - NetCDF (parallel)
 - HDF5 (parallel)
 - MPI

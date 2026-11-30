@@ -1,0 +1,901 @@
+// The fused nonlinear path (nl_fused.h; ALG-SPACE-09 design, gx-notes ab/ALG-SPACE-09/DESIGN.md sections 3-5).
+//
+// Per species call, three kernels; the real-space gradients of today's path are never stored:
+//   kx_inverse  spectral f(kx, ky) -> mixed rows {IFFT_x(i Kx f), IFFT_x(f)}(x, ky) for ky < Naky (float4), from the
+//               evolved kx rows only; Kx = kx, kxstar (ExB) or the NTFT's iKx, as GradPerp::dxC2R; times the NTFT /
+//               ExB phase factors (x, ky[, z]) on store, the multiply phase_mult does in (x, ky) after a C2R. G, then
+//               J0 chi (J0 A_par).
+//   ky_fused    one block per (x, z) row: one inverse y-FFT per (j, field) of the J0 rows and per (l, m) of the G rows,
+//               of Z = X + i Y with X the d/dx row and Y = i ky (the d/dy row), extended by Hermitian symmetry; the
+//               brackets at every (m, y) with lag_bracket_moment (ky_fused_kernel, electrostatic) or, with A_par, the
+//               nonlinear term with the flutter on the j grid with lag_flutter_step (ky_fused_em_kernel: one thread per
+//               y walking m upwards, ALG-SPACE-02); one forward y-FFT per pair of Hermite moments and l
+//               (z = b_m + i b_{m+1}, separated by symmetry).
+//   kx_forward  times the conjugate phase factors on load (phase_mult before an R2C), forward x-FFT of each mixed
+//               column, 1/(Nx Ny) on the evolved (kx, ky) and +0 on (0, 0), stored in compact (Naky, Nakx) per R2CStore
+//               (mask_and_scale_kernel's contract).
+// Mixed rows: element (ky, x, slab) at ky + Naky (x + Nx slab), slab = z + Nz (l + Nl m) for G, z + Nz j for J0.
+// With A_par and a Hermite split, G's rows also hold its ghost moments -1 and Nm where a neighbour holds them (m from -1).
+#include "nl_fused.h"
+#include "compact_modes.h"
+#include "element_count.h"
+#include "fft_team.cuh"
+#include "laguerre_bracket_point.cuh"
+#include "get_error.h"
+#include "kernel_limits_stop.h"
+#include "kperp_min.h"
+
+#include <cmath>
+#include <cstdint>
+#include <type_traits>
+#include <vector>
+
+namespace {
+
+// ---- team configurations: T threads per team (E = N/T values each) and the radix passes of each length
+
+// x-passes, and ky_fused's default (prototype fft_cfg.h; every radix divides N/T)
+template <int N> struct TeamCfg;
+template <> struct TeamCfg<32>  { static constexpr int T = 4;  using Rad = Radices<8, 4>; };
+template <> struct TeamCfg<48>  { static constexpr int T = 4;  using Rad = Radices<12, 4>; };
+template <> struct TeamCfg<64>  { static constexpr int T = 8;  using Rad = Radices<8, 8>; };
+template <> struct TeamCfg<96>  { static constexpr int T = 8;  using Rad = Radices<12, 4, 2>; };
+template <> struct TeamCfg<128> { static constexpr int T = 16; using Rad = Radices<8, 4, 4>; };
+template <> struct TeamCfg<192> { static constexpr int T = 16; using Rad = Radices<12, 4, 4>; };
+template <> struct TeamCfg<256> { static constexpr int T = 32; using Rad = Radices<8, 8, 4>; };
+
+// ky_fused: the measured best where one was measured (A100, prototype run 2: Ny 96, 4.4.6 575.5 us per w7x call
+// against 12.4.2's 616.8; Ny 64, 8.8 = the default), else the default
+template <int N> struct KyCfg : TeamCfg<N> {};
+template <> struct KyCfg<96> { static constexpr int T = 8; using Rad = Radices<4, 4, 6>; };
+
+// ky_fused's team FFTs with the pass-0 to pass-1 exchange skewed across the shared-memory banks (fft_team.cuh SKEW8):
+// the lengths whose first radix is 8 with T <= 8; their slot padding T = NY/8 holds the skew
+template <int N> constexpr bool kKySkew8 = (N == 32 || N == 64);
+
+// Enable the measured 96-point exchange layout only for the qualified Laguerre/mode shapes.
+template <int NY, int NL, bool EM>
+constexpr bool kKyLayout96 = NY == 96 &&
+    ((!EM && (NL == 4 || NL == 6 || NL == 8)) || (EM && (NL == 2 || NL == 4 || NL == 6 || NL == 8)));
+
+constexpr int KYC = 8;                      // ky columns per block of the x-pass kernels
+constexpr size_t kStaticSmemMax = 48*1024;  // static shared memory of one block
+
+constexpr int laguerre_nj(int nl) { return (3*nl - 1)/2; }  // Nj of the register bracket (device_funcs.cu)
+
+// static shared memory of a ky_fused block with MB moments per chunk: the J0 slots, the MB NL moment slots (each
+// NY + T float2: padded by T so the T-lane teams of a warp fall on different banks), the twiddles and ky
+template <int NY, int NL, bool EM, int MB>
+constexpr size_t ky_smem_bytes()
+{
+  constexpr size_t sl = NY + KyCfg<NY>::T;
+  return sizeof(float2)*(sl*((EM ? 2 : 1)*laguerre_nj(NL) + MB*NL) + NY) + sizeof(float)*NY;
+}
+
+// The shape of one ky_fused instantiation. MB: Hermite moments per chunk (even: two per forward FFT), 4 up to Ny 128
+// and 2 above (prototype; 4 measured best on both decks), 2 when 4 does not fit, 0 when no chunk fits (unsupported).
+// MINB: blocks per SM asked of ptxas, 512 resident threads per SM (a 128-register cap; measured best on both decks).
+template <int NY_, int NL_, bool EM_>
+struct KyShape {
+  static constexpr int NY = NY_, NL = NL_, NJ = laguerre_nj(NL_), T = KyCfg<NY_>::T;
+  static constexpr bool EM = EM_;
+  static constexpr int MB = NY <= 128 && ky_smem_bytes<NY, NL, EM, 4>() <= kStaticSmemMax ? 4
+                          : ky_smem_bytes<NY, NL, EM, 2>() <= kStaticSmemMax ? 2 : 0;
+  static constexpr int THREADS = T*(MB > 0 ? MB : 2)*NL;
+  static constexpr int MINB = 512/THREADS > 1 ? 512/THREADS : 1;
+  static_assert(NJ <= LAG_BRACKET_NJ_REG && NL <= LAG_BRACKET_NL_REG, "the bracket matrices are LAG_BRACKET_*_REG");
+  static_assert(MB == 0 || THREADS <= 1024, "one block per row");
+  static_assert(MINB >= 1, "at least one resident block");
+};
+
+// Calls f(std::integral_constant<int, N>()) for a supported length n; false otherwise.
+template <class F> bool with_length(int n, F&& f)
+{
+  switch (n) {
+    case 32:  f(std::integral_constant<int, 32>());  return true;
+    case 48:  f(std::integral_constant<int, 48>());  return true;
+    case 64:  f(std::integral_constant<int, 64>());  return true;
+    case 96:  f(std::integral_constant<int, 96>());  return true;
+    case 128: f(std::integral_constant<int, 128>()); return true;
+    case 192: f(std::integral_constant<int, 192>()); return true;
+    case 256: f(std::integral_constant<int, 256>()); return true;
+    default:  return false;
+  }
+}
+// Calls f(KyShape<ny, nl, em>()) for a supported length ny and nl in {2, 4, 6, 8}; false otherwise.
+template <class F> bool with_ky_shape(int ny, int nl, bool em, F&& f)
+{
+  bool nl_ok = true;
+  const bool ny_ok = with_length(ny, [&](auto n) {
+    constexpr int NY = decltype(n)::value;
+    auto em_case = [&](auto l) {
+      constexpr int NL = decltype(l)::value;
+      if (em) f(KyShape<NY, NL, true>()); else f(KyShape<NY, NL, false>());
+    };
+    switch (nl) {
+      case 2: em_case(std::integral_constant<int, 2>()); break;
+      case 4: em_case(std::integral_constant<int, 4>()); break;
+      case 6: em_case(std::integral_constant<int, 6>()); break;
+      case 8: em_case(std::integral_constant<int, 8>()); break;
+      default: nl_ok = false;
+    }
+  });
+  return ny_ok && nl_ok;
+}
+
+std::vector<float2> twiddles(int n)
+{
+  std::vector<float2> w(n);
+  for (int k = 0; k < n; k++) {
+    const double a = -2.0*M_PI*k/n;
+    w[k] = make_float2(static_cast<float>(cos(a)), static_cast<float>(sin(a)));
+  }
+  return w;
+}
+
+size_t chunks_of(int naky) { return (naky + KYC - 1)/KYC; }
+
+// ---- kernels
+
+// The d/dx factor of kx_inverse_kernel: i kx[idx], i kx_exb[idy + nyc idx] (ExB) or iKx[idy + nyc (idx + nx z)] (NTFT)
+enum class KxFrom { kx, kx_exb, iKx };
+struct KxFactor {
+  const float* kx;
+  const float* kx_exb;
+  const float2* iKx;
+};
+
+// phase_mult's factors of mixed (x, ky) values (nullptr: none): NTFT at ky + nyc (x + nx z), ExB at ky + nyc x; the
+// NTFT's first (phase_mult's order)
+struct PhaseFold {
+  const float2* ntft;
+  const float2* exb;
+  __device__ __forceinline__ float2 apply(float2 v, int ky, int x, int z, int nx, int nyc) const
+  {
+    if (ntft) v = c_mul(v, ntft[ky + (size_t) nyc*(x + (size_t) nx*z)]);
+    if (exb)  v = c_mul(v, exb[ky + (size_t) nyc*x]);
+    return v;
+  }
+};
+
+// compact spectral f (ky + naky (iakx + nakx slab)) -> rows (ky + naky (x + NX slab)) = {IFFT_x(i Kx f), IFFT_x(f)},
+// ky < naky. Block (slab, chunk of KYC columns); 2 KYC teams: thread -> column c = tid % KYC, h = (tid / KYC) % 2
+// (0: i Kx f, 1: f), t = tid / (2 KYC), so a warp reads 8 consecutive ky of a kx row. Dealiased kx rows are zero.
+template <int NX, KxFrom SRC>
+__global__ void __launch_bounds__(2*KYC*TeamCfg<NX>::T)
+kx_inverse_kernel(const float2* __restrict__ f, float4* __restrict__ rows, KxFactor k, PhaseFold phase,
+                  const float2* __restrict__ tw_g, int nyc, int naky, int nz)
+{
+  constexpr int T = TeamCfg<NX>::T;
+  constexpr int NTM = 2*KYC;  // teams; scratch interleaved, position p of team k at buf[p NTM + k], so the teams of a
+                              // warp (which access the same p) fall on different banks
+  using FFT = TeamFFT<NX, T, true, typename TeamCfg<NX>::Rad, NTM>;
+  __shared__ float2 buf[NX*NTM];
+  __shared__ float2 tw[NX];
+  const int tid = threadIdx.x;
+  for (int i = tid; i < NX; i += blockDim.x) tw[i] = tw_g[i];
+  const int c = tid % KYC, h = (tid/KYC) % 2, t = tid/(2*KYC);
+  const int nchunk = (naky + KYC - 1)/KYC;
+  const size_t slab = blockIdx.x/nchunk;
+  const int ky0 = (blockIdx.x % nchunk)*KYC, ky = ky0 + c;
+  const bool active = ky < naky;
+  constexpr int nakx = evolved_kx_count(NX);
+  constexpr int kxmax = nakx / 2;
+  const float2* fs = f + static_cast<size_t>(naky)*nakx*slab;
+  float2 v[FFT::E];
+  if (active) {
+#pragma unroll
+    for (int e = 0; e < FFT::E; e++) {
+      const int n = FFT::in_pos(t, e), ik = n < NX/2 + 1 ? n : n - NX;
+      if (ik <= kxmax && ik >= -kxmax) {
+        const float2 g = fs[ky + naky*fft_kx_to_compact_kx(n, NX, nakx)];
+        if (h == 1)                             v[e] = g;
+        else if constexpr (SRC == KxFrom::kx)     v[e] = c_mul(make_float2(0.f, k.kx[n]), g);
+        else if constexpr (SRC == KxFrom::kx_exb) v[e] = c_mul(make_float2(0.f, k.kx_exb[ky + nyc*n]), g);
+        else                                    v[e] = c_mul(k.iKx[ky + (size_t) nyc*(n + NX*(slab % nz))], g);
+      } else {
+        v[e] = make_float2(0.f, 0.f);
+      }
+    }
+  }
+  FFT::run(v, buf + h*KYC + c, tw, t, active);
+  for (int i = tid; i < KYC*NX; i += blockDim.x) {
+    const int cc = i % KYC, x = i/KYC, kyy = ky0 + cc;
+    if (kyy < naky) {
+      const int z = static_cast<int>(slab % nz);
+      const float2 d = phase.apply(buf[x*NTM + cc], kyy, x, z, NX, nyc);
+      const float2 g = phase.apply(buf[x*NTM + KYC + cc], kyy, x, z, NX, nyc);
+      rows[kyy + (size_t) naky*(x + NX*slab)] = make_float4(d.x, d.y, g.x, g.y);
+    }
+  }
+}
+
+// ky_fused_kernel's arguments. Its A_par fields (rows_apar, out_apar) and branches date from before ALG-SPACE-02 and
+// are not instantiated (A_par runs ky_fused_em_kernel): they stay as written so that the electrostatic instantiations
+// compile to the series base's SASS (checked), which changing them does not (C3/IMPLEMENTATION.md).
+struct KyArgs {
+  const float4* rows_g;      // G rows (slab z + nz (l + NL m))
+  const float4* rows_chi;    // J0 chi rows (slab z + nz j)
+  const float4* rows_apar;   // J0 A_par rows (EM)
+  float2* out_chi;           // forward y-FFT of {g, J0 chi}, ky < naky, G's mixed layout
+  float2* out_apar;          // ... of {g, J0 A_par} (EM)
+  const float* ky;           // ky[k], k < naky
+  const float2* tw;          // W_NY^k
+  int nx, nz, nm, naky;
+  float kxfac;
+};
+
+// Electrostatic. One block per (x, z) row, all Hermite m of the row in chunks of MB; NT = MB NL teams of T consecutive
+// threads (team = tid / T), each FFT on one slot of S (team scratch = its slot; warp-level barriers inside a team).
+template <class SH>
+__global__ void __launch_bounds__(SH::THREADS, SH::MINB)
+ky_fused_kernel(KyArgs a)
+{
+  static_assert(!SH::EM, "A_par runs ky_fused_em_kernel");
+  constexpr int NY = SH::NY, NL = SH::NL, NJ = SH::NJ, T = SH::T, MB = SH::MB;
+  constexpr bool EM = SH::EM;
+  constexpr int SL = NY + T;  // slot stride (float2)
+  using INVF = TeamFFT<NY, T, true, typename KyCfg<NY>::Rad, 1, true, kKySkew8<NY>, kKyLayout96<NY, NL, SH::EM>>;
+  using FWDF = TeamFFT<NY, T, false, typename KyCfg<NY>::Rad, 1, true, kKySkew8<NY>, kKyLayout96<NY, NL, SH::EM>>;
+  static_assert(SL >= INVF::scratch_positions, "the slot holds the mapped exchanges");
+  constexpr int E = INVF::E;
+  constexpr int TB = SH::THREADS;
+  constexpr int NT = MB*NL;
+  constexpr int NJT = (EM ? 2 : 1)*NJ;
+  constexpr int NPAIR = MB/2*NL;
+  constexpr int NFT = (EM ? 2 : 1)*NPAIR;
+  static_assert(MB % 2 == 0 && NFT <= NT && TB == T*NT, "two moments per forward FFT; one forward FFT per team");
+  __shared__ float2 j0r[NJT*SL];  // slot j: real-space {dJ0 chi/dx, dJ0 chi/dy} of the row; slot NJ + j: J0 A_par's
+  __shared__ float2 S[NT*SL];     // slot (mm, l): {dg/dx, dg/dy}, then the brackets {chi, A_par}; FFT scratch
+  __shared__ float2 tw[NY];
+  __shared__ float kys[NY];
+  const int tid = threadIdx.x, team = tid/T, t = tid % T;
+  for (int i = tid; i < NY; i += TB) { tw[i] = a.tw[i]; kys[i] = i < a.naky ? a.ky[i] : 0.f; }
+  const int x = blockIdx.x % a.nx, z = blockIdx.x/a.nx;
+  const size_t rstride = (size_t) a.naky*a.nx*a.nz;
+  const size_t rbase = (size_t) a.naky*(x + (size_t) a.nx*z);
+  const int naky = a.naky;
+  __syncthreads();
+  // inverse-FFT input Z_n = X_n + i Y_n of the two real signals X = d/dx (q.xy), Y = i ky q.zw (d/dy), extended by
+  // Hermitian symmetry; Z_0 = Re X_0 (+ i Re Y_0 = 0)
+  auto load_inv = [&](float2 (&v)[E], const float4* __restrict__ rowp) {
+#pragma unroll
+    for (int e = 0; e < E; e++) {
+      const int n = INVF::in_pos(t, e);
+      if (n < naky) {
+        const float4 q = rowp[n];
+        const float kk = kys[n];
+        v[e] = n == 0 ? make_float2(q.x, 0.f) : make_float2(q.x - kk*q.z, q.y - kk*q.w);
+      } else if (n > NY - naky) {
+        const float4 q = rowp[NY - n];
+        const float kk = kys[NY - n];
+        v[e] = make_float2(q.x + kk*q.z, -q.y - kk*q.w);
+      } else {
+        v[e] = make_float2(0.f, 0.f);
+      }
+    }
+  };
+
+  // J0 gradients of the row: one inverse FFT per (field, j)
+  for (int f0 = 0; f0 < NJT; f0 += NT) {
+    const int f = f0 + team;
+    const bool act = f < NJT;
+    float2 v[E];
+    if (act) load_inv(v, (f < NJ ? a.rows_chi : a.rows_apar) + rbase + rstride*(f % NJ));
+    INVF::run(v, j0r + (act ? f : 0)*SL, tw, t, act, false, team);
+  }
+
+  const int nchunks = (a.nm + MB - 1)/MB;
+  for (int c = 0; c < nchunks; c++) {
+    const int m0 = c*MB;
+    // inverse: team (mm, l) -> S[team] = {dg/dx, dg/dy}(y)
+    {
+      const int mm = team/NL, l = team % NL;
+      const bool act = m0 + mm < a.nm;
+      float2 v[E];
+      if (act) load_inv(v, a.rows_g + rbase + rstride*(l + NL*(size_t) (m0 + mm)));
+      INVF::run(v, S + team*SL, tw, t, act, false, team);
+    }
+    __syncthreads();  // the brackets read every team's slot and the J0 slots
+    // the brackets at every (mm, y), in place: lag_bracket_moment, laguerre_bracket's arithmetic
+    for (int p = tid; p < MB*NY; p += TB) {
+      const int mm = p/NY, y = p % NY;
+      if (m0 + mm < a.nm) {
+        float ax[NL], ay[NL], out_chi[NL], out_apar[EM ? NL : 1];
+#pragma unroll
+        for (int l = 0; l < NL; l++) { const float2 q = S[(mm*NL + l)*SL + y]; ax[l] = q.x; ay[l] = q.y; }
+        lag_bracket_moment<NL, NJ, EM>(ax, ay, [&](int j) { return j0r[j*SL + y]; },
+                                       [&](int j) { return j0r[(NJ + j)*SL + y]; }, a.kxfac, out_chi, out_apar);
+#pragma unroll
+        for (int l = 0; l < NL; l++) S[(mm*NL + l)*SL + y] = make_float2(out_chi[l], EM ? out_apar[l] : 0.f);
+      }
+    }
+    __syncthreads();
+    // forward: task f = (field, pair q, l): z = b(l, m0 + 2q) + i b(l, m0 + 2q + 1); scratch S[team]
+    {
+      const int f = team, field = f/NPAIR, q = (f % NPAIR)/NL, l = f % NL;
+      const int mA = m0 + 2*q, mB = mA + 1;
+      const bool act = f < NFT && mA < a.nm, hasB = mB < a.nm;
+      float2 v[E];
+      if (act) {
+        const float2* sa = S + ((2*q)*NL + l)*SL;
+        const float2* sb = S + ((2*q + 1)*NL + l)*SL;
+#pragma unroll
+        for (int e = 0; e < E; e++) {
+          const int n = FWDF::in_pos(t, e);
+          const float va = field ? sa[n].y : sa[n].x;
+          const float vb = hasB ? (field ? sb[n].y : sb[n].x) : 0.f;
+          v[e] = make_float2(va, vb);
+        }
+      }
+      FWDF::run(v, S + team*SL, tw, t, act, true, team);  // block-wide first barrier: every read of S above before any write
+      if (act) {
+        const float2* Zs = S + team*SL;
+        float2* base = field ? a.out_apar : a.out_chi;
+        float2* oa = base + rbase + rstride*(l + NL*(size_t) mA);
+        float2* ob = base + rbase + rstride*(l + NL*(size_t) mB);
+        for (int k = t; k < naky; k += T) {
+          const float2 zk = Zs[k], zn = Zs[(NY - k) % NY];
+          oa[k] = make_float2(0.5f*(zk.x + zn.x), 0.5f*(zk.y - zn.y));             // (Z_k + conj Z_{N-k}) / 2
+          if (hasB) ob[k] = make_float2(0.5f*(zk.y + zn.y), 0.5f*(zn.x - zk.x));  // (Z_k - conj Z_{N-k}) / 2i
+        }
+      }
+      __syncthreads();
+    }
+  }
+}
+
+struct KyEmArgs {
+  const float4* rows_g;      // G rows (slab z + nz (l + NL m)) of local moment m = 0; m = -1 (has_lo) at a negative offset
+  const float4* rows_chi;    // J0 chi rows (slab z + nz j)
+  const float4* rows_apar;   // J0 A_par rows
+  float2* out;               // forward y-FFT of the nonlinear term, ky < naky, G's mixed layout
+  const float* ky;           // ky[k], k < naky
+  const float2* tw;          // W_NY^k
+  int nx, nz, nm, naky;
+  int m_lo;                  // the global Hermite index of local moment 0
+  float kxfac;
+  float vt;                  // the species' vt: the flutter's coefficients c_k = -(vt sqrt(m_lo + k))
+  bool has_lo, has_hi;       // G's moment -1 (nm) is a Hermite neighbour's, read; else b_apar there is 0
+};
+
+// With A_par (ALG-SPACE-02): the nonlinear term with the flutter, formed on the Laguerre j grid by the window of
+// lag_flutter_step (laguerre_bracket_point.cuh). One block per (x, z) row; teams, slots and FFTs as ky_fused_kernel's.
+// The J0 phase also inverse-transforms G's moment 0 (and the ghost -1), which start each y's window. Chunk c (m0 =
+// c MB) inverse-transforms moments m0 + 1 .. m0 + MB (moment nm: the ghost above, or nothing), one thread per y walks
+// them and finalizes NL_m, m = m0 .. m0 + MB - 1, into slot m - m0; then one forward FFT per pair of moments and l.
+template <class SH>
+__global__ void __launch_bounds__(SH::THREADS, SH::MINB)
+ky_fused_em_kernel(KyEmArgs a)
+{
+  static_assert(SH::EM, "the electrostatic term runs ky_fused_kernel");
+  constexpr int NY = SH::NY, NL = SH::NL, NJ = SH::NJ, T = SH::T, MB = SH::MB;
+  constexpr int SL = NY + T;  // slot stride (float2)
+  using INVF = TeamFFT<NY, T, true, typename KyCfg<NY>::Rad, 1, true, kKySkew8<NY>, kKyLayout96<NY, NL, SH::EM>>;
+  using FWDF = TeamFFT<NY, T, false, typename KyCfg<NY>::Rad, 1, true, kKySkew8<NY>, kKyLayout96<NY, NL, SH::EM>>;
+  static_assert(SL >= INVF::scratch_positions, "the slot holds the mapped exchanges");
+  constexpr int E = INVF::E;
+  constexpr int TB = SH::THREADS;
+  constexpr int NT = MB*NL;
+  constexpr int NJT = 2*NJ;
+  constexpr int NPAIR = MB/2*NL;
+  constexpr int YPT = (NY + TB - 1)/TB;  // y's per thread in the bracket phase: y = tid + k TB
+  static_assert(MB % 2 == 0 && NPAIR <= NT && TB == T*NT, "two moments per forward FFT; one forward FFT per team");
+  static_assert(2*NL <= NT, "the window's start (moments 0 and -1) fits the chunk's slots");
+  __shared__ float2 j0r[NJT*SL];  // slot j: real-space {dJ0 chi/dx, dJ0 chi/dy} of the row; slot NJ + j: J0 A_par's
+  __shared__ float2 S[NT*SL];     // slot (mm, l): {dg/dx, dg/dy}, then the nonlinear term (.x); FFT scratch
+  __shared__ float2 tw[NY];
+  __shared__ float kys[NY];
+  const int tid = threadIdx.x, team = tid/T, t = tid % T;
+  for (int i = tid; i < NY; i += TB) { tw[i] = a.tw[i]; kys[i] = i < a.naky ? a.ky[i] : 0.f; }
+  const int x = blockIdx.x % a.nx, z = blockIdx.x/a.nx;
+  const size_t rstride = (size_t) a.naky*a.nx*a.nz;
+  const size_t rbase = (size_t) a.naky*(x + (size_t) a.nx*z);
+  const int naky = a.naky;
+  __syncthreads();
+  // inverse-FFT input Z_n = X_n + i Y_n of the two real signals X = d/dx (q.xy), Y = i ky q.zw (d/dy), extended by
+  // Hermitian symmetry; Z_0 = Re X_0 (+ i Re Y_0 = 0) (ky_fused_kernel's)
+  auto load_inv = [&](float2 (&v)[E], const float4* __restrict__ rowp) {
+#pragma unroll
+    for (int e = 0; e < E; e++) {
+      const int n = INVF::in_pos(t, e);
+      if (n < naky) {
+        const float4 q = rowp[n];
+        const float kk = kys[n];
+        v[e] = n == 0 ? make_float2(q.x, 0.f) : make_float2(q.x - kk*q.z, q.y - kk*q.w);
+      } else if (n > NY - naky) {
+        const float4 q = rowp[NY - n];
+        const float kk = kys[NY - n];
+        v[e] = make_float2(q.x + kk*q.z, -q.y - kk*q.w);
+      } else {
+        v[e] = make_float2(0.f, 0.f);
+      }
+    }
+  };
+  // G's row of local moment m (-1 <= m <= nm) and Laguerre l
+  auto g_row = [&](int m, int l) {
+    return a.rows_g + rbase + static_cast<long long>(rstride)*(l + NL*static_cast<long long>(m));
+  };
+  // the row's J0 gradients at y, lag_flutter_step's accessors
+  auto j0_phi = [](int y) { return [y](int j) { return j0r[j*SL + y]; }; };
+  auto j0_apar = [](int y) { return [y](int j) { return j0r[(NJ + j)*SL + y]; }; };
+
+  // J0 gradients of the row: one inverse FFT per (field, j); and the window's start: G's moment 0 into S slots
+  // [0, NL) and, with a neighbour below, the ghost -1 into [NL, 2 NL) (teams the J0 transforms leave idle)
+  const int ntask = NJT + (a.has_lo ? 2 : 1)*NL;
+  for (int f0 = 0; f0 < ntask; f0 += NT) {
+    const int f = f0 + team, g = f - NJT;
+    const bool act = f < ntask;
+    float2 v[E];
+    if (act) load_inv(v, g < 0 ? (f < NJ ? a.rows_chi : a.rows_apar) + rbase + rstride*(f % NJ)
+                               : g_row(g < NL ? 0 : -1, g % NL));
+    INVF::run(v, !act ? j0r : g < 0 ? j0r + f*SL : S + g*SL, tw, t, act, false, team);
+  }
+  __syncthreads();
+
+  // the window of each owned y, carried across the chunks: pend_j = b_phi_j(m) + c_m b_apar_j(m - 1),
+  // acur_j = b_apar_j(m), m the next moment to finalize (from 0)
+  float pend[YPT][NJ], acur[YPT][NJ];
+  {
+    const float c0 = -__fmul_rn(a.vt, __fsqrt_rn(static_cast<float>(a.m_lo)));
+#pragma unroll
+    for (int k = 0; k < YPT; k++) {
+      const int y = tid + k*TB;
+      if (y < NY) {
+        float ax[NL], ay[NL], unused[NL];
+        if (a.has_lo) {
+#pragma unroll
+          for (int l = 0; l < NL; l++) { const float2 q = S[(NL + l)*SL + y]; ax[l] = q.x; ay[l] = q.y; }
+          lag_flutter_ghost_below<NL, NJ>(ax, ay, j0_apar(y), a.kxfac, acur[k]);
+        } else {
+#pragma unroll
+          for (int j = 0; j < NJ; j++) acur[k][j] = 0.f;
+        }
+#pragma unroll
+        for (int l = 0; l < NL; l++) { const float2 q = S[l*SL + y]; ax[l] = q.x; ay[l] = q.y; }
+        lag_flutter_step<NL, NJ, false>(ax, ay, j0_phi(y), j0_apar(y), a.kxfac, c0, pend[k], acur[k], unused);
+      }
+    }
+  }
+  __syncthreads();  // the first chunk's inverse FFTs overwrite the window's slots
+
+  const int nchunks = (a.nm + MB - 1)/MB;
+  for (int c = 0; c < nchunks; c++) {
+    const int m0 = c*MB;
+    // inverse: team (mm, l) -> S[team] = {dg/dx, dg/dy}(y) of moment m0 + mm + 1, one ahead of the moment it finalizes
+    {
+      const int mm = team/NL, l = team % NL, mi = m0 + mm + 1;
+      const bool act = mi < a.nm || (mi == a.nm && a.has_hi);
+      float2 v[E];
+      if (act) load_inv(v, g_row(mi, l));
+      INVF::run(v, S + team*SL, tw, t, act, false, team);
+    }
+    __syncthreads();  // the window reads every team's slot and the J0 slots
+    // NL_m, m = m0 + mm, at every y: one thread per y walks mm upwards (the window's step to moment m + 1, whose
+    // gradients are in slot mm) and writes NL_m in place into slot mm's .x
+#pragma unroll
+    for (int k = 0; k < YPT; k++) {
+      const int y = tid + k*TB;
+      if (y < NY) {
+#pragma unroll 1
+        for (int mm = 0; mm < MB; mm++) {
+          const int m = m0 + mm;
+          if (m >= a.nm) break;
+          float out[NL];
+          if (m + 1 < a.nm || a.has_hi) {
+            float ax[NL], ay[NL];
+#pragma unroll
+            for (int l = 0; l < NL; l++) { const float2 q = S[(mm*NL + l)*SL + y]; ax[l] = q.x; ay[l] = q.y; }
+            const float c1 = -__fmul_rn(a.vt, __fsqrt_rn(static_cast<float>(a.m_lo + m + 1)));
+            lag_flutter_step<NL, NJ, true>(ax, ay, j0_phi(y), j0_apar(y), a.kxfac, c1, pend[k], acur[k], out);
+          } else {
+            lag_flutter_last<NL, NJ>(pend[k], out);
+          }
+#pragma unroll
+          for (int l = 0; l < NL; l++) S[(mm*NL + l)*SL + y].x = out[l];
+        }
+      }
+    }
+    __syncthreads();
+    // forward: task f = (pair q, l), f < NPAIR: z = NL(l, m0 + 2q) + i NL(l, m0 + 2q + 1); scratch S[team]
+    {
+      const int f = team, q = f/NL, l = f % NL;
+      const int mA = m0 + 2*q, mB = mA + 1;
+      const bool act = f < NPAIR && mA < a.nm, hasB = mB < a.nm;
+      float2 v[E];
+      if (act) {
+        const float2* sa = S + ((2*q)*NL + l)*SL;
+        const float2* sb = S + ((2*q + 1)*NL + l)*SL;
+#pragma unroll
+        for (int e = 0; e < E; e++) {
+          const int n = FWDF::in_pos(t, e);
+          v[e] = make_float2(sa[n].x, hasB ? sb[n].x : 0.f);
+        }
+      }
+      FWDF::run(v, S + team*SL, tw, t, act, true, team);  // block-wide first barrier: every read of S above before any write
+      if (act) {
+        const float2* Zs = S + team*SL;
+        float2* oa = a.out + rbase + rstride*(l + NL*(size_t) mA);
+        for (int k = t; k < naky; k += T) {
+          const float2 zk = Zs[k], zn = Zs[(NY - k) % NY];
+          oa[k] = make_float2(0.5f*(zk.x + zn.x), 0.5f*(zk.y - zn.y));             // (Z_k + conj Z_{N-k}) / 2
+          if (hasB) {  // moment mB exists: only then is its row inside out_ (local nm odd: mB = nm on the last pair)
+            float2* ob = a.out + rbase + rstride*(l + NL*(size_t) mB);
+            ob[k] = make_float2(0.5f*(zk.y + zn.y), 0.5f*(zn.x - zk.x));          // (Z_k - conj Z_{N-k}) / 2i
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+}
+
+// kx_forward_kernel's Add for a stage store with an RK3 stage end (FusedNL::to_spectral_stage_end): the coefficients
+// add and k as Coef (rk_arith::Scaled2, or const rk_arith::Scaled2* in device memory, read once per thread) and the
+// stage's other arrays, indexed as res
+template <FusedNL::StageEnd::Kind END, class Coef>
+struct StageEndArg {
+  Coef add, k;
+  const float2* l;
+  float2* r1;       // END rebuild
+  const float2* d;  // END final
+};
+template <class Add> struct IsStageEnd : std::false_type {};
+template <FusedNL::StageEnd::Kind END, class Coef> struct IsStageEnd<StageEndArg<END, Coef>> : std::true_type {};
+
+// The stage end at element j (FusedNL::StageEnd), from x = the NL stage add's value at j and g0 = G0's element j: the
+// rk_arith recipes of the stage-end kernels (device_funcs.cu: stage_rebuild<false>, add_scaled2, stage_final) on the
+// operands they read, with x in place of their load of Gnew
+template <FusedNL::StageEnd::Kind END, class Coef>
+__device__ __forceinline__ void stage_end_store(const StageEndArg<END, Coef>& e, rk_arith::Scaled2 add,
+                                                rk_arith::Scaled2 k, size_t j, float2* out, float2 x, float2 g0)
+{
+  using Kind = FusedNL::StageEnd::Kind;
+  const float2 l = e.l[j];
+  if constexpr (END == Kind::rebuild) {
+    const rk_arith::StageRebuild re = rk_arith::stage_rebuild(add, x.x, l.x, k, g0.x);
+    const rk_arith::StageRebuild im = rk_arith::stage_rebuild(add, x.y, l.y, k, g0.y);
+    out[j] = make_float2(re.q, im.q);
+    e.r1[j] = make_float2(re.r, im.r);
+  } else if constexpr (END == Kind::add) {
+    out[j] = make_float2(rk_arith::ax2(add, x.x, l.x), rk_arith::ax2(add, x.y, l.y));
+  } else {
+    const float2 d = e.d[j];
+    out[j] = make_float2(rk_arith::stage_final(add, x.x, l.x, k, d.x), rk_arith::stage_final(add, x.y, l.y, k, d.y));
+  }
+}
+
+// mixed in (ky + naky (x + NX slab)) -> compact res (ky + naky (iakx + nakx slab)): scale FFT_x(in) on the evolved
+// (kx, ky) and +0 on (0, 0) (every compact element), stored per R2CStore as mask_and_scale_kernel. Block (slab, chunk
+// of KYC columns), KYC teams (c = tid % KYC), interleaved scratch as kx_inverse_kernel. PHASED: in times phase on
+// load (a template argument: the multiply's registers would otherwise cap the occupancy of the runs without phase
+// factors). STAGE: the time steppers' NL stage add folded into the store (FusedNL::to_spectral_add): each element's
+// value is x = add.c1*g0 + add.c2*R, R the value R2CStore::onto_zero would store (store is not read); res is Gnew and
+// gets x.
+// Add: rk_arith::Scaled2, or const rk_arith::Scaled2* (STAGE only: add in device memory, a step whose dt is on the
+// device, StepDt), read once per thread; a template parameter, so that the by-value kernel keeps its code. Or (STAGE
+// only, B2e) StageEndArg: x stays in a register and an RK3 stage end follows (stage_end_store): res is the stage end's
+// out (Gnew, or G in stage 3) and gets the stage end's value, and R1 (stage 1) its derivative; x is not stored.
+template <int NX, bool PHASED, bool STAGE, class Add>
+__global__ void __launch_bounds__(KYC*TeamCfg<NX>::T)
+kx_forward_kernel(const float2* __restrict__ in, float2* res, PhaseFold phase, const float2* __restrict__ tw_g,
+                  [[maybe_unused]] int nyc, int naky, int nz, float scale, R2CStore store, const float2* g0,
+                  Add add_arg)
+{
+  constexpr bool END = IsStageEnd<Add>::value;
+  static_assert(STAGE || !END, "a stage end follows the stage add");
+  const rk_arith::Scaled2 add = [&] {
+    if constexpr (END) return coef_value(add_arg.add); else return coef_value(add_arg);
+  }();
+  [[maybe_unused]] const rk_arith::Scaled2 k_end = [&] {
+    if constexpr (END) return coef_value(add_arg.k); else return rk_arith::Scaled2{};
+  }();
+  constexpr int T = TeamCfg<NX>::T;
+  using FFT = TeamFFT<NX, T, false, typename TeamCfg<NX>::Rad, KYC>;
+  __shared__ float2 buf[NX*KYC];
+  __shared__ float2 tw[NX];
+  const int tid = threadIdx.x;
+  for (int i = tid; i < NX; i += blockDim.x) tw[i] = tw_g[i];
+  const int c = tid % KYC, t = tid/KYC;
+  const int nchunk = (naky + KYC - 1)/KYC;
+  const size_t slab = blockIdx.x/nchunk;
+  const int ky0 = (blockIdx.x % nchunk)*KYC, ky = ky0 + c;
+  const bool active = ky < naky;
+  constexpr int nakx = evolved_kx_count(NX);
+  float2 v[FFT::E];
+  if (active) {
+    const int z = static_cast<int>(slab % nz);
+#pragma unroll
+    for (int e = 0; e < FFT::E; e++) {
+      const int x = FFT::in_pos(t, e);
+      v[e] = in[ky + (size_t) naky*(x + NX*slab)];
+      if constexpr (PHASED) v[e] = phase.apply(v[e], ky, x, z, NX, nyc);
+    }
+  }
+  FFT::run(v, buf + c, tw, t, active);
+  float2* rs = res + static_cast<size_t>(naky)*nakx*slab;
+  // assign: res = value; onto_zero: res = (+0) + value; accumulate: res = res + value
+  auto put = [&](float2& r, float2 value) {
+    if (store == R2CStore::assign) { r = value; return; }
+    const float2 base = store == R2CStore::accumulate ? r : make_float2(0.f, 0.f);
+    r = make_float2(base.x + value.x, base.y + value.y);
+  };
+  // STAGE: x = add(g0, (+0) + value) at element j of the slab; res = x, or with a stage end (END) its outputs from x
+  const float2* g0s = STAGE ? g0 + static_cast<size_t>(naky)*nakx*slab : nullptr;
+  auto stage_put = [&](size_t j, float2 value) {
+    const float2 b = g0s[j];
+    if constexpr (END) {  // the stage end's arrays at the slab of res
+      const size_t at = static_cast<size_t>(naky)*nakx*slab + j;
+      stage_end_store(add_arg, add, k_end, at, res,
+                      make_float2(rk_arith::nl_add_onto_zero(add, b.x, value.x),
+                                  rk_arith::nl_add_onto_zero(add, b.y, value.y)), b);
+    } else {
+      rs[j] = make_float2(rk_arith::nl_add_onto_zero(add, b.x, value.x), rk_arith::nl_add_onto_zero(add, b.y, value.y));
+    }
+  };
+  for (int i = tid; i < KYC*nakx; i += blockDim.x) {
+    const int cc = i % KYC, iakx = i/KYC, kyy = ky0 + cc;
+    if (kyy < naky) {
+      const int kxi = compact_kx_to_fft_kx(iakx, NX, nakx);
+      const bool evolved = !(iakx == 0 && kyy == 0);
+      const float2 z = buf[kxi*KYC + cc];
+      const size_t j = kyy + static_cast<size_t>(naky)*iakx;
+      if constexpr (STAGE)  // the multiply as the onto_zero store computes it (FMUL, not contracted across the select)
+        stage_put(j, evolved ? make_float2(rk_arith::fmul(scale, z.x), rk_arith::fmul(scale, z.y))
+                             : make_float2(0.f, 0.f));
+      else
+        put(rs[j], evolved ? make_float2(scale*z.x, scale*z.y) : make_float2(0.f, 0.f));
+    }
+  }
+}
+
+// A launch grid in 64 bits, checked before it narrows to the launch's unsigned int (check_launch_grid)
+struct LaunchGrid64 { std::uint64_t x, y, z; };
+
+}  // namespace
+
+// kxstar (Grids::kxstar, double) to float, the value ikxstar_kernel multiplies by: one conversion per element (the
+// FP64 SASS guard's allowlist names it). Outside the anonymous namespace so the guard sees its plain name.
+__global__ void fused_kxstar_to_float(const double* __restrict__ kxstar, float* __restrict__ kx_f, int n)
+{
+  const int i = blockIdx.x*blockDim.x + threadIdx.x;
+  if (i < n) kx_f[i] = static_cast<float>(kxstar[i]);
+}
+
+constexpr unsigned int kConvertThreads = 256;
+
+FusedNL::Geometry FusedNL::geometry(const Parameters* pars, const Grids* grids)
+{
+  Geometry g{};
+  g.nx = grids->Nx;  g.ny = grids->Ny;  g.nz = grids->Nz;  g.nl = grids->Nl;  g.nm = grids->Nm;
+  g.m_lo = grids->m_lo;  g.nm_glob = grids->Nm_glob;
+  g.apar = pars->fapar > 0.;
+  g.stale_lower_ghost = stale_lower_ghost(pars->use_NCCL, grids->nprocs_m, grids->Nm_glob, grids->m_ghost);
+  g.kx = grids->kx;
+  g.ky = grids->ky;
+  // GradPerp::dxC2R's factor and phase_mult's phase factors
+  if (pars->nonTwist)          g.iKx = grids->iKx;
+  else if (grids->phasefac_exb) g.kxstar = grids->kxstar;
+  if (pars->nonTwist) { g.phase_ntft = grids->phasefac_ntft;  g.phaseminus_ntft = grids->phasefacminus_ntft; }
+  if (pars->ExBshear_phase) { g.phase_exb = grids->phasefac_exb;  g.phaseminus_exb = grids->phasefacminus_exb; }
+  return g;
+}
+
+bool FusedNL::supported(const Geometry& g)
+{
+#if defined(__HIPCC__)
+  return false;  // today's path until a HIP run validates the team FFTs
+#else
+  // A_par: ky_fused_em_kernel reads G's moment 0 (and the ghost planes of a split) before its chunk loop
+  if (g.apar && (g.nm <= 0 || g.stale_lower_ghost)) return false;
+  bool fits = false;
+  const bool sizes = with_length(g.nx, [](auto) {})
+                     && with_ky_shape(g.ny, g.nl, g.apar, [&](auto s) { fits = decltype(s)::MB > 0; });
+  return sizes && fits;
+#endif
+}
+
+struct FusedScratchCounts {
+  size_t rows_g;
+  size_t mixed_j;
+  size_t mixed_g;
+  size_t kx_exb;
+};
+
+static FusedScratchCounts fused_scratch_counts(const FusedNL::Geometry& g)
+{
+  const int nyc = g.ny/2 + 1;
+  const int naky = evolved_ky_count(g.ny);
+  const bool ghost_lo = g.apar && g.m_lo > 0;
+  const bool ghost_hi = g.apar && g.m_lo + g.nm < g.nm_glob;
+  const size_t slabs_g = element_count(g.nz, g.nl, g.nm);
+  const size_t slabs_j = element_count(g.nz, laguerre_nj(g.nl));
+  const size_t slabs_rows_g = element_count(g.nz, g.nl, g.nm + (ghost_lo ? 1 : 0) + (ghost_hi ? 1 : 0));
+  const size_t naky_nx = element_count(naky, g.nx);
+  return FusedScratchCounts{
+      naky_nx * slabs_rows_g,
+      naky_nx * slabs_j,
+      naky_nx * slabs_g,
+      g.kxstar ? element_count(g.nx, nyc) : 0,
+  };
+}
+
+void FusedNL::reserve_scratch(const Geometry& g, PhaseCursor& scratch)
+{
+  const FusedScratchCounts c = fused_scratch_counts(g);
+  scratch.reserve<float4>(c.rows_g);
+  scratch.reserve<float4>(c.mixed_j);
+  scratch.reserve<float2>(c.mixed_g);
+  if (g.apar) scratch.reserve<float4>(c.mixed_j);
+  if (g.kxstar) scratch.reserve<float>(c.kx_exb);
+}
+
+FusedNL::FusedNL(const Geometry& g, cudaStream_t G_stream, cudaStream_t f_stream, int iproc, MPI_Comm comm,
+                 PhaseCursor* scratch)
+  : g_(g), nyc_(g.ny/2 + 1), naky_(evolved_ky_count(g.ny)), nakx_(evolved_kx_count(g.nx)),
+    ghost_lo_(g.apar && g.m_lo > 0), ghost_hi_(g.apar && g.m_lo + g.nm < g.nm_glob),
+    slabs_g_(element_count(g.nz, g.nl, g.nm)), slabs_j_(element_count(g.nz, laguerre_nj(g.nl))),
+    slabs_rows_g_(element_count(g.nz, g.nl, g.nm + (ghost_lo_ ? 1 : 0) + (ghost_hi_ ? 1 : 0))), G_stream_(G_stream),
+    f_stream_(f_stream), kx_exb_(nullptr), rows_g_(nullptr), rows_chi_(nullptr), rows_apar_(nullptr), out_(nullptr),
+    tw_x_(nullptr), tw_y_(nullptr), scratch_owned_(scratch != nullptr)
+{
+  const size_t columns = chunks_of(naky_);
+  check_launch_grid(LaunchGrid64{slabs_g_*columns, 1, 1},
+                    "FusedNL kx_forward_kernel (nl_fused.cu): G slabs x ky column chunks", iproc, comm);
+  check_launch_grid(LaunchGrid64{slabs_rows_g_*columns, 1, 1},
+                    "FusedNL kx_inverse_kernel (nl_fused.cu): G slabs (with A_par's ghosts) x ky column chunks", iproc,
+                    comm);
+  check_launch_grid(LaunchGrid64{slabs_j_*columns, 1, 1},
+                    "FusedNL kx_inverse_kernel (nl_fused.cu): J0 slabs x ky column chunks", iproc, comm);
+  check_launch_grid(LaunchGrid64{element_count(g.nx, g.nz), 1, 1}, "FusedNL ky_fused_kernel (nl_fused.cu): (x, z) rows",
+                    iproc, comm);
+  if (g.kxstar)
+    check_launch_grid(LaunchGrid64{blocks_covering(element_count(g.nx, nyc_), kConvertThreads), 1, 1},
+                      "FusedNL fused_kxstar_to_float (nl_fused.cu)", iproc, comm);
+
+  const FusedScratchCounts c = fused_scratch_counts(g);
+  rows_g_ = alloc_scratch_or_device<float4>(scratch, c.rows_g);
+  rows_chi_ = alloc_scratch_or_device<float4>(scratch, c.mixed_j);
+  out_ = alloc_scratch_or_device<float2>(scratch, c.mixed_g);
+  if (g.apar) rows_apar_ = alloc_scratch_or_device<float4>(scratch, c.mixed_j);
+  if (g.kxstar) kx_exb_ = alloc_scratch_or_device<float>(scratch, c.kx_exb);
+  const std::vector<float2> twx = twiddles(g.nx), twy = twiddles(g.ny);
+  checkCuda(cudaMalloc(&tw_x_, sizeof(float2)*g.nx));
+  checkCuda(cudaMalloc(&tw_y_, sizeof(float2)*g.ny));
+  checkCuda(cudaMemcpy(tw_x_, twx.data(), sizeof(float2)*g.nx, cudaMemcpyHostToDevice));
+  checkCuda(cudaMemcpy(tw_y_, twy.data(), sizeof(float2)*g.ny, cudaMemcpyHostToDevice));
+  checkCuda(cudaEventCreateWithFlags(&kx_exb_ready_, cudaEventDisableTiming));
+  checkCuda(cudaEventCreateWithFlags(&j0_rows_done_, cudaEventDisableTiming));
+}
+
+FusedNL::~FusedNL()
+{
+  free_if_unowned(kx_exb_, scratch_owned_);
+  free_if_unowned(rows_g_, scratch_owned_);
+  free_if_unowned(rows_chi_, scratch_owned_);
+  free_if_unowned(rows_apar_, scratch_owned_);
+  free_if_unowned(out_, scratch_owned_);
+  for (void* p : {(void*) tw_x_, (void*) tw_y_})
+    if (p) cudaFree(p);
+  cudaEventDestroy(kx_exb_ready_);
+  cudaEventDestroy(j0_rows_done_);
+}
+
+void FusedNL::rows_of(const cuComplex* f, float4* rows, size_t slabs, cudaStream_t stream)
+{
+  const KxFactor k{g_.kx, kx_exb_, reinterpret_cast<const float2*>(g_.iKx)};
+  const PhaseFold phase{reinterpret_cast<const float2*>(g_.phase_ntft), reinterpret_cast<const float2*>(g_.phase_exb)};
+  const float2* fs = reinterpret_cast<const float2*>(f);
+  const unsigned int blocks = static_cast<unsigned int>(slabs*chunks_of(naky_));
+  with_length(g_.nx, [&](auto n) {
+    constexpr int NX = decltype(n)::value;
+    constexpr unsigned int threads = 2*KYC*TeamCfg<NX>::T;
+    const auto launch = [&](auto src) {
+      kx_inverse_kernel<NX, decltype(src)::value><<<blocks, threads, 0, stream>>>(fs, rows, k, phase, tw_x_, nyc_, naky_,
+                                                                                  g_.nz);
+    };
+    if (g_.iKx)         launch(std::integral_constant<KxFrom, KxFrom::iKx>());
+    else if (g_.kxstar) launch(std::integral_constant<KxFrom, KxFrom::kx_exb>());
+    else                launch(std::integral_constant<KxFrom, KxFrom::kx>());
+  });
+}
+
+void FusedNL::brackets(const cuComplex* G, const cuComplex* J0chi, const cuComplex* J0apar, float kxfac, float vt,
+                       cudaEvent_t ghosts_ready)
+{
+  // kxstar changes every step (exb.cu, on the default stream: ordered before both streams' work). Issued before the
+  // wait for G's ghost exchange below, so that f_stream's J0 transforms, which wait for it, do not wait for the exchange
+  if (g_.kxstar) {
+    const int n = static_cast<int>(element_count(g_.nx, nyc_));
+    const unsigned int blocks = static_cast<unsigned int>(blocks_covering(n, kConvertThreads));
+    fused_kxstar_to_float<<<blocks, kConvertThreads, 0, G_stream_>>>(g_.kxstar, kx_exb_, n);
+    checkCuda(cudaEventRecord(kx_exb_ready_, G_stream_));
+    checkCuda(cudaStreamWaitEvent(f_stream_, kx_exb_ready_, 0));
+  }
+  // rows_g_ holds G's moments from -1 when its lower ghost is read (moment m at (m + ghost_lo_) moment_rows). The
+  // interior moments first, then the wait for the ghost exchange, then the ghost planes: separate launches of the same
+  // per-slab kernel over whole moments (Nz Nl slabs each), so every row gets the bits of one launch over all moments
+  // (kx_inverse_kernel reads the slab's z as slab % Nz, which a moment offset keeps)
+  const size_t moment_g = element_count(nakx_, naky_, g_.nz, g_.nl), moment_rows = element_count(naky_, g_.nx, g_.nz, g_.nl);
+  const size_t moment_slabs = element_count(g_.nz, g_.nl);
+  float4* const rows_interior = ghost_lo_ ? rows_g_ + moment_rows : rows_g_;
+  rows_of(G, rows_interior, slabs_g_, G_stream_);
+  if (ghosts_ready) checkCuda(cudaStreamWaitEvent(G_stream_, ghosts_ready, 0));
+  if (ghost_lo_) rows_of(G - moment_g, rows_g_, moment_slabs, G_stream_);
+  if (ghost_hi_) rows_of(G + g_.nm*moment_g, rows_interior + g_.nm*moment_rows, moment_slabs, G_stream_);
+  rows_of(J0chi, rows_chi_, slabs_j_, f_stream_);
+  if (g_.apar) rows_of(J0apar, rows_apar_, slabs_j_, f_stream_);
+  checkCuda(cudaEventRecord(j0_rows_done_, f_stream_));
+  checkCuda(cudaStreamWaitEvent(G_stream_, j0_rows_done_, 0));
+
+  const unsigned int rows = static_cast<unsigned int>(element_count(g_.nx, g_.nz));
+  with_ky_shape(g_.ny, g_.nl, g_.apar, [&](auto s) {
+    using SH = decltype(s);
+    if constexpr (SH::MB > 0 && SH::EM) {
+      const KyEmArgs a{ghost_lo_ ? rows_g_ + moment_rows : rows_g_, rows_chi_, rows_apar_, out_, g_.ky, tw_y_, g_.nx,
+                       g_.nz, g_.nm, naky_, g_.m_lo, kxfac, vt, ghost_lo_, ghost_hi_};
+      ky_fused_em_kernel<SH><<<rows, SH::THREADS, 0, G_stream_>>>(a);
+    } else if constexpr (SH::MB > 0) {
+      const KyArgs a{rows_g_, rows_chi_, nullptr, out_, nullptr, g_.ky, tw_y_, g_.nx, g_.nz, g_.nm, naky_, kxfac};
+      ky_fused_kernel<SH><<<rows, SH::THREADS, 0, G_stream_>>>(a);
+    }
+  });
+}
+
+template <bool STAGE, class Add>
+void FusedNL::forward(cuComplex* res, R2CStore store, const cuComplex* G0, Add add)
+{
+  const float2* in = out_;
+  const PhaseFold phase{reinterpret_cast<const float2*>(g_.phaseminus_ntft),
+                        reinterpret_cast<const float2*>(g_.phaseminus_exb)};
+  const unsigned int blocks = static_cast<unsigned int>(slabs_g_*chunks_of(naky_));
+  const float scale = 1.f/static_cast<float>(g_.nx*g_.ny);  // mask_and_scale_kernel's __frcp_rn(nx ny): nx ny < 2^24
+  const float2* g0 = reinterpret_cast<const float2*>(G0);
+  with_length(g_.nx, [&](auto n) {
+    constexpr int NX = decltype(n)::value;
+    constexpr unsigned int threads = KYC*TeamCfg<NX>::T;
+    float2* out = reinterpret_cast<float2*>(res);
+    const auto launch = [&](auto phased) {
+      kx_forward_kernel<NX, decltype(phased)::value, STAGE, Add><<<blocks, threads, 0, G_stream_>>>(
+        in, out, phase, tw_x_, nyc_, naky_, g_.nz, scale, store, g0, add);
+    };
+    if (phase.ntft || phase.exb) launch(std::true_type());
+    else                         launch(std::false_type());
+  });
+}
+
+void FusedNL::to_spectral(cuComplex* res, R2CStore store)
+{
+  forward<false>(res, store, nullptr, rk_arith::Scaled2{});
+}
+
+void FusedNL::to_spectral_add(const cuComplex* G0, StepArg<rk_arith::Scaled2> add, cuComplex* Gnew)
+{
+  if (add.on_device()) forward<true>(Gnew, R2CStore::onto_zero, G0, add.at);
+  else                 forward<true>(Gnew, R2CStore::onto_zero, G0, add.value);
+}
+
+void FusedNL::to_spectral_stage_end(const cuComplex* G0, const StepArgSet<rk_arith::Scaled2, 2>& add_k,
+                                    const StageEnd& end)
+{
+  const float2* l = reinterpret_cast<const float2*>(end.L);
+  float2* r1 = reinterpret_cast<float2*>(end.R1);
+  const float2* d = reinterpret_cast<const float2*>(end.D);
+  const auto launch = [&](auto add, auto k) {
+    using Coef = decltype(add);
+    using Kind = StageEnd::Kind;
+    switch (end.kind) {
+      case Kind::rebuild:
+        forward<true>(end.out, R2CStore::onto_zero, G0, StageEndArg<Kind::rebuild, Coef>{add, k, l, r1, d});
+        break;
+      case Kind::add:
+        forward<true>(end.out, R2CStore::onto_zero, G0, StageEndArg<Kind::add, Coef>{add, k, l, r1, d});
+        break;
+      case Kind::final:
+        forward<true>(end.out, R2CStore::onto_zero, G0, StageEndArg<Kind::final, Coef>{add, k, l, r1, d});
+        break;
+    }
+  };
+  if (add_k.on_device()) launch(add_k.at(0), add_k.at(1));
+  else                   launch(add_k.value(0), add_k.value(1));
+}

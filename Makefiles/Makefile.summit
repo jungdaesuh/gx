@@ -35,7 +35,7 @@ NCCL_ROOT = ${NVHPC_ROOT}/comm_libs/${CUDA_VERSION}/nccl
 #MATH_ROOT = /sw/summit/nvhpc_sdk/Linux_ppc64le/23.9/math_libs/11.8# this causes slowdowns of the code and destroys parallel scaling
 MATH_ROOT = /sw/summit/nvhpc_sdk/Linux_ppc64le/22.9/math_libs/11.7
 CUDA_INC = -I ${MATH_ROOT}/include -I ${NCCL_ROOT}/include
-CUDA_LIB = -L ${MATH_ROOT}/lib64 -lcufft_static -lcublas -lcusolver -lgomp -lcutensor -L ${NCCL_ROOT}/lib -lnccl -L ${NVHPC_CUDA_HOME}/lib64 -lcudart -lculibos -lnvToolsExt
+CUDA_LIB = -L ${MATH_ROOT}/lib64 -lcufft_static -lcublas -lcusolver -lgomp -L ${NCCL_ROOT}/lib -lnccl -L ${NVHPC_CUDA_HOME}/lib64 -lcudart -lculibos -lnvToolsExt
 
 # paths to gsl 
 # GSL_ROOT is defined by gsl module

@@ -4,6 +4,7 @@
 #
 # export GK_SYSTEM=trinite
 # module load rocm
+# GX needs RCCL from ROCm >= 6.0 (ncclCommSplit): load a rocm module of version 6.0 or later
 
 # netcdf
 NETCDF_ROOT = /lib/x86_64-linux-gnu/netcdf/mpi
@@ -21,7 +22,7 @@ GSL_INC = -I ${GSL_ROOT}/include
 GSL_LIB = -L ${GSL_ROOT}/lib -lgsl
 
 CUDA_INC = -I${HIP_PATH}/include
-CUDA_LIB = -L${HIP_PATH}/lib -lamdhip64 -lhiptensor -lhipfft -lhipblas -lhipsolver -lrccl
+CUDA_LIB = -L${HIP_PATH}/lib -lamdhip64 -lhipfft -lhipblas -lhipsolver -lrccl
 
 CXX = clang++
 NVCC = hipcc

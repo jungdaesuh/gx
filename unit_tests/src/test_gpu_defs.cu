@@ -1,7 +1,5 @@
 #include "gtest/gtest.h"
 
-#include <type_traits>
-
 #include "device_funcs.h"
 
 namespace {
@@ -186,29 +184,5 @@ TEST(HipComplexOperators, AddScaledUsesRealDoubleCoefficients)
   EXPECT_EQ(cudaSuccess, cudaFree(second_device));
   EXPECT_EQ(cudaSuccess, cudaFree(result_device));
 }
-
-#if HIPTENSOR_MAJOR_VERSION >= 2
-TEST(HipTensorCompatibility, ExposesRocm7CutensorAliases)
-{
-  static_assert(CUTENSOR_VERSION == 20000,
-                "ROCm 7 should select the hipTensor 2 compatibility API");
-  static_assert(
-      std::is_same<cutensorComputeDescriptor_t,
-                   hiptensorComputeDescriptor_t>::value,
-      "cutensor compute descriptors should map to hipTensor descriptors");
-  static_assert(std::is_same<cutensorDataType_t, hiptensorDataType_t>::value,
-                "cutensor data types should map to hipTensor data types");
-
-  cutensorComputeDescriptor_t compute_type = CUTENSOR_COMPUTE_DESC_32F;
-  cutensorDataType_t data_type = CUTENSOR_R_32F;
-  EXPECT_EQ(HIPTENSOR_COMPUTE_DESC_32F, compute_type);
-  EXPECT_EQ(HIPTENSOR_R_32F, data_type);
-
-  auto create_tensor_descriptor = &cutensorCreateTensorDescriptor;
-  auto reduce = &cutensorReduce;
-  EXPECT_NE(nullptr, create_tensor_descriptor);
-  EXPECT_NE(nullptr, reduce);
-}
-#endif
 
 }  // namespace

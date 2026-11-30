@@ -11,7 +11,6 @@
 #include <cufft.h>
 #include <cufftXt.h>
 #include <nccl.h>
-#include <cutensor.h>
 #include <cub/cub.cuh>
 #define  GPU_SYMBOL(X) X
 #define WARPSIZE 32

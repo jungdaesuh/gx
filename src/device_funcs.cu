@@ -1,8 +1,16 @@
 #include <stdio.h>
 #include "device_funcs.h"
+#include "compact_modes.h"
+#include "get_error.h"
+#include "thread_index.h"
+#include "laguerre_bracket_point.cuh"
+#include "chain_fft_plans.h" // abs_dz_m_min
+#include "linked_chains.h"   // chain_line, chain_word, moment_lm, hermite_moment
+#include "rhs_linear_shape.h" // rhs_linear_elements_in_flight
+#include "hermite_planes_m0.h" // hermite_plane_held_m0
 #include <cmath>
 
-__device__ __constant__ int nx, ny, nyc, nz, nspecies, nm, nl, nj, zp, is_lo, is_up, m_lo, m_up, m_ghost, nm_glob;
+__device__ __constant__ int nx, ny, nyc, nakx, naky, nz, nspecies, nm, nl, nj, zp, is_lo, is_up, m_lo, m_up, m_ghost, nm_glob;
 
 void setdev_constants(int Nx,
 		      int Ny,
@@ -20,22 +28,25 @@ void setdev_constants(int Nx,
 		      int m_ghost_in,
 		      int Nm_glob)
 {
-  cudaMemcpyToSymbol(GPU_SYMBOL( nx),        &Nx,         sizeof(int));
-  cudaMemcpyToSymbol(GPU_SYMBOL( ny),        &Ny,         sizeof(int));
-  cudaMemcpyToSymbol(GPU_SYMBOL( nyc),       &Nyc,        sizeof(int));
-  cudaMemcpyToSymbol(GPU_SYMBOL( nz),        &Nz,         sizeof(int));
-  cudaMemcpyToSymbol(GPU_SYMBOL( nspecies),  &Nspecies,   sizeof(int));
-  cudaMemcpyToSymbol(GPU_SYMBOL( nm),        &Nm,         sizeof(int));
-  cudaMemcpyToSymbol(GPU_SYMBOL( nm_glob),   &Nm_glob,    sizeof(int));
-  cudaMemcpyToSymbol(GPU_SYMBOL( nl),        &Nl,         sizeof(int));
-  cudaMemcpyToSymbol(GPU_SYMBOL( nj),        &Nj,         sizeof(int));
-  cudaMemcpyToSymbol(GPU_SYMBOL( zp),        &Zp,         sizeof(int));
-  cudaMemcpyToSymbol(GPU_SYMBOL( is_lo),     &is_lo_in,   sizeof(int));
-  cudaMemcpyToSymbol(GPU_SYMBOL( is_up),     &is_up_in,   sizeof(int));
-  cudaMemcpyToSymbol(GPU_SYMBOL( m_lo),      &m_lo_in,    sizeof(int));
-  cudaMemcpyToSymbol(GPU_SYMBOL( m_up),      &m_up_in,    sizeof(int));
-  cudaMemcpyToSymbol(GPU_SYMBOL( m_ghost),   &m_ghost_in, sizeof(int));
-  
+  const int Nakx = evolved_kx_count(Nx);
+  const int Naky = evolved_ky_count(Ny);
+  checkCuda(cudaMemcpyToSymbol(GPU_SYMBOL( nx),        &Nx,         sizeof(int)));
+  checkCuda(cudaMemcpyToSymbol(GPU_SYMBOL( ny),        &Ny,         sizeof(int)));
+  checkCuda(cudaMemcpyToSymbol(GPU_SYMBOL( nyc),       &Nyc,        sizeof(int)));
+  checkCuda(cudaMemcpyToSymbol(GPU_SYMBOL( nakx),      &Nakx,       sizeof(int)));
+  checkCuda(cudaMemcpyToSymbol(GPU_SYMBOL( naky),      &Naky,       sizeof(int)));
+  checkCuda(cudaMemcpyToSymbol(GPU_SYMBOL( nz),        &Nz,         sizeof(int)));
+  checkCuda(cudaMemcpyToSymbol(GPU_SYMBOL( nspecies),  &Nspecies,   sizeof(int)));
+  checkCuda(cudaMemcpyToSymbol(GPU_SYMBOL( nm),        &Nm,         sizeof(int)));
+  checkCuda(cudaMemcpyToSymbol(GPU_SYMBOL( nm_glob),   &Nm_glob,    sizeof(int)));
+  checkCuda(cudaMemcpyToSymbol(GPU_SYMBOL( nl),        &Nl,         sizeof(int)));
+  checkCuda(cudaMemcpyToSymbol(GPU_SYMBOL( nj),        &Nj,         sizeof(int)));
+  checkCuda(cudaMemcpyToSymbol(GPU_SYMBOL( zp),        &Zp,         sizeof(int)));
+  checkCuda(cudaMemcpyToSymbol(GPU_SYMBOL( is_lo),     &is_lo_in,   sizeof(int)));
+  checkCuda(cudaMemcpyToSymbol(GPU_SYMBOL( is_up),     &is_up_in,   sizeof(int)));
+  checkCuda(cudaMemcpyToSymbol(GPU_SYMBOL( m_lo),      &m_lo_in,    sizeof(int)));
+  checkCuda(cudaMemcpyToSymbol(GPU_SYMBOL( m_up),      &m_up_in,    sizeof(int)));
+  checkCuda(cudaMemcpyToSymbol(GPU_SYMBOL( m_ghost),   &m_ghost_in, sizeof(int)));
 }
 
 // threadIdx == ithread
@@ -75,14 +86,27 @@ void setdev_constants(int Nx,
 // idx3 (for the .z loops)
 // 
 
-__device__ unsigned int get_id1(void) {return __umul24(blockIdx.x,blockDim.x)+threadIdx.x;}
-__device__ unsigned int get_id2(void) {return __umul24(blockIdx.y,blockDim.y)+threadIdx.y;}
-__device__ unsigned int get_id3(void) {return __umul24(blockIdx.z,blockDim.z)+threadIdx.z;}
-// i is the x-index
-// j is the y-index
+__device__ unsigned int get_id1(void) {return flat_index(blockIdx.x, blockDim.x, threadIdx.x);}
+__device__ unsigned int get_id2(void) {return flat_index(blockIdx.y, blockDim.y, threadIdx.y);}
+__device__ unsigned int get_id3(void) {return flat_index(blockIdx.z, blockDim.z, threadIdx.z);}
+// This thread's indices of a grid-stride loop over [0, n) on the y or z dimension of the launch (thread_index.h), for
+// grids whose y or z extent is clamped at MAX_BLOCK_DIM_YZ (grid_stride_blocks, kxky_stride_shape.h).
+__device__ GridStrideRange<unsigned int> grid_stride_range_y(unsigned int n)
+{
+  return grid_stride_range_yz(blockIdx.y, blockDim.y, threadIdx.y, gridDim.y, n);
+}
+__device__ GridStrideRange<unsigned int> grid_stride_range_z(unsigned int n)
+{
+  return grid_stride_range_yz(blockIdx.z, blockDim.z, threadIdx.z, gridDim.z, n);
+}
+// i is the compact x-index (iakx in [0, nakx))
+// j is the compact y-index (iky in [0, naky))
 // k is the z-index
-// For compatibility with cuFFT layouts, the y-data is first, followed by x-data and then z-data
-__device__ unsigned int get_idxyz(unsigned int i, unsigned int j, unsigned int k) {return j + nyc*(i + nx*k);}
+// Compact spectral slabs store ky fastest, followed by compact kx and then z
+__device__ unsigned int get_idxyz(unsigned int i, unsigned int j, unsigned int k)
+{
+  return compact_idx_as<unsigned int>(j, i, k, naky, nakx);
+}
 
 
 __host__ __device__ double inv_factorial(int m) {
@@ -123,34 +147,138 @@ __host__ __device__ double inv_factorial(int m) {
   else return 0.0;
 }
 
-// enforce_JL_0 is an optional argument, false by default.
+// Device code is fp32, except the FP64 that is there by design and allowlisted in tools/fp64_sass_guard.py (the ExB
+// kx* kernels, init_m0, castDoubleToFloat, CUDA's j0f/j1f large-argument path): on GeForce/RTX PRO/B300 parts FP64
+// runs at 1/53-1/64 of the FP32 rate, so a double literal, a double parameter or pow(float, int) (which resolves to
+// the double pow) in a kernel makes it FP64-bound. Use float literals (2.f), the helpers below, and the guard (run in
+// CI on the built gx).
+
+// e^x = exp_mantissa(x, &E) * 2^E in fp32 to a few ulp, without FP64 and independent of -use_fast_math (which turns
+// expf into __expf, whose error grows with |x|): x*log2(e) is split with an FMA (Cody-Waite) into E + r and only r
+// goes through exp2f, so nothing under- or overflows. Valid for |x| <= 8e6 (b <= 1.6e7 in Jflr): there |r| <= 0.862,
+// the mantissa 2^r is in [0.550, 1.818] and E + r is within 5e-8 of x*log2(e). Beyond, r grows (|r| > 1 by
+// |x| ~ 1.6e7) and E overflows an int for |x| > ~1.49e9 (fp32 emulation: evidence k22_exp_mantissa_domain.py).
+static __device__ __forceinline__ float exp_mantissa(const float x, int* E)
+{
+  const float L2E_HI = 1.44269502162933349609375f; // float nearest log2(e)
+  const float L2E_LO = 1.925963033500011079e-08f;  // log2(e) - L2E_HI
+  const float t = x * L2E_HI;
+  const float e = fmaf(x, L2E_HI, -t) + x * L2E_LO;  // x*log2(e) = t + e, with fmaf recovering t's rounding error
+  const float n = rintf(t);
+  *E = (int) n;
+  return exp2f((t - n) + e);
+}
+
+// x^n for an integer n by binary powering in fp32 (pow(float, int) would promote to the double pow).
+// Error <= ~2 log2|n| ulp; ipowf(x, 0) = 1 for every x, as pow.
+static __device__ __forceinline__ float ipowf(const float x, const int n)
+{
+  float result = 1.f;
+  float base = x;
+  for (unsigned int k = (n < 0) ? 0u - (unsigned int) n : (unsigned int) n; k > 0; k >>= 1) {
+    if (k & 1u) result *= base;
+    base *= base;
+  }
+  return (n < 0) ? 1.f / result : result;
+}
+
+// Jflr's recurrence as a cursor at one b: constructed at k = 0, step(k) advances from J_{k-1} to J_k (k = 1, 2, ...
+// in order), and value() is then the float Jflr(k, b) returns, so a caller that reads several J_j on the way to k pays
+// for one walk of k steps. Scaling by 2^S as described at Jflr. The caller's loop owns k: a member counter compiles
+// Jflr's loop (inlined into ~25 kernels) with a different induction variable than its former form.
+struct JflrRecurrence {
+  const float mhb; // -b/2
+  int S;
+  float J_scaled;  // J_k * 2^S
+  __device__ explicit JflrRecurrence(const float b) : mhb(-0.5f*b) {
+    int E;
+    const float m0 = exp_mantissa(mhb, &E);
+    S = max(0, -125 - E);             // J_0 = m0 * 2^(E+S) >= 0.550 * 2^-125 > FLT_MIN
+    J_scaled = ldexpf(m0, E + S);
+  }
+  __device__ void step(const int k) {
+    J_scaled *= mhb * __frcp_rn((float) k);
+    if (S > 0 && fabsf(J_scaled) > 0x1p64f) { J_scaled *= 0x1p-64f; S -= 64; } // J_true <= 1, so S > 64 here
+  }
+  __device__ float value() const { return ldexpf(J_scaled, -S); }
+};
+
+// J_l(b) = <J_0> Laguerre coefficient = (-b/2)^l exp(-b/2) / l!, in fp32 by the recurrence
+// J_k = J_{k-1} * (-b/2) / k from J_0 = exp(-b/2), exact in the sense of the plain recurrence for any l >= 0 and
+// 0 <= b <= 1.6e7 (the domain of exp_mantissa; physical b = kperp^2 rho^2 stays far below):
+// J is carried as J_true * 2^S with S = 0 while exp(-b/2) is a normal float (b <~ 173), so there it is the plain
+// recurrence bit for bit (|J_k| <= 1 cannot overflow; once |J_k| < FLT_MIN every later term is smaller, so a flush
+// to 0 is the correct FTZ result). For larger b, S lifts J_0 to a normal float and is paid back in steps of 2^64
+// (exact) as J grows, so J_0's underflow is not final; the scaled J stays below 2^64 * b/2 and cannot overflow.
+// Relative error <= 1.5e-6 for l <= 30 and <= 3e-6 for l <= 64 against a long-double reference (GX's former double
+// version: 0.5 ulp, and 0 for every l > 30). enforce_JL_0 is an optional argument, false by default.
 __device__ float Jflr(const int l, const float b, bool enforce_JL_0) {
-  if (l>30) return 0.; // protect against underflow for single precision evaluation
-  else if (l<0) return 0.;
-  else if (l>=nl && enforce_JL_0) return 0;
+  if (l<0) return 0.f;
+  else if (l>=nl && enforce_JL_0) return 0.f;
   else {
-    // Assumes <J_0> = exp(-b/2)
-    // compute in double precision
-    double tmp = pow(-0.5*b, 1.0*l)*inv_factorial(l);
-    double res = tmp*exp(-0.5*b);
-    
-    return (float) res;
+    JflrRecurrence r(b);
+    for (int k = 1; k <= l; k++) r.step(k);
+    return r.value();
   }
 }
 
 __device__ float JflrA(const int l, const float b)
 {
-  return l*Jflr(l-1, b) + 2*l*Jflr(l, b) + (l+1)*Jflr(l+1, b);
+  return JFLR_A(l, Jflr(l-1, b), Jflr(l, b), Jflr(l+1, b));
 }
 
 __device__ float JflrB(const int l, const float b, bool enforce_JL_0) {
   if (l>=nl && enforce_JL_0) return 0;
-  else return Jflr(l, b) + Jflr(l-1, b);
+  else return JFLR_B(Jflr(l, b), Jflr(l-1, b));
 }
 
 __device__ float Jfac(const int l, const float b)
 {
-  return 1.5*Jflr(l, b) + JflrA(l, b);
+  return 1.5f*Jflr(l, b) + JflrA(l, b);
+}
+
+__device__ JflrWindow jflr_window(const int l, const float b)
+{
+  JflrWindow w = {l, 0.f, 0.f, 0.f, 0.f};
+  JflrRecurrence r(b);
+  for (int k = 0; ; r.step(++k)) {
+    if (k >= l-2) { w.Jm2 = w.Jm1; w.Jm1 = w.J; w.J = w.Jp1; w.Jp1 = r.value(); }
+    if (k == l+1) return w;
+  }
+}
+
+// Calls f(w) for l = 0 .. n-1 in that order, where w holds jflr_window(l, b)'s values, from one walk of
+// JflrRecurrence (n steps, where n jflr_window calls walk n(n+1)/2), for a kernel that sums over l at one point.
+// Separate from for_each_jflr_g (the field-solve moments, KER-12): that walk passes J_l only, with g's load issued
+// before each step, and its kernels' SASS is verified as it is; this one runs a step ahead for J_{l+1}.
+template <typename F>
+static __device__ __forceinline__ void for_each_jflr_window(const float b, const int n, F f)
+{
+  JflrRecurrence r(b);
+  float Jm2 = 0.f, Jm1 = 0.f, J = r.value();
+  for (int l = 0; l < n; l++) {
+    r.step(l + 1);
+    const float Jp1 = r.value();
+    f(JflrWindow{l, Jm2, Jm1, J, Jp1});
+    Jm2 = Jm1; Jm1 = J; J = Jp1;
+  }
+}
+
+// H of one (ky, kx, z, l, m) point: g + zt J_l phi + JB_l B_par at m = 0, g - zt vt J_l A_par at m = 1, g otherwise
+// (b = rho2 kperp2 of the point, idxyz its index in the fields, m the global Hermite moment): the one definition of
+// H's field parts for the k_z operator's kernels (h_gather_linked, scatter_damp_linked) and the end damping of
+// chain_grid_tail. m = 0 reads J_l and J_{l-1} from one walk (jflr_window); the expressions are those of the former
+// Jflr and JflrB calls, and the values are the same floats.
+__device__ __forceinline__ cuComplex h_moment(cuComplex g, int m, int l, float b, unsigned int idxyz,
+                                              const cuComplex* phi, const cuComplex* apar, const cuComplex* bpar,
+                                              float zt, float vt)
+{
+  if (m == 0) {
+    const JflrWindow Jw = jflr_window(l, b);
+    g = g + zt*Jw.J*phi[idxyz] + Jw.JB()*bpar[idxyz];
+  }
+  if (m == 1) g = g - zt*vt*Jflr(l, b)*apar[idxyz];
+  return g;
 }
 
 __host__ __device__ float g0(float b) {
@@ -188,6 +316,24 @@ __host__ __device__ float g0(float b) {
   return invsqrt * t1;
 }
 
+
+// 1 - Gamma_0(b) = 1 - I0(b) exp(-b) without the cancellation of 1 - g0(b) at small b (finding K14; the analogue of
+// 14d's polarization): for b < 15 it is (1 - e^-b) - e^-b (I0(b) - 1), with -expm1f and the I0 series without its
+// k = 0 term, so both parts keep full relative precision as b -> 0; for b >= 15, g0(b) < 0.11 and 1 - g0(b) is exact
+// enough. The series repeats g0's on purpose: summing it from 0 instead of 1 is what removes the cancellation.
+__host__ __device__ float one_minus_g0(float b) {
+  if (b < 15.0f) {
+    const float xsq = 0.25f * b * b;       // (b/2)^2
+    float t = xsq;                         // k = 1 term of I0(b) - 1 = sum_{k>=1} (b/2)^(2k) / (k!)^2
+    float tail = t;
+    for (float k = 2.0f; fabsf(t) > 1e-7f * tail; k += 1.0f) {
+      t *= xsq / (k * k);
+      tail += t;
+    }
+    return -expm1f(-b) - expf(-b) * tail;
+  }
+  return 1.0f - g0(b);
+}
 
 __host__ __device__ float g1(float b) {
 
@@ -384,11 +530,11 @@ __global__ void phiSolve_krehm (cuComplex *phi, cuComplex *G0, float* kx, float*
     
   if ( unmasked(idx, idy) && idz < nz ) { 
     unsigned int idxyz = get_idxyz(idx, idy, idz);
+    const float kx_val = kx[compact_kx_to_fft_kx(idx, nx, nakx)];
+    float kperp2 = kx_val*kx_val + ky[idy]*ky[idy];
 
-    float kperp2 = kx[idx]*kx[idx] + ky[idy]*ky[idy];
-    float gam0 = g0(kperp2*rho_i*rho_i/2.);
-
-    phi[idxyz] = G0[idxyz]*rho_i*rho_i/2./(gam0 - 1.);
+    // Gamma_0 - 1 = -(1 - Gamma_0) without the cancellation of g0(b) - 1 at small b (bitwise as before for b >= 15)
+    phi[idxyz] = G0[idxyz]*rho_i*rho_i/2.f/(-one_minus_g0(kperp2*rho_i*rho_i/2.f));
   }
 }
 
@@ -398,10 +544,10 @@ __global__ void aparSolve_krehm (cuComplex *apar, cuComplex *G1, float* kx, floa
     
   if ( unmasked(idx, idy) && idz < nz ) { 
     unsigned int idxyz = get_idxyz(idx, idy, idz);
+    const float kx_val = kx[compact_kx_to_fft_kx(idx, nx, nakx)];
+    float kperp2 = kx_val*kx_val + ky[idy]*ky[idy];
 
-    float kperp2 = kx[idx]*kx[idx] + ky[idy]*ky[idy];
-
-    apar[idxyz] = -G1[idxyz]*rho_s*d_e/(1. + d_e*d_e*kperp2);
+    apar[idxyz] = -G1[idxyz]*rho_s*d_e/(1.f + d_e*d_e*kperp2);
   }
 }
 
@@ -411,9 +557,9 @@ __global__ void equilibrium_current_krehm (cuComplex *G1, float* kx, float* ky, 
   
   if ( unmasked(idx, idy) && idz < nz ) { 
     unsigned int idxyz = get_idxyz(idx, idy, idz);
-
-    float kperp2 = kx[idx]*kx[idx] + ky[idy]*ky[idy];
-    G1[idxyz] = G1[idxyz] - (1. + d_e*d_e*kperp2)*apar_ext[idxyz]/(rho_s*d_e);
+    const float kx_val = kx[compact_kx_to_fft_kx(idx, nx, nakx)];
+    float kperp2 = kx_val*kx_val + ky[idy]*ky[idy];
+    G1[idxyz] = G1[idxyz] - (1.f + d_e*d_e*kperp2)*apar_ext[idxyz]/(rho_s*d_e);
   }
 }
 
@@ -423,35 +569,29 @@ __global__ void abs(float *f, int N)
   if (i < N) f[i] = fabsf(f[i]);
 }
 
-__global__ void add_section(cuComplex *res, const cuComplex *tmp, int ntot)
-{
-  unsigned int i = get_id1();
-  if (i < ntot) res[i] = res[i] + tmp[i];
-}
-
 __global__ void add_scaled_singlemom_kernel(float* res,
-					    double c1, const float* m1,
-					    double c2, const float* m2)
+					    float c1, const float* m1,
+					    float c2, const float* m2)
 {
   unsigned int idxyz = get_id1();
   if (idxyz < nx*ny*nz) res[idxyz] = c1*m1[idxyz] + c2*m2[idxyz];
 }
 
 __global__ void add_scaled_singlemom_kernel(cuComplex* res,
-					    double c1, const cuComplex* m1,
-					    double c2, const cuComplex* m2)
+					    float c1, const cuComplex* m1,
+					    float c2, const cuComplex* m2)
 {
   unsigned int idxyz = get_id1();
-  if (idxyz < nx*nyc*nz) res[idxyz] = c1*m1[idxyz] + c2*m2[idxyz];
+  if (idxyz < nakx*naky*nz) res[idxyz] = c1*m1[idxyz] + c2*m2[idxyz];
 }
 
 __global__ void add_scaled_singlemom_kernel(cuComplex* res,
-					    double c1, const cuComplex* m1,
-					    double c2, const cuComplex* m2,
-					    double c3, const cuComplex* m3)
+					    float c1, const cuComplex* m1,
+					    float c2, const cuComplex* m2,
+					    float c3, const cuComplex* m3)
 {
   unsigned int idxyz = get_id1();
-  if (idxyz < nx*nyc*nz) res[idxyz] = c1*m1[idxyz] + c2*m2[idxyz] + c3*m3[idxyz];
+  if (idxyz < nakx*naky*nz) res[idxyz] = c1*m1[idxyz] + c2*m2[idxyz] + c3*m3[idxyz];
 }
 
 __global__ void add_scaled_singlemom_kernel(cuComplex* res,
@@ -459,71 +599,223 @@ __global__ void add_scaled_singlemom_kernel(cuComplex* res,
 					    cuComplex c2, const cuComplex* m2)
 {
   unsigned int idxyz = get_id1();
-  if (idxyz < nx*nyc*nz) res[idxyz] = c1*m1[idxyz] + c2*m2[idxyz];
+  if (idxyz < nakx*naky*nz) res[idxyz] = c1*m1[idxyz] + c2*m2[idxyz];
 }
 
-__global__ void add_scaled_kernel(cuComplex* res,
-				  double c1, const cuComplex* m1,
-				  double c2, const cuComplex* m2)
+// The interior state element (MomentsG::G()) of this thread of a MomentsG dG_all launch, add_scaled_kernel's index
+__device__ __forceinline__ bool state_element(unsigned int& ig)
 {
-  unsigned int idxy = get_id1(); 
-  unsigned int idz  = get_id2();
-  unsigned int idlm = get_id3();
+  const unsigned int idxy = get_id1();
+  const unsigned int idz  = get_id2();
+  const unsigned int idlm = get_id3();
+  ig = idxy + nakx*naky*(idz + nz*idlm);
+  return idxy < nakx*naky && idz < nz && idlm < nl*nm;
+}
 
-  if (idxy < nx*nyc && idz < nz && idlm < nl*nm) {
-    
-    unsigned int ig = idxy + nx*nyc*(idz + nz*idlm);
-    
-    res[ig] = c1 * m1[ig] + c2 * m2[ig];
+// res = s.c1*m1 + s.c2*m2 (rk_arith::ax2: fma(c1, m1, c2*m2), the contraction nvcc chose for the operator form). The
+// by-value kernel and the pointer form (coefficients in device memory, StepDt) share the bodies of this section.
+__device__ __forceinline__ void add_scaled2(cuComplex* res, rk_arith::Scaled2 s, const cuComplex* m1,
+                                            const cuComplex* m2)
+{
+  unsigned int ig;
+  if (state_element(ig)) {
+    const cuComplex a = m1[ig], b = m2[ig];
+    res[ig] = make_cuComplex(rk_arith::ax2(s, a.x, b.x), rk_arith::ax2(s, a.y, b.y));
   }
 }
 
 __global__ void add_scaled_kernel(cuComplex* res,
-				  double c1, const cuComplex* m1,
-				  double c2, const cuComplex* m2,
-				  double c3, const cuComplex* m3)
+				  float c1, const cuComplex* m1,
+				  float c2, const cuComplex* m2)
 {
-  unsigned int idxy = get_id1(); 
-  unsigned int idz  = get_id2();
-  unsigned int idlm = get_id3(); 
-  if (idxy < nx*nyc && idz < nz && idlm < nl*nm) {
-    
-    unsigned int ig = idxy + nx*nyc*(idz + nz*idlm);
-    
-    res[ig] = c1 * m1[ig] + c2 * m2[ig] + c3 * m3[ig];
+  add_scaled2(res, rk_arith::Scaled2{c1, c2}, m1, m2);
+}
+
+__global__ void add_scaled_kernel(cuComplex* res, const rk_arith::Scaled2* c, const cuComplex* m1, const cuComplex* m2)
+{
+  add_scaled2(res, *c, m1, m2);
+}
+
+// res = s.c1*m1 + s.c2*m2 + c3*m3 (rk_arith::ax3)
+__device__ __forceinline__ void add_scaled3(cuComplex* res, rk_arith::Scaled2 s, float c3, const cuComplex* m1,
+                                            const cuComplex* m2, const cuComplex* m3)
+{
+  unsigned int ig;
+  if (state_element(ig)) {
+    const cuComplex a = m1[ig], b = m2[ig], c = m3[ig];
+    res[ig] = make_cuComplex(rk_arith::ax3(s, a.x, b.x, c3, c.x), rk_arith::ax3(s, a.y, b.y, c3, c.y));
+  }
+}
+
+__global__ void add_scaled_kernel(cuComplex* res,
+				  float c1, const cuComplex* m1,
+				  float c2, const cuComplex* m2,
+				  float c3, const cuComplex* m3)
+{
+  add_scaled3(res, rk_arith::Scaled2{c1, c2}, c3, m1, m2, m3);
+}
+
+__global__ void add_scaled_kernel(cuComplex* res, const rk_arith::Scaled3* c, const cuComplex* m1, const cuComplex* m2,
+                                  const cuComplex* m3)
+{
+  const rk_arith::Scaled3 v = *c;
+  add_scaled3(res, rk_arith::Scaled2{v.c1, v.c2}, v.c3, m1, m2, m3);
+}
+
+// ---- RK stage ends (device_funcs.h; the recipes are rk_stage_arith.h's)
+
+// The stage state X of a stage end: with COPY the base's copy add.c1*G + add.c2*(+0) of gv (the G element), otherwise
+// gnew's element ig, read before the kernel overwrites it
+template <bool COPY>
+__device__ __forceinline__ cuComplex stage_x(const cuComplex* gnew, unsigned int ig, cuComplex gv,
+                                             rk_arith::Scaled2 add)
+{
+  return COPY ? make_cuComplex(rk_arith::copy_through_zero(add, gv.x), rk_arith::copy_through_zero(add, gv.y))
+              : gnew[ig];
+}
+
+template <bool COPY>
+__device__ __forceinline__ void stage_rebuild(cuComplex* gnew, const cuComplex* g, const cuComplex* l, cuComplex* r,
+                                              rk_arith::Scaled2 add, rk_arith::Scaled2 rebuild)
+{
+  unsigned int ig;
+  if (state_element(ig)) {
+    const cuComplex gv = g[ig], lv = l[ig];
+    const cuComplex x = stage_x<COPY>(gnew, ig, gv, add);
+    const rk_arith::StageRebuild re = rk_arith::stage_rebuild(add, x.x, lv.x, rebuild, gv.x);
+    const rk_arith::StageRebuild im = rk_arith::stage_rebuild(add, x.y, lv.y, rebuild, gv.y);
+    gnew[ig] = make_cuComplex(re.q, im.q);
+    r[ig] = make_cuComplex(re.r, im.r);
+  }
+}
+
+template <bool COPY>
+__global__ void stage_rebuild_kernel(cuComplex* gnew, const cuComplex* g, const cuComplex* l, cuComplex* r,
+                                     rk_arith::Scaled2 add, rk_arith::Scaled2 rebuild)
+{
+  stage_rebuild<COPY>(gnew, g, l, r, add, rebuild);
+}
+template __global__ void stage_rebuild_kernel<false>(cuComplex*, const cuComplex*, const cuComplex*, cuComplex*,
+                                                     rk_arith::Scaled2, rk_arith::Scaled2);
+template __global__ void stage_rebuild_kernel<true>(cuComplex*, const cuComplex*, const cuComplex*, cuComplex*,
+                                                    rk_arith::Scaled2, rk_arith::Scaled2);
+
+template <bool COPY>
+__global__ void stage_rebuild_kernel(cuComplex* gnew, const cuComplex* g, const cuComplex* l, cuComplex* r,
+                                     const rk_arith::Scaled2* add, const rk_arith::Scaled2* rebuild)
+{
+  stage_rebuild<COPY>(gnew, g, l, r, *add, *rebuild);
+}
+template __global__ void stage_rebuild_kernel<false>(cuComplex*, const cuComplex*, const cuComplex*, cuComplex*,
+                                                     const rk_arith::Scaled2*, const rk_arith::Scaled2*);
+template __global__ void stage_rebuild_kernel<true>(cuComplex*, const cuComplex*, const cuComplex*, cuComplex*,
+                                                    const rk_arith::Scaled2*, const rk_arith::Scaled2*);
+
+template <bool COPY>
+__device__ __forceinline__ void stage_rebuild_acc(cuComplex* gnew, const cuComplex* g, const cuComplex* l,
+                                                  cuComplex* a, rk_arith::Scaled2 add, rk_arith::Scaled2 rebuild,
+                                                  rk_arith::Scaled2 acc)
+{
+  unsigned int ig;
+  if (state_element(ig)) {
+    const cuComplex gv = g[ig], lv = l[ig], av = a[ig];
+    const cuComplex x = stage_x<COPY>(gnew, ig, gv, add);
+    const rk_arith::StageRebuild re = rk_arith::stage_rebuild_acc(add, x.x, lv.x, rebuild, gv.x, acc, av.x);
+    const rk_arith::StageRebuild im = rk_arith::stage_rebuild_acc(add, x.y, lv.y, rebuild, gv.y, acc, av.y);
+    gnew[ig] = make_cuComplex(re.q, im.q);
+    a[ig] = make_cuComplex(re.r, im.r);
+  }
+}
+
+template <bool COPY>
+__global__ void stage_rebuild_acc_kernel(cuComplex* gnew, const cuComplex* g, const cuComplex* l, cuComplex* a,
+                                         rk_arith::Scaled2 add, rk_arith::Scaled2 rebuild, rk_arith::Scaled2 acc)
+{
+  stage_rebuild_acc<COPY>(gnew, g, l, a, add, rebuild, acc);
+}
+template __global__ void stage_rebuild_acc_kernel<false>(cuComplex*, const cuComplex*, const cuComplex*, cuComplex*,
+                                                         rk_arith::Scaled2, rk_arith::Scaled2, rk_arith::Scaled2);
+template __global__ void stage_rebuild_acc_kernel<true>(cuComplex*, const cuComplex*, const cuComplex*, cuComplex*,
+                                                        rk_arith::Scaled2, rk_arith::Scaled2, rk_arith::Scaled2);
+
+template <bool COPY>
+__global__ void stage_rebuild_acc_kernel(cuComplex* gnew, const cuComplex* g, const cuComplex* l, cuComplex* a,
+                                         const rk_arith::Scaled2* add, const rk_arith::Scaled2* rebuild,
+                                         const rk_arith::Scaled2* acc)
+{
+  stage_rebuild_acc<COPY>(gnew, g, l, a, *add, *rebuild, *acc);
+}
+template __global__ void stage_rebuild_acc_kernel<false>(cuComplex*, const cuComplex*, const cuComplex*, cuComplex*,
+                                                         const rk_arith::Scaled2*, const rk_arith::Scaled2*,
+                                                         const rk_arith::Scaled2*);
+template __global__ void stage_rebuild_acc_kernel<true>(cuComplex*, const cuComplex*, const cuComplex*, cuComplex*,
+                                                        const rk_arith::Scaled2*, const rk_arith::Scaled2*,
+                                                        const rk_arith::Scaled2*);
+
+__device__ __forceinline__ void stage_final(cuComplex* out, const cuComplex* x, const cuComplex* l, const cuComplex* d,
+                                            rk_arith::Scaled2 add, rk_arith::Scaled2 fin)
+{
+  unsigned int ig;
+  if (state_element(ig)) {
+    const cuComplex xv = x[ig], lv = l[ig], dv = d[ig];
+    out[ig] = make_cuComplex(rk_arith::stage_final(add, xv.x, lv.x, fin, dv.x),
+                             rk_arith::stage_final(add, xv.y, lv.y, fin, dv.y));
+  }
+}
+
+__global__ void stage_final_kernel(cuComplex* out, const cuComplex* x, const cuComplex* l, const cuComplex* d,
+                                   rk_arith::Scaled2 add, rk_arith::Scaled2 fin)
+{
+  stage_final(out, x, l, d, add, fin);
+}
+
+__global__ void stage_final_kernel(cuComplex* out, const cuComplex* x, const cuComplex* l, const cuComplex* d,
+                                   const rk_arith::Scaled2* add, const rk_arith::Scaled2* fin)
+{
+  stage_final(out, x, l, d, *add, *fin);
+}
+
+__global__ void final_through_zero_kernel(cuComplex* g, const cuComplex* grhs, const cuComplex* l,
+                                          rk_arith::Scaled2 sum, float c3, rk_arith::Scaled2 add)
+{
+  unsigned int ig;
+  if (state_element(ig)) {
+    const cuComplex gv = g[ig], hv = grhs[ig], lv = l[ig];
+    g[ig] = make_cuComplex(rk_arith::final_through_zero(sum, gv.x, hv.x, c3, add, lv.x),
+                           rk_arith::final_through_zero(sum, gv.y, hv.y, c3, add, lv.y));
   }
 }
 
 __global__ void add_scaled_kernel(cuComplex* res, 
-				  double c1, const cuComplex* m1,
-				  double c2, const cuComplex* m2, 
-				  double c3, const cuComplex* m3,
-				  double c4, const cuComplex* m4)
+				  float c1, const cuComplex* m1,
+				  float c2, const cuComplex* m2,
+				  float c3, const cuComplex* m3,
+				  float c4, const cuComplex* m4)
 {
   unsigned int idxy = get_id1(); 
   unsigned int idz  = get_id2();
   unsigned int idlm = get_id3(); 
-  if (idxy < nx*nyc && idz < nz && idlm < nl*nm) {
+  if (idxy < nakx*naky && idz < nz && idlm < nl*nm) {
     
-    unsigned int ig = idxy + nx*nyc*(idz + nz*idlm);
+    unsigned int ig = idxy + nakx*naky*(idz + nz*idlm);
     
     res[ig] = c1 * m1[ig] + c2 * m2[ig] + c3 * m3[ig] + c4 * m4[ig];
   }
 }
 
 __global__ void add_scaled_kernel(cuComplex* res, 
-				  double c1, const cuComplex* m1,
-				  double c2, const cuComplex* m2, 
-				  double c3, const cuComplex* m3,
-				  double c4, const cuComplex* m4,
-				  double c5, const cuComplex* m5)
+				  float c1, const cuComplex* m1,
+				  float c2, const cuComplex* m2,
+				  float c3, const cuComplex* m3,
+				  float c4, const cuComplex* m4,
+				  float c5, const cuComplex* m5)
 {
   unsigned int idxy = get_id1(); 
   unsigned int idz  = get_id2();
   unsigned int idlm = get_id3(); 
-  if (idxy < nx*nyc && idz < nz && idlm < nl*nm) {
+  if (idxy < nakx*naky && idz < nz && idlm < nl*nm) {
     
-    unsigned int ig = idxy + nx*nyc*(idz + nz*idlm);
+    unsigned int ig = idxy + nakx*naky*(idz + nz*idlm);
 	
     res[ig] = c1 * m1[ig] + c2 * m2[ig] + c3 * m3[ig] + c4 * m4[ig] + c5 * m5[ig];
   }
@@ -547,13 +839,13 @@ __global__ void setval(cuComplex* f, cuComplex val, int N)
   if (n<N) f[n] = val;
 }
 
-__global__ void scale_kernel(cuComplex* res, double scalar)
+__global__ void scale_kernel(cuComplex* res, float scalar)
 {
   unsigned int idxy = get_id1(); 
   unsigned int idz  = get_id2();
   unsigned int idlm = get_id3(); 
-  if (idxy < nx*nyc && idz < nz && idlm < nl*nm) {
-    unsigned int ig = idxy + nx*nyc*(idz + nz*idlm);
+  if (idxy < nakx*naky && idz < nz && idlm < nl*nm) {
+    unsigned int ig = idxy + nakx*naky*(idz + nz*idlm);
     
     res[ig] = scalar*res[ig];
   }
@@ -564,8 +856,8 @@ __global__ void scale_kernel(cuComplex* res, const cuComplex scalar)
   unsigned int idxy = get_id1(); 
   unsigned int idz  = get_id2();
   unsigned int idlm = get_id3(); 
-  if (idxy < nx*nyc && idz < nz && idlm < nl*nm) {
-    unsigned int ig = idxy + nx*nyc*(idz + nz*idlm);
+  if (idxy < nakx*naky && idz < nz && idlm < nl*nm) {
+    unsigned int ig = idxy + nakx*naky*(idz + nz*idlm);
     
     res[ig] = scalar*res[ig];
   }
@@ -574,13 +866,13 @@ __global__ void scale_kernel(cuComplex* res, const cuComplex scalar)
 __global__ void scale_singlemom_kernel(cuComplex* res, cuComplex* mom, cuComplex scalar)
 {
   unsigned int idxyz = get_id1();
-  if (idxyz < nx*nyc*nz) res[idxyz] = scalar*mom[idxyz];
+  if (idxyz < nakx*naky*nz) res[idxyz] = scalar*mom[idxyz];
 }
 
 __global__ void scale_singlemom_kernel(cuComplex* res, cuComplex* mom, float scalar)
 {
   unsigned int idxyz = get_id1();
-  if (idxyz < nx*nyc*nz) res[idxyz] = scalar*mom[idxyz];
+  if (idxyz < nakx*naky*nz) res[idxyz] = scalar*mom[idxyz];
 }
 
 __global__ void reality_kernel(cuComplex* g, int N) 
@@ -589,14 +881,14 @@ __global__ void reality_kernel(cuComplex* g, int N)
   unsigned int idz = get_id2();
   unsigned int idlms = get_id3();
   
-  if (idx < (nx-1)/3+1 && idz < nz && idlms < N) {
+  if (idx <= static_cast<unsigned int>(nakx / 2) && idz < nz && idlms < N) {
 
-    unsigned int ig  = nyc*(   idx + nx*(idz + nz*idlms));
-    unsigned int ig2 = nyc*(nx-idx + nx*(idz + nz*idlms));
+    unsigned int ig  = naky*(   idx + nakx*(idz + nz*idlms));
+    unsigned int ig2 = naky*((nakx - idx) + nakx*(idz + nz*idlms));
 
     if (idx==0) {
-      g[ig].x = 0.;
-      g[ig].y = 0.;
+      g[ig].x = 0.f;
+      g[ig].y = 0.f;
     } else {
       g[ig2].x =  g[ig].x;
       g[ig2].y = -g[ig].y;
@@ -605,29 +897,11 @@ __global__ void reality_kernel(cuComplex* g, int N)
 }
 
 __device__ bool unmasked(int idx, int idy) {
-  int ikx = get_ikx(idx);
-  if ( !(idx==0 && idy==0)
-       && idy <  (ny-1)/3 + 1
-       && idx <   nx                 // both indices must be in range 
-       && ikx <  (nx-1)/3 + 1
-       && ikx > -(nx-1)/3 - 1)
-    return true;
-  else
-    return false;
+  return idx >= 0 && idx < nakx && idy >= 0 && idy < naky && !(idx == 0 && idy == 0);
 }
 
 __device__ bool masked(int idx, int idy) {
-  int ikx = get_ikx(idx);
-  if ( (idx < nx)
-       && (idy < ny)
-       && ( (idx==0 && idy==0)
-	    || idy > (ny-1)/3
-	    || ikx > (nx-1)/3
-	    || ikx < -(nx-1)/3 )
-       )
-    return true;
-  else
-    return false;
+  return idx >= 0 && idx < nakx && idy >= 0 && idy < naky && (idx == 0 && idy == 0);
 }
 
 __global__ void maskG(cuComplex* g)
@@ -636,15 +910,24 @@ __global__ void maskG(cuComplex* g)
   unsigned int idz  = get_id2();
   unsigned int idlm = get_id3();
 
-  if (idxy < nx*nyc) {
-    unsigned int idy = idxy % nyc;
-    unsigned int idx = idxy / nyc;
+  if (idxy < nakx*naky) {
+    unsigned int idy = idxy % naky;
+    unsigned int idx = idxy / naky;
     if (masked(idx, idy) && idz < nz && idlm < nl*nm) {
-      
-      unsigned int globalIdx = idxy + nyc*nx*(idz + nz*idlm);
-      g[globalIdx] = make_cuComplex(0., 0.);
+      unsigned int globalIdx = idxy + naky*nakx*(idz + nz*idlm);
+      g[globalIdx] = make_cuComplex(0.f, 0.f);
     }  
   }  
+}
+
+// Sets *flag when a real or imaginary part of f[0, n) is NaN or Inf. Tests the exponent bits, so no fast-math
+// setting can fold the check away.
+__global__ void flag_nonfinite(const cuComplex* __restrict__ f, size_t n, unsigned int* flag)
+{
+  for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) blockDim.x * gridDim.x) {
+    const unsigned int re = __float_as_uint(f[i].x), im = __float_as_uint(f[i].y);
+    if ((re & 0x7f800000u) == 0x7f800000u || (im & 0x7f800000u) == 0x7f800000u) atomicOr(flag, 1u);
+  }
 }
 
 __global__ void calc_bgrad(float* bgrad, const float* bgrad_temp, const float* bmag, float scale)
@@ -660,22 +943,22 @@ __global__ void init_ftwist(float* ftwist, const float* gds21, const float* gds2
     ftwist[idz] = shat * gds21[idz] / gds22[idz]; //this can be changed depending on how you want to account for twist
   }
 }
-__global__ void init_m0(int* m0, const float x0, const float* ky, const float* ftwist, float shat, const float kxfac)
+// m0(ky, z): the kx-slot label of NTFT point (ky, z), the nearest slot to the twist, -round(x0 ky f(z + delta dz)) with
+// f = ftwist = shat*gds21/gds22 interpolated towards the next point along the tube. Past the last grid point the next
+// point is the tube's right end, f_right_end = shat*gds21/gds22 there; Ball 2020 (B.10) continued f with the global
+// shear, f[0] - 2*pi*zp*kxfac*shat, which equals the right end only for up-down symmetric tubes with kxfac = 1. The
+// last term makes m0 = 0 at mid-tube. The linkage itself holds for any integer labels (chains shift by jtwist*ky at
+// the tube ends); the nearest slot keeps |deltaKx| <= dkx/2 up to the delta offset.
+__global__ void init_m0(int* m0, const float x0, const float* ky, const float* ftwist, const float f_right_end)
 {
   unsigned int idy = get_id1();
   unsigned int idz = get_id2();
   float delta = 0.01313; //arbitrary constant to make sure it never has to round(0.5)
-  if (idy < nyc && idz < nz) { 
-    unsigned int idyz = idy + nyc*idz; 
-    
-    // 2*pi*zp terms use global shear to extrapolate to z + delta_z at edge of domain, see (B.10) in Ball 2020
-    // floor and mod functions act as essentially an if statement for exrapolation conditions
-    // the last term makes sure that m0(ky, z=0) is 0, essentially a correction to the delta correction in the case of large ky
-    
-   m0[idyz] = -round(x0 * ky[idy] * ( (1 - delta) * (ftwist[idz%nz] - 2 * M_PI * zp* kxfac * shat * floorf(idz/(1.0*nz))) + delta * (ftwist[(idz+1)%nz] - 2 * M_PI * zp * kxfac * shat * floorf((idz+1)/(1.0*nz))))) + round(x0 * ky[idy] * ( (1 - delta) * ftwist[(nz/2)] + delta * ftwist[nz/2+1]));
-  
+  if (idy < nyc && idz < nz) {
+    unsigned int idyz = idy + nyc*idz;
+    double f_next = idz + 1 < nz ? (double) ftwist[idz+1] : (double) f_right_end;
+    m0[idyz] = -round(x0 * ky[idy] * ( (1 - delta) * (double) ftwist[idz] + delta * f_next )) + round(x0 * ky[idy] * ( (1 - delta) * ftwist[(nz/2)] + delta * ftwist[nz/2+1]));
   }
-  		
 }
 __global__ void init_deltaKx(float* deltaKx, const int* m0, const float x0, const float* ky, const float* ftwist)
 {
@@ -686,16 +969,36 @@ __global__ void init_deltaKx(float* deltaKx, const int* m0, const float x0, cons
     deltaKx[idyz] = ky[idy] * ftwist[idz] + m0[idyz] / x0;
   }
 }
+// k_perp^2 / B^2 of mode (ky, kx) from the field-line metric: (ky^2 gds2 + 2 ky kx gds21 + kx^2 gds22) / B^2.
+// kx is the radial wavenumber in the theta_0 convention, i.e. already divided by shat when shat != 0.
+static __device__ __forceinline__ float kperp2_metric(const float ky, const float kx, const float gds2,
+                                                      const float gds21, const float gds22, const float bmagInv)
+{
+  return ( ky * ( ky * gds2 + 2.f * kx * gds21 ) + kx * kx * gds22 ) * ( bmagInv * bmagInv );
+}
+
+// Non-twisting flux tube: k_perp^2 / B^2 with the twist ftwist taken out of the y-part and kx = kx + deltaKx.
+static __device__ __forceinline__ float kperp2_metric_ntft(const float ky, const float kx, const float ftwist,
+                                                           const float shatInv, const float gds2, const float gds21,
+                                                           const float gds22, const float bmagInv)
+{
+  const float shatInv2 = shatInv * shatInv;
+  return ( ky * ky * ( gds2 - 2.f * ftwist * gds21 * shatInv + ftwist * ftwist * gds22 * shatInv2 )
+           + kx * kx * gds22 * shatInv2 ) * ( bmagInv * bmagInv );
+}
+
 __global__ void init_kperp2_ntft(float* kperp2, const float* kx, const float* ky, const float* gds2, const float* gds21, const float* gds22, const float* ftwist, const float* bmagInv, float shat, const float* deltaKx)
 {
   unsigned int idy = get_id1();
   unsigned int idx = get_id2();
   unsigned int idz = get_id3();
-  float shatInv = 1./shat;
+  float shatInv = __frcp_rn(shat);
   if (unmasked(idx,idy) && idz<nz) {
-    unsigned int idxyz = idy + nyc*(idx + nx*idz);
+    unsigned int idxyz = get_idxyz(idx, idy, idz);
     unsigned int idyz = idy + nyc*idz;
-    kperp2[idxyz] = ( pow(ky[idy] , 2) * (gds2[idz] - 2 * ftwist[idz] * gds21[idz] * shatInv + pow(ftwist[idz], 2) * gds22[idz] * pow(shatInv, 2)) + pow(kx[idx] + deltaKx[idyz], 2) * gds22[idz] * pow(shatInv, 2) ) * pow(bmagInv[idz], 2);
+    const float kx_val = kx[compact_kx_to_fft_kx(idx, nx, nakx)];
+    kperp2[idxyz] = kperp2_metric_ntft(ky[idy], kx_val + deltaKx[idyz], ftwist[idz], shatInv,
+                                       gds2[idz], gds21[idz], gds22[idz], bmagInv[idz]);
   }
 }
 __global__ void init_omegad_ntft(float* omegad, float* cv_d, float* gb_d, const float* kx, const float* ky, const float* cv, const float* gb, const float* cv0, const float* gb0, float shat, const int* m0, const float x0)
@@ -704,12 +1007,13 @@ __global__ void init_omegad_ntft(float* omegad, float* cv_d, float* gb_d, const 
   unsigned int idx = get_id2();
   unsigned int idz = get_id3();
 
-  float shatInv = 1./shat;
+  float shatInv = __frcp_rn(shat);
   if (unmasked(idx, idy) && idz < nz) {
-    unsigned int idxyz = idy + nyc*(idx + nx*idz);
+    unsigned int idxyz = get_idxyz(idx, idy, idz);
     unsigned int idyz = idy + nyc*idz;
-    cv_d[idxyz] = ky[idy] * cv[idz] + shatInv * (kx[idx] + m0[idyz] / x0) * cv0[idz] ;     
-    gb_d[idxyz] = ky[idy] * gb[idz] + shatInv * (kx[idx] + m0[idyz] / x0) * gb0[idz] ;
+    const float kx_val = kx[compact_kx_to_fft_kx(idx, nx, nakx)];
+    cv_d[idxyz] = ky[idy] * cv[idz] + shatInv * (kx_val + m0[idyz] / x0) * cv0[idz] ;     
+    gb_d[idxyz] = ky[idy] * gb[idz] + shatInv * (kx_val + m0[idyz] / x0) * gb0[idz] ;
     omegad[idxyz] = cv_d[idxyz] + gb_d[idxyz];
   }
 }
@@ -728,49 +1032,6 @@ __global__ void init_iKx(cuComplex* iKx, const float* kx, const float* deltaKx)
   }
 }
 
-__global__ void update_geo(float* kxs,
-			   float* ky,
-			   float* cv_d,
-			   float* gb_d,
-			   float* kperp2,
-			   float* cv,
-			   float* cv0,
-			   float* gb,
-			   float* gb0,
-			   float* omegad, 
-			   float* gds2,
-			   float* gds21,
-			   float* gds22,
-			   float* bmagInv,
-			   float shat)
-{
-  idXYZ;
-  
-  if (idy>0 && unmasked(idx, idy) && idz < nz) { 
-    unsigned int idxyz = get_idxyz(idx, idy, idz);
-    unsigned int idxy  = idy + nyc*idx;
-
-    if (shat == 0.0) {
-      kperp2[idxyz] = ( ky[idy] * ( ky[idy] * gds2[idz] + 2. * kxs[idxy] * gds21[idz]) 
-			+ pow( kxs[idxy], 2) * gds22[idz] ) * pow( bmagInv[idz], 2);
-    
-      cv_d[idxyz] = ky[idy] * cv[idz] + kxs[idxy] * cv0[idz] ;     
-      gb_d[idxyz] = ky[idy] * gb[idz] + kxs[idxy] * gb0[idz] ;
-      omegad[idxyz] = cv_d[idxyz] + gb_d[idxyz];
-
-    } else {
-      float shatInv = 1./shat; 
-    
-      kperp2[idxyz] = ( ky[idy] * ( ky[idy] * gds2[idz] + 2. * kxs[idxy] * shatInv * gds21[idz])
-			+ pow( kxs[idxy] * shatInv, 2) * gds22[idz] ) * pow( bmagInv[idz], 2);
-      
-      cv_d[idxyz] = ky[idy] * cv[idz] + kxs[idxy] * shatInv * cv0[idz] ;     
-      gb_d[idxyz] = ky[idy] * gb[idz] + kxs[idxy] * shatInv * gb0[idz] ;
-      omegad[idxyz] = cv_d[idxyz] + gb_d[idxyz];
-    }
-  }
-}
-
 __global__ void init_phasefac_ntft(cuComplex* phasefac, const float* x, const float* deltaKx, bool sign)
 {
   unsigned int idy = get_id1();
@@ -784,7 +1045,7 @@ __global__ void init_phasefac_ntft(cuComplex* phasefac, const float* x, const fl
       float exp = x[idx] * deltaKx[idyz];
       sincosf(exp, &phasefac[idxyz].y, &phasefac[idxyz].x);
     } else {
-      float exp = -1.0 * x[idx] * deltaKx[idyz];
+      float exp = -x[idx] * deltaKx[idyz];
       sincosf(exp, &phasefac[idxyz].y, &phasefac[idxyz].x);
     }
   }
@@ -804,19 +1065,14 @@ __global__ void init_kperp2(float* kperp2,
   
   if (unmasked(idx, idy) && idz < nz) { 
     unsigned int idxyz = get_idxyz(idx, idy, idz);
+    const float kx_val = kx[compact_kx_to_fft_kx(idx, nx, nakx)];
 
-    if (shat == 0.0) {
-      kperp2[idxyz] = ( ky[idy] * ( ky[idy] * gds2[idz] 
-		      + 2. * kx[idx]       * gds21[idz] ) 
-		      + pow( kx[idx], 2)   * gds22[idz] )
-	              * pow( bmagInv[idz], 2);
+    if (shat == 0.0f) {
+      kperp2[idxyz] = kperp2_metric(ky[idy], kx_val, gds2[idz], gds21[idz], gds22[idz], bmagInv[idz]);
     } else {	      
-      float shatInv = 1./shat; 
+      float shatInv = __frcp_rn(shat);
 
-      kperp2[idxyz] = ( ky[idy] * ( ky[idy] * gds2[idz] 
-                      + 2. * kx[idx] * shatInv * gds21[idz] ) 
-                      + pow( kx[idx] * shatInv, 2) * gds22[idz] ) 
-                      * pow( bmagInv[idz], 2);
+      kperp2[idxyz] = kperp2_metric(ky[idy], kx_val * shatInv, gds2[idz], gds21[idz], gds22[idz], bmagInv[idz]);
     }
   }
 }
@@ -839,32 +1095,33 @@ __global__ void init_omegad(float* omegad,
 
   if ( unmasked(idx, idy) && idz < nz) {
     unsigned int idxyz = get_idxyz(idx, idy, idz);
+    const float kx_val = kx[compact_kx_to_fft_kx(idx, nx, nakx)];
 
-    if (shat == 0.0) {
+    if (shat == 0.0f) {
 
-      cv_d[idxyz] = ky[idy] * cv[idz] + kx[idx] * cv0[idz] ;     
-      gb_d[idxyz] = ky[idy] * gb[idz] + kx[idx] * gb0[idz] ;
+      cv_d[idxyz] = ky[idy] * cv[idz] + kx_val * cv0[idz] ;     
+      gb_d[idxyz] = ky[idy] * gb[idz] + kx_val * gb0[idz] ;
       omegad[idxyz] = cv_d[idxyz] + gb_d[idxyz];
     } else {
-      float shatInv = 1./shat; 
-      cv_d[idxyz] = ky[idy] * cv[idz] + kx[idx] * shatInv * cv0[idz] ;     
-      gb_d[idxyz] = ky[idy] * gb[idz] + kx[idx] * shatInv * gb0[idz] ;
+      float shatInv = __frcp_rn(shat);
+      cv_d[idxyz] = ky[idy] * cv[idz] + kx_val * shatInv * cv0[idz] ;     
+      gb_d[idxyz] = ky[idy] * gb[idz] + kx_val * shatInv * gb0[idz] ;
       omegad[idxyz] = cv_d[idxyz] + gb_d[idxyz];
     }
   }
 }
 
-# define H_(XYZ, L, M, S) (g[(int) (XYZ) + nx*nyc*nz*((L) + nl*((M) + nm*(S)))] + Jflr(L,b_s)*phi_)
-# define G_(XYZ, L, M, S)  g[(int) (XYZ) + nx*nyc*nz*((L) + nl*((M) + nm*(S)))]
+# define H_(XYZ, L, M, S) (g[(int) (XYZ) + nakx*naky*nz*((L) + nl*((M) + nm*(S)))] + Jflr(L,b_s)*phi_)
+# define G_(XYZ, L, M, S)  g[(int) (XYZ) + nakx*naky*nz*((L) + nl*((M) + nm*(S)))]
 // H = G, except for m = 0
 // C = C(H) but H and G are the same function for all m!=0. Our main array defines g so the correction to produce
 // H is only appropriate for m=0. In other words, the usage here is basically handling the delta_{m0} terms
 // in a clumsy way
-__global__ void growthRates(const cuComplex *phi, const cuComplex *phiOld, double dt, cuComplex *omega)
+__global__ void growthRates(const cuComplex *phi, const cuComplex *phiOld, const float inv_dt, cuComplex *omega)
 {
   unsigned int idxy = get_id1();
-  cuComplex i_dt = make_cuComplex(0., (float) 1./dt);
-  unsigned int J = nx*nyc;
+  cuComplex i_dt = make_cuComplex(0.f, inv_dt);
+  unsigned int J = nakx*naky;
 
   if (idxy < J) {
     int IG;
@@ -872,8 +1129,8 @@ __global__ void growthRates(const cuComplex *phi, const cuComplex *phiOld, doubl
     else IG = 0;
     int id = idxy + J*IG;
     
-    int idy = idxy % nyc;
-    int idx = idxy / nyc;
+    int idy = idxy % naky;
+    int idx = idxy / naky;
     
     if (unmasked(idx, idy)) {
       if (abs(phi[id].x)!=0 && abs(phi[id].y)!=0) {
@@ -884,9 +1141,12 @@ __global__ void growthRates(const cuComplex *phi, const cuComplex *phiOld, doubl
 	logr.y = (float) atan2(ratio.y,ratio.x);
 	omega[idxy] = logr*i_dt;
       } else {
-	omega[idxy].x = 0.;
-	omega[idxy].y = 0.;
+	omega[idxy].x = 0.f;
+	omega[idxy].y = 0.f;
       }
+    } else {
+      omega[idxy].x = 0.f;
+      omega[idxy].y = 0.f;
     }
   }
 }
@@ -899,12 +1159,12 @@ __global__ void __launch_bounds__(256) J0fToGrid(cuComplex* J0f,
 			  const float fac)
 {
   unsigned int idxyz = get_id1();
-  unsigned int idy = idxyz % nyc;
-  unsigned int idx = (idxyz / nyc) % nx;
+  unsigned int idy = idxyz % naky;
+  unsigned int idx = (idxyz / naky) % nakx;
   unsigned int idj = get_id2();
-  if (unmasked(idx, idy) && idxyz < nx*nyc*nz && idj < nj) {
-    unsigned int ig = idxyz + nx*nyc*nz*idj;
-    J0f[ig] = j0f(sqrtf(2. * muB[idj] * kperp2[idxyz]*rho2_s)) * f[idxyz] * fac;
+  if (unmasked(idx, idy) && idxyz < nakx*naky*nz && idj < nj) {
+    const size_t ig = idxyz + static_cast<size_t>(nakx)*naky*nz*idj;
+    J0f[ig] = j0f(sqrtf(2.f * muB[idj] * kperp2[idxyz]*rho2_s)) * f[idxyz] * fac;
   }
 }
 
@@ -919,34 +1179,76 @@ __global__ void __launch_bounds__(256) J0phiAndBparToGrid(cuComplex* J0phiB,
 				   const float fbpar)
 {
   unsigned int idxyz = get_id1();
-  unsigned int idy = idxyz % nyc;
-  unsigned int idx = (idxyz / nyc) % nx;
+  unsigned int idy = idxyz % naky;
+  unsigned int idx = (idxyz / naky) % nakx;
   unsigned int idj = get_id2();
-  if (unmasked(idx, idy) && idxyz < nx*nyc*nz && idj < nj) {
-    unsigned int ig = idxyz + nx*nyc*nz*idj;
-    float alpha = sqrtf(2. * muB[idj] * kperp2[idxyz]*rho2_s);
-    float j1_over_alpha = alpha < 1e-8 ? 0.5 : j1f(alpha)/alpha;
-    J0phiB[ig] = j0f(alpha) * phi[idxyz] * fphi + tz*2.*muB[idj]*j1_over_alpha * bpar[idxyz] * fbpar;
+  if (unmasked(idx, idy) && idxyz < nakx*naky*nz && idj < nj) {
+    const size_t ig = idxyz + static_cast<size_t>(nakx)*naky*nz*idj;
+    float alpha = sqrtf(2.f * muB[idj] * kperp2[idxyz]*rho2_s);
+    float j1_over_alpha = alpha < 1e-8f ? 0.5f : j1f(alpha)/alpha;
+    J0phiB[ig] = j0f(alpha) * phi[idxyz] * fphi + tz*2.f*muB[idj]*j1_over_alpha * bpar[idxyz] * fbpar;
   }
 }
 
-__global__ void iKxJ0ftoGrid(cuComplex * iKxf, const cuComplex* f, const cuComplex* iKx, bool exb_flag)
+// NTFT radial derivative in spectral space: res = iKx * f into padded FFT slabs from nslabs consecutive compact
+// (ky, kx, z) slabs of f, with iKx = i*(kx + deltaKx(ky, z)) (+ the ExB shift) and 0 outside active modes;
+// no normalisation (the 2-D C2R that follows is unnormalised, as for dxC2R).
+__global__ void iKx_mult_ntft(cuComplex* res, const cuComplex* f, const cuComplex* iKx, int nslabs)
+{
+  unsigned int idxyz = get_id1();
+  if (idxyz < static_cast<unsigned int>(nx * nyc * nz)) {
+    const int idy = idxyz % nyc;
+    const int idx = (idxyz / nyc) % nx;
+    const int idz = idxyz / (nyc * nx);
+    const bool active = fft_mode_is_active(idx, idy, nx, ny);
+    const int iakx = active ? fft_kx_to_compact_kx(idx, nx, nakx) : 0;
+    const cuComplex ikx = active ? iKx[idxyz] : make_cuComplex(0.f, 0.f);
+    for (unsigned int islab = blockIdx.y; islab < static_cast<unsigned int>(nslabs); islab += gridDim.y) {
+      const size_t pad_ig = idxyz + static_cast<size_t>(nx)*nyc*nz*islab;
+      if (active) {
+        const size_t compact_ig = compact_idx(idy, iakx, idz + static_cast<size_t>(nz)*islab, naky, nakx);
+        res[pad_ig] = ikx * f[compact_ig];
+      } else {
+        res[pad_ig] = make_cuComplex(0.f, 0.f);
+      }
+    }
+  }
+}
+
+// The iKx*toGrid kernels below multiply y-Fourier data by a phase factor per (x, ky[, z]) and, when normalise is set,
+// by 1/ny, the normalisation of the unnormalised y R2C/C2R pair in GradPerp::phase_mult, their only user. phase_mult
+// applies one or two phase factors between one R2C and one C2R, so it sets normalise on the first kernel only. They
+// are not derivatives.
+// When project is set (phase_mult sets it on the last kernel) the store also zeroes the imaginary part at ky = 0 and,
+// for even ny, ky = ny/2: the y C2R needs a Hermitian half-spectrum, and the phase factors make the ky = ny/2 entry
+// complex. cuFFT's C2R for ny 128 and 256 from 4096 rows (ny 1024 from 2048) leaks that imaginary part into ky = 0
+// (FS-50); the other plans tested drop it, and the projection gives every plan the dropping result.
+__device__ inline cuComplex y_pair_out(cuComplex p, bool normalise, bool project, unsigned int idy)
+{
+  cuComplex q = normalise ? p / ny : p;
+  if (project && (idy == 0 || (ny % 2 == 0 && idy == nyc - 1))) q.y = 0.f;
+  return q;
+}
+
+__global__ void iKxJ0ftoGrid(cuComplex * iKxf, const cuComplex* f, const cuComplex* iKx, bool exb_flag, bool normalise,
+                             bool project)
 {
   unsigned int idxyz = get_id1();
   unsigned int idj = get_id2();
   if (idxyz < nx*nyc*nz && idj < nj) {
     unsigned int idxy = idxyz % (nx * nyc);
-    unsigned int ig = idxyz + nx*nyc*nz*idj;
+    const size_t ig = idxyz + static_cast<size_t>(nx)*nyc*nz*idj;
     if (exb_flag) {
-      iKxf[ig] = f[ig] * iKx[idxy] / ny; // ny factor for fft normalization
+      iKxf[ig] = y_pair_out(f[ig] * iKx[idxy], normalise, project, idxyz % nyc);
     }
     else {
-      iKxf[ig] = f[ig] * iKx[idxyz] / ny; // ny factor for fft normalization
+      iKxf[ig] = y_pair_out(f[ig] * iKx[idxyz], normalise, project, idxyz % nyc);
     }
   }
 }
 
-__global__ void iKxgtoGrid(cuComplex * iKxg, const cuComplex* g, const cuComplex* iKx, bool exb_flag)
+__global__ void iKxgtoGrid(cuComplex * iKxg, const cuComplex* g, const cuComplex* iKx, bool exb_flag, bool normalise,
+                           bool project)
 {
   unsigned int idxyz = get_id1();
   unsigned int idl = get_id2();
@@ -954,44 +1256,46 @@ __global__ void iKxgtoGrid(cuComplex * iKxg, const cuComplex* g, const cuComplex
 
   if (idxyz < nx*nyc*nz && idl < nl && idm < nm) {
     unsigned int idxy = idxyz % (nx * nyc);
-    unsigned int ig = idxyz + nx*nyc*nz*(idl + nl*idm);
+    const size_t ig = idxyz + static_cast<size_t>(nx)*nyc*nz*(idl + static_cast<size_t>(nl)*idm);
     if (exb_flag) {
-      iKxg[ig] = g[ig] * iKx[idxy] / ny; // ny factor for fft normalization
+      iKxg[ig] = y_pair_out(g[ig] * iKx[idxy], normalise, project, idxyz % nyc);
     }
     else {
-      iKxg[ig] = g[ig] * iKx[idxyz] / ny; // ny factor for fft normalization
+      iKxg[ig] = y_pair_out(g[ig] * iKx[idxyz], normalise, project, idxyz % nyc);
     }
   }
 }
 
-__global__ void iKxgsingletoGrid(cuComplex * iKxg_single, const cuComplex* g_single, const cuComplex* iKx, bool exb_flag)
+__global__ void iKxgsingletoGrid(cuComplex * iKxg_single, const cuComplex* g_single, const cuComplex* iKx,
+                                 bool exb_flag, bool normalise, bool project)
 {
   unsigned int idxyz = get_id1();
   unsigned int idl = get_id2();
 
   if (idxyz < nx*nyc*nz && idl < nl) {
     unsigned int idxy = idxyz % (nx * nyc);
-    unsigned int ig = idxyz + nx*nyc*nz*idl;
+    const size_t ig = idxyz + static_cast<size_t>(nx)*nyc*nz*idl;
     if (exb_flag) {
-      iKxg_single[ig] = g_single[ig] * iKx[idxy] / ny; // ny factor for fft normalization
+      iKxg_single[ig] = y_pair_out(g_single[ig] * iKx[idxy], normalise, project, idxyz % nyc);
     }
     else {
-      iKxg_single[ig] = g_single[ig] * iKx[idxyz] / ny; // ny factor for fft normalization
+      iKxg_single[ig] = y_pair_out(g_single[ig] * iKx[idxyz], normalise, project, idxyz % nyc);
     }
   }
 }
 
-__global__ void iKxphitoGrid(cuComplex * iKxphi, const cuComplex* phi, const cuComplex* iKx, bool exb_flag)
+__global__ void iKxphitoGrid(cuComplex * iKxphi, const cuComplex* phi, const cuComplex* iKx,
+                             bool exb_flag, bool normalise, bool project)
 {
   unsigned int idxyz = get_id1();
 
   if (idxyz < nx*nyc*nz) {
     unsigned int idxy = idxyz % (nx * nyc);
     if (exb_flag) {
-      iKxphi[idxyz] = phi[idxyz] * iKx[idxy] / ny; // ny factor for fft normalization
+      iKxphi[idxyz] = y_pair_out(phi[idxyz] * iKx[idxy], normalise, project, idxyz % nyc);
     }
     else {
-     iKxphi[idxyz] = phi[idxyz] * iKx[idxyz] / ny; // ny factor for fft normalization
+     iKxphi[idxyz] = y_pair_out(phi[idxyz] * iKx[idxyz], normalise, project, idxyz % nyc);
     }
   }
 }
@@ -1000,77 +1304,143 @@ __global__ void castDoubleToFloat (const cuDoubleComplex *array_d, cuComplex *ar
   for (unsigned int i = 0; i < size; i++) array_f[i] = cuComplexDoubleToFloat(array_d[i]);
 }
 
-__global__ void d2x (cuComplex *res, cuComplex *f, float *kx)
+__global__ void grad_perp_pad_c2r(cuComplex* __restrict__ tmp, const cuComplex* __restrict__ f, int batchsize)
 {
-  idXYZ;
-  
-  if (unmasked(idx, idy) && idz < nz) {
-    unsigned int idxyz = get_idxyz(idx, idy, idz);
+  const unsigned int idy = get_id1();
+  const unsigned int idx = get_id2();
+  if (idx >= static_cast<unsigned int>(nx) || idy >= static_cast<unsigned int>(nyc)) return;
 
-    cuComplex Ikx = make_cuComplex(0., kx[idx]);
+  const bool active = fft_mode_is_active(static_cast<int>(idx), static_cast<int>(idy), nx, ny);
+  const int iakx = active ? fft_kx_to_compact_kx(static_cast<int>(idx), nx, nakx) : 0;
+  for (unsigned int idz = get_id3(); idz < static_cast<unsigned int>(batchsize); idz += gridDim.z * blockDim.z) {
+    const size_t pad_idxyz = idy + static_cast<size_t>(nyc)*(idx + static_cast<size_t>(nx)*idz);
+    if (active) {
+      const size_t compact_idxyz = compact_idx(idy, iakx, idz, naky, nakx);
+      tmp[pad_idxyz] = f[compact_idxyz];
+    } else {
+      tmp[pad_idxyz] = make_cuComplex(0.f, 0.f);
+    }
+  }
+}
 
-    res[idxyz] = Ikx * Ikx * f[idxyz];
+__global__ void grad_perp_pack_r2c(cuComplex* __restrict__ res, const cuComplex* __restrict__ tmp, int batchsize, R2CStore store)
+{
+  const unsigned int idy  = get_id1();
+  const unsigned int iakx = get_id2();
+  if (iakx >= static_cast<unsigned int>(nakx) || idy >= static_cast<unsigned int>(naky)) return;
+
+  const int idx = compact_kx_to_fft_kx(static_cast<int>(iakx), nx, nakx);
+  for (unsigned int idz = get_id3(); idz < static_cast<unsigned int>(batchsize); idz += gridDim.z * blockDim.z) {
+    const size_t pad_idxyz = idy + static_cast<size_t>(nyc)*(idx + static_cast<size_t>(nx)*idz);
+    const size_t compact_idxyz = compact_idx(idy, iakx, idz, naky, nakx);
+    const cuComplex val = tmp[pad_idxyz];
+    if (store == R2CStore::assign) {
+      res[compact_idxyz] = val;
+    } else {
+      const cuComplex base = store == R2CStore::accumulate ? res[compact_idxyz] : make_cuComplex(0.f, 0.f);
+      res[compact_idxyz] = base + val;
+    }
   }
 }
 
 __global__ void iky_kernel(cuComplex *res, const cuComplex *f, const float *ky, const int batchsize)
 {
-  unsigned int idy = get_id1();
-  unsigned int idx = get_id2();
-  unsigned int idz = get_id3();
+  const unsigned int idy = get_id1();
+  const unsigned int idx = get_id2();
+  if (idx >= static_cast<unsigned int>(nx) || idy >= static_cast<unsigned int>(nyc)) return;
 
-  if (idx < nx && idy < nyc && idz < batchsize) {
-    cuComplex Iky = make_cuComplex(0., ky[idy]);
-    unsigned idxyz = idy + nyc*idx + nx*nyc*idz;
-
-    res[idxyz] = Iky * f[idxyz];
+  const bool active = fft_mode_is_active(static_cast<int>(idx), static_cast<int>(idy), nx, ny);
+  const int iakx = active ? fft_kx_to_compact_kx(static_cast<int>(idx), nx, nakx) : 0;
+  const cuComplex Iky = active ? make_cuComplex(0.f, ky[idy]) : make_cuComplex(0.f, 0.f);
+  for (unsigned int idz = get_id3(); idz < static_cast<unsigned int>(batchsize); idz += gridDim.z * blockDim.z) {
+    const size_t pad_idxyz = idy + static_cast<size_t>(nyc)*(idx + static_cast<size_t>(nx)*idz);
+    if (active) {
+      const size_t compact_idxyz = compact_idx(idy, iakx, idz, naky, nakx);
+      res[pad_idxyz] = Iky * f[compact_idxyz];
+    } else {
+      res[pad_idxyz] = make_cuComplex(0.f, 0.f);
+    }
   }
 }
 
 __global__ void ikx_kernel(cuComplex *res, const cuComplex *f, const float *kx, const int batchsize)
 {
-  unsigned int idy = get_id1();
-  unsigned int idx = get_id2();
-  unsigned int idz = get_id3();
+  const unsigned int idy = get_id1();
+  const unsigned int idx = get_id2();
+  if (idx >= static_cast<unsigned int>(nx) || idy >= static_cast<unsigned int>(nyc)) return;
 
-  if (idx < nx && idy < nyc && idz < batchsize) {
-    cuComplex Ikx = make_cuComplex(0., kx[idx]);
-    unsigned idxyz = idy + nyc*idx + nx*nyc*idz;
+  const bool active = fft_mode_is_active(static_cast<int>(idx), static_cast<int>(idy), nx, ny);
+  const int iakx = active ? fft_kx_to_compact_kx(static_cast<int>(idx), nx, nakx) : 0;
+  const cuComplex Ikx = active ? make_cuComplex(0.f, kx[idx]) : make_cuComplex(0.f, 0.f);
+  for (unsigned int idz = get_id3(); idz < static_cast<unsigned int>(batchsize); idz += gridDim.z * blockDim.z) {
+    const size_t pad_idxyz = idy + static_cast<size_t>(nyc)*(idx + static_cast<size_t>(nx)*idz);
+    if (active) {
+      const size_t compact_idxyz = compact_idx(idy, iakx, idz, naky, nakx);
+      res[pad_idxyz] = Ikx * f[compact_idxyz];
+    } else {
+      res[pad_idxyz] = make_cuComplex(0.f, 0.f);
+    }
+  }
+}
 
-    res[idxyz] = Ikx * f[idxyz];
+// One thread per (batch b, kx pair {i, (nx - i) % nx}), i = 0 .. nx/2: the threads of one half-spectrum touch
+// disjoint entries
+__global__ void ky0_hermitian_project(cuComplex* f, size_t batch)
+{
+  const unsigned int npair = nx/2 + 1;
+  const size_t id = blockIdx.x*static_cast<size_t>(blockDim.x) + threadIdx.x;
+  if (id < batch*npair) {
+    const size_t b = id / npair;
+    const unsigned int i = static_cast<unsigned int>(id % npair);
+    const unsigned int j = (nx - i) % nx;
+    cuComplex* fi = f + (b*nx + i)*nyc;
+    cuComplex* fj = f + (b*nx + j)*nyc;
+    const cuComplex h = make_cuComplex(0.5f*(fi->x + fj->x), 0.5f*(fi->y - fj->y));
+    *fi = h;
+    *fj = make_cuComplex(h.x, -h.y);
   }
 }
 
 __global__ void ikxstar_kernel(cuComplex *res, const cuComplex *f, const double *kxstar, const int batchsize)
 {
-  unsigned int idy = get_id1();
-  unsigned int idx = get_id2();
-  unsigned int idz = get_id3();
+  const unsigned int idy = get_id1();
+  const unsigned int idx = get_id2();
+  if (idx >= static_cast<unsigned int>(nx) || idy >= static_cast<unsigned int>(nyc)) return;
 
-  if (idx < nx && idy < nyc && idz < batchsize) {
-    cuComplex Ikxstar = make_cuComplex(0., kxstar[idy+nyc*idx]);
-    unsigned idxyz = idy + nyc*idx + nx*nyc*idz;
-
-    res[idxyz] = Ikxstar * f[idxyz];
+  const bool active = fft_mode_is_active(static_cast<int>(idx), static_cast<int>(idy), nx, ny);
+  const int iakx = active ? fft_kx_to_compact_kx(static_cast<int>(idx), nx, nakx) : 0;
+  const cuComplex Ikxstar = active ? make_cuComplex(0.f, static_cast<float>(kxstar[idy + static_cast<size_t>(nyc)*idx]))
+                                   : make_cuComplex(0.f, 0.f);
+  for (unsigned int idz = get_id3(); idz < static_cast<unsigned int>(batchsize); idz += gridDim.z * blockDim.z) {
+    const size_t pad_idxyz = idy + static_cast<size_t>(nyc)*(idx + static_cast<size_t>(nx)*idz);
+    if (active) {
+      const size_t compact_idxyz = compact_idx(idy, iakx, idz, naky, nakx);
+      res[pad_idxyz] = Ikxstar * f[compact_idxyz];
+    } else {
+      res[pad_idxyz] = make_cuComplex(0.f, 0.f);
+    }
   }
 }
 
-__global__ void mask_and_scale_kernel(cuComplex *res, const cuComplex *f, const int batchsize, bool accumulate)
+__global__ void mask_and_scale_kernel(cuComplex *res, const cuComplex *f, const int batchsize, R2CStore store)
 {
-  unsigned int idy = get_id1();
-  unsigned int idx = get_id2();
-  unsigned int idz = get_id3();
+  const unsigned int idy = get_id1();
+  const unsigned int idx = get_id2();
+  if (idx >= static_cast<unsigned int>(nakx) || idy >= static_cast<unsigned int>(naky)) return;
 
-  if (idx < nx && idy < nyc && idz < batchsize) {
-    unsigned idxyz = idy + nyc*idx + nx*nyc*idz;
-    float scale = 0.;
-    if (unmasked(idx, idy)) {
-      scale = 1./(nx*ny);
-    }
-    if (accumulate) {
-      res[idxyz] = res[idxyz] + scale*f[idxyz];
+  const int fft_idx = compact_kx_to_fft_kx(static_cast<int>(idx), nx, nakx);
+  const float scale = (idx == 0 && idy == 0) ? 0.f : __frcp_rn((float) (nx*ny)); // == 1./(nx*ny) rounded to float, as nx*ny < 2^24 is exact in float
+  for (unsigned int idz = get_id3(); idz < static_cast<unsigned int>(batchsize); idz += gridDim.z * blockDim.z) {
+    const size_t pad_idxyz = idy + static_cast<size_t>(nyc)*(fft_idx + static_cast<size_t>(nx)*idz);
+    const size_t compact_idxyz = compact_idx(idy, idx, idz, naky, nakx);
+    const cuComplex f_val = f[pad_idxyz];
+    if (store == R2CStore::assign) {
+      res[compact_idxyz] = scale*f_val;
     } else {
-      res[idxyz] = scale*f[idxyz];
+      // onto_zero takes the accumulate expression with a +0 register for res: the same bits as accumulating into
+      // a zeroed res (FFMA.FTZ: an exact -0 product stores +0, a negative subnormal result flushes to -0, as at base)
+      const cuComplex base = store == R2CStore::accumulate ? res[compact_idxyz] : make_cuComplex(0.f, 0.f);
+      res[compact_idxyz] = base + scale*f_val;
     }
   }
 }
@@ -1142,9 +1512,9 @@ __device__ void mask_and_scale(void *dataOut, size_t offset, cufftComplex elemen
   //  unsigned int idz = offset / (nyc*nx) % nz;
   unsigned int idx = offset / nyc % nx;
   unsigned int idy = offset % nyc; 
-  if (masked(idx, idy)) {
-    ((cuComplex*)dataOut)[offset].x = 0.;
-    ((cuComplex*)dataOut)[offset].y = 0.;
+  if (!fft_mode_is_active(static_cast<int>(idx), static_cast<int>(idy), nx, ny) || (idx == 0 && idy == 0)) {
+    ((cuComplex*)dataOut)[offset].x = 0.f;
+    ((cuComplex*)dataOut)[offset].y = 0.f;
   } else {
     // scale
     ((cuComplex*)dataOut)[offset] = element/(nx*ny);
@@ -1170,11 +1540,11 @@ __device__ cufftCallbackLoadC phasefacminus_exb_callbackPtr = phase_fac_minus_ex
 // Multiplies by i kz / Nz 
 __device__ void i_kz(void *dataOut, size_t offset, cufftComplex element, void *kzData, void *sharedPtr)
 {
-  unsigned int idz = offset / (nx*nyc);
+  unsigned int idz = offset / (nakx*naky);
 
   float *kz = (float*) kzData;
 
-  cuComplex Ikz = make_cuComplex(0., kz[idz]);
+  cuComplex Ikz = make_cuComplex(0.f, kz[idz]);
 
   ((cuComplex*)dataOut)[offset] = Ikz * element/nz;    
 }
@@ -1182,11 +1552,11 @@ __device__ void i_kz(void *dataOut, size_t offset, cufftComplex element, void *k
 // Multiplies by - kz**2 / Nz 
 __device__ void mkz2(void *dataOut, size_t offset, cufftComplex element, void *kzData, void *sharedPtr)
 {
-  unsigned int idz = offset / (nx*nyc);
+  unsigned int idz = offset / (nakx*naky);
 
   float *kz = (float*) kzData;
 
-  cuComplex Ikz = make_cuComplex(0., kz[idz]);
+  cuComplex Ikz = make_cuComplex(0.f, kz[idz]);
 
   ((cuComplex*)dataOut)[offset] = Ikz * Ikz * element/nz;    
 }
@@ -1200,7 +1570,7 @@ __device__ void zfts(void *dataOut, size_t offset, cufftComplex element, void *d
 // Multiplies by |kz| / Nz
 __device__ void abs_kz(void *dataOut, size_t offset, cufftComplex element, void *kzData, void *sharedPtr)
 {
-  unsigned int idz = offset / (nx*nyc);
+  unsigned int idz = offset / (nakx*naky);
 
   float *kz = (float*) kzData;
 
@@ -1249,14 +1619,14 @@ __global__ void kz_dealias (cuComplex *G, int *kzm, int LM)
   unsigned int idxy = get_id1();
   unsigned int idz  = get_id2();
   unsigned int idlm = get_id3();
-  if (idxy < nx*nyc) {
-    int idy = idxy % nyc;
-    int idx = idxy / nyc;
+  if (idxy < nakx*naky) {
+    int idy = idxy % naky;
+    int idx = idxy / naky;
     if (unmasked(idx, idy) && idz < nz && idlm < LM) {
-      unsigned int ig = idxy + nx*nyc*(idz + nz*idlm);
+      unsigned int ig = idxy + nakx*naky*(idz + nz*idlm);
       if (kzm[idz] == 0) {
-	G[ig].x = 0.; 
-	G[ig].y = 0.;
+	G[ig].x = 0.f; 
+	G[ig].y = 0.f;
       }
     }
   }
@@ -1269,40 +1639,268 @@ __global__ void bracket(      float* __restrict__ g_res,
 			const float* __restrict__ dJ0phi_dx,
 			float kxfac)
 {
-  for (int idxyzj = __umul24(blockIdx.x, blockDim.x) + threadIdx.x; idxyzj < nx*ny*nz*nj; idxyzj += __umul24(blockDim.x, gridDim.x)) {
+  // counter, bound and index in size_t: the one-pass grid's stride is about n_points, so an int counter wraps from
+  // 2^30 points on (round-3 audit F1), and ig reaches n_points*nm
+  const size_t n_points = static_cast<size_t>(nx)*ny*nz*nj;
+  for (const size_t idxyzj : grid_stride_range_x(blockIdx.x, blockDim.x, threadIdx.x, gridDim.x, n_points)) {
     float dJ0phi_dx_ = dJ0phi_dx[idxyzj];
     float dJ0phi_dy_ = dJ0phi_dy[idxyzj];
     for (int idm = 0; idm < nm; idm ++) {
-      unsigned int ig = idxyzj + nx*ny*nz*nj*idm;
+      const size_t ig = idxyzj + n_points*idm;
       g_res[ig] = ( dg_dx[ig] * dJ0phi_dy_ - dg_dy[ig] * dJ0phi_dx_ ) * kxfac;
     }
   }
 }
 
+// ---- Fused Laguerre bracket (laguerre_bracket in device_funcs.h) ----
+// Every product and sum is an explicit round-to-nearest intrinsic, so the order of the arithmetic is fixed by the
+// source (no compiler contraction) and both kernels below give the same bits. The per-(point, m) arithmetic of the
+// register kernel is lag_bracket_moment (laguerre_bracket_point.cuh), which the fused nonlinear path shares.
+
+constexpr int LAG_BRACKET_THREADS = 128;                          // threads per block of the register kernels
+constexpr int LAG_BRACKET_M_PER_THREAD = 4;                       // Hermite m per thread when the J0 gradients fit
+constexpr int LAG_BRACKET_J0_REGS = 40;                           // most J0-gradient floats a thread holds
+constexpr int LAG_BRACKET_M_PER_BLOCK = 4;                        // MB = 1: Hermite m per block, sharing J0 in L1
+
+// Hermite m per thread of laguerre_bracket_reg<NL, NJ, EM>: a thread loads the J0 gradients of its point once (2 NJ
+// floats, 4 NJ with A_par) and reuses them for that many moments; 1 (the gradients read where used) when they exceed
+// the fixed budget LAG_BRACKET_J0_REGS (a register-pressure heuristic, not a test of what fits beside the NL-sized
+// arrays at a given NL).
+template <int NJ, bool EM>
+constexpr int lag_bracket_m_per_thread() { return (EM ? 4 : 2)*NJ <= LAG_BRACKET_J0_REGS ? LAG_BRACKET_M_PER_THREAD : 1; }
+
+// Threads the GPU holds resident (SMs x threads per SM; setdev_laguerre_bracket). A launch with MB > 1 has MB times
+// fewer threads than one m per thread; below this count it would be less than one wave of resident threads, so the
+// launcher uses MB = 1 there.
+static size_t lag_bracket_resident_threads = 0;
+
+// Quadrature matrices of the register kernels (declared in laguerre_bracket_point.cuh)
+__constant__ float c_lag_toGrid[LAG_BRACKET_NL_REG*LAG_BRACKET_NJ_REG];
+__constant__ float c_lag_toSpectral[LAG_BRACKET_NL_REG*LAG_BRACKET_NJ_REG];
+
+// One thread per (point, chunk of MB local Hermite m), Nl and Nj compile-time: g on the l grid, the accumulators of the
+// brackets on the l grid, the point's J0 gradients (MB > 1) and the matrices (constant bank) need no indexed memory.
+// With EM, also {g, J0 Apar} into g_dy. MB > 1: flat grid, block b = point block b / m_chunks, m chunk b % m_chunks, so
+// the chunks of one point block run together and read the same J0 lines. MB = 1: block (points, m rows), the Hermite
+// rows of a block sharing the J0 lines in L1 (m_chunks unused). The arithmetic of each (point, m) does not depend on MB.
+template <int NL, int NJ, bool EM, int MB>
+__global__ void __launch_bounds__(LAG_BRACKET_THREADS)
+laguerre_bracket_reg(float* g_dx, float* g_dy,
+		     const float* __restrict__ dJ0phi_dx, const float* __restrict__ dJ0phi_dy,
+		     const float* __restrict__ dJ0apar_dx, const float* __restrict__ dJ0apar_dy, float kxfac,
+		     unsigned int m_chunks)
+{
+  const unsigned int nxyz = nx*ny*nz;
+  const unsigned int idxyz = MB > 1 ? (blockIdx.x/m_chunks)*blockDim.x + threadIdx.x : blockIdx.x*blockDim.x + threadIdx.x;
+  const unsigned int m_begin = MB > 1 ? (blockIdx.x % m_chunks)*MB : blockIdx.y*blockDim.y + threadIdx.y;
+  if (idxyz >= nxyz) return;
+  const size_t s = nxyz;
+
+  constexpr int NJR = MB > 1 ? NJ : 1;            // J0 gradients held in registers
+  constexpr int NJRA = MB > 1 && EM ? NJ : 1;
+  float phx[NJR], phy[NJR], apx[NJRA], apy[NJRA];
+  if constexpr (MB > 1) {
+#pragma unroll
+    for (int j = 0; j < NJ; j++) {
+      phx[j] = dJ0phi_dx[idxyz + s*j];  phy[j] = dJ0phi_dy[idxyz + s*j];
+      if constexpr (EM) { apx[j] = dJ0apar_dx[idxyz + s*j];  apy[j] = dJ0apar_dy[idxyz + s*j]; }
+    }
+  }
+
+#pragma unroll 1
+  for (int k = 0; k < MB; k++) {
+    const unsigned int idm = m_begin + k;
+    if (idm >= nm) break;
+    float* gx = g_dx + idxyz + s*NL*idm;
+    float* gy = g_dy + idxyz + s*NL*idm;
+
+    float ax[NL], ay[NL], out_phi[NL], out_apar[EM ? NL : 1];
+#pragma unroll
+    for (int l = 0; l < NL; l++) { ax[l] = gx[s*l]; ay[l] = gy[s*l]; }
+
+    if constexpr (MB > 1)
+      lag_bracket_moment<NL, NJ, EM>(ax, ay, [&](int j) { return make_float2(phx[j], phy[j]); },
+				     [&](int j) { return make_float2(apx[j], apy[j]); }, kxfac, out_phi, out_apar);
+    else
+      lag_bracket_moment<NL, NJ, EM>(ax, ay, [&](int j) { return make_float2(dJ0phi_dx[idxyz + s*j], dJ0phi_dy[idxyz + s*j]); },
+				     [&](int j) { return make_float2(dJ0apar_dx[idxyz + s*j], dJ0apar_dy[idxyz + s*j]); },
+				     kxfac, out_phi, out_apar);
+#pragma unroll
+    for (int l = 0; l < NL; l++) {
+      gx[s*l] = out_phi[l];
+      if constexpr (EM) gy[s*l] = out_apar[l];
+    }
+  }
+}
+
+// Any Nl (one warp per block, (point, m) per thread): the brackets on the j grid in dynamic shared memory,
+// lag_b[k*blockDim.x + threadIdx.x] with k = j ({g, J0 phi}) and, with A_par, k = nj + j ({g, J0 Apar}); g and the
+// matrices are read from global memory. Same operations in the same order as laguerre_bracket_reg.
+__global__ void laguerre_bracket_smem(float* g_dx, float* g_dy,
+				      const float* __restrict__ dJ0phi_dx, const float* __restrict__ dJ0phi_dy,
+				      const float* __restrict__ dJ0apar_dx, const float* __restrict__ dJ0apar_dy,
+				      const float* __restrict__ toGrid, const float* __restrict__ toSpectral, float kxfac)
+{
+  extern __shared__ float lag_b[];
+  const bool em = dJ0apar_dx != nullptr;
+  const unsigned int nxyz = nx*ny*nz;
+  const unsigned int idxyz = blockIdx.x*blockDim.x + threadIdx.x;
+  const unsigned int idm = blockIdx.y;
+  if (idxyz >= nxyz || idm >= nm) return;
+  const size_t s = nxyz;
+  float* gx = g_dx + idxyz + s*nl*idm;
+  float* gy = g_dy + idxyz + s*nl*idm;
+  float* b_phi = lag_b + threadIdx.x;
+  float* b_apar = lag_b + nj*blockDim.x + threadIdx.x;
+
+  for (int j = 0; j < nj; j++) {
+    float vx = __fmul_rn(toGrid[nl*j], gx[0]);
+    float vy = __fmul_rn(toGrid[nl*j], gy[0]);
+    for (int l = 1; l < nl; l++) {
+      vx = __fmaf_rn(toGrid[l + nl*j], gx[s*l], vx);
+      vy = __fmaf_rn(toGrid[l + nl*j], gy[s*l], vy);
+    }
+    b_phi[j*blockDim.x] = lag_bracket_point(vx, vy, dJ0phi_dx[idxyz + s*j], dJ0phi_dy[idxyz + s*j], kxfac);
+    if (em) b_apar[j*blockDim.x] = lag_bracket_point(vx, vy, dJ0apar_dx[idxyz + s*j], dJ0apar_dy[idxyz + s*j], kxfac);
+  }
+  // every read of g is above: from here on g_dx (and g_dy) are overwritten in place
+  for (int l = 0; l < nl; l++) {
+    float o = __fmul_rn(toSpectral[nj*l], b_phi[0]);
+    for (int j = 1; j < nj; j++) o = __fmaf_rn(toSpectral[j + nj*l], b_phi[j*blockDim.x], o);
+    gx[s*l] = o;
+    if (em) {
+      float p = __fmul_rn(toSpectral[nj*l], b_apar[0]);
+      for (int j = 1; j < nj; j++) p = __fmaf_rn(toSpectral[j + nj*l], b_apar[j*blockDim.x], p);
+      gy[s*l] = p;
+    }
+  }
+}
+
+size_t laguerre_bracket_smem_bytes(int Nj, bool em) { return sizeof(float)*(em ? 2 : 1)*Nj*WARPSIZE; }
+
+void setdev_laguerre_bracket(const float* toGrid, const float* toSpectral, int Nl, int Nj)
+{
+  int dev;
+  cudaDeviceProp prop;
+  checkCuda(cudaGetDevice(&dev));
+  checkCuda(cudaGetDeviceProperties(&prop, dev));
+  lag_bracket_resident_threads = (size_t) prop.multiProcessorCount*prop.maxThreadsPerMultiProcessor;
+  if (Nl <= LAG_BRACKET_NL_REG) {
+    if (Nj != (3*Nl - 1)/2) {
+      printf("Error: laguerre_bracket's register kernels assume Nj = (3 Nl - 1)/2; Nl = %d, Nj = %d.\n", Nl, Nj);
+      exit(1);
+    }
+    checkCuda(cudaMemcpyToSymbol(GPU_SYMBOL(c_lag_toGrid), toGrid, sizeof(float)*Nl*Nj, 0, cudaMemcpyDeviceToDevice));
+    checkCuda(cudaMemcpyToSymbol(GPU_SYMBOL(c_lag_toSpectral), toSpectral, sizeof(float)*Nl*Nj, 0, cudaMemcpyDeviceToDevice));
+    return;
+  }
+  const size_t bytes = laguerre_bracket_smem_bytes(Nj, true);
+  // the block limit: the opt-in maximum on CUDA, the default per-block size elsewhere (as in exb.cu)
+  size_t smem_max = prop.sharedMemPerBlock;
+#ifdef __CUDACC__
+  smem_max = prop.sharedMemPerBlockOptin;
+#endif
+  if (bytes > smem_max) {
+    printf("Error: the nonlinear term with nlaguerre = %d needs %zu bytes of shared memory per block (2 x %d j-grid "
+	   "values x %d threads), more than the %zu bytes of a block on this GPU.\n", Nl, bytes, Nj, WARPSIZE, smem_max);
+    exit(1);
+  }
+#ifdef __CUDACC__
+  checkCuda(cudaFuncSetAttribute(laguerre_bracket_smem, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes));
+#endif
+}
+
+template <int NL, bool EM>
+static void launch_laguerre_bracket_reg(float* g_dx, float* g_dy, const float* dJ0phi_dx, const float* dJ0phi_dy,
+					const float* dJ0apar_dx, const float* dJ0apar_dy, float kxfac,
+					int Nxyz, int Nm, cudaStream_t stream)
+{
+  constexpr int NJ = (3*NL - 1)/2;
+  constexpr int MB = lag_bracket_m_per_thread<NJ, EM>();
+  // one m per thread: block (points, Hermite rows), the rows of a block sharing the J0 lines in L1
+  const auto launch_m_rows = [&]() {
+    const int by = Nm < LAG_BRACKET_M_PER_BLOCK ? Nm : LAG_BRACKET_M_PER_BLOCK;
+    const int bx = 32*(LAG_BRACKET_THREADS/32/by);  // whole 128-byte lines of points per Hermite row
+    const dim3 block(bx, by), grid((Nxyz + bx - 1)/bx, (Nm + by - 1)/by);
+    laguerre_bracket_reg<NL, NJ, EM, 1> <<< grid, block, 0, stream >>>
+      (g_dx, g_dy, dJ0phi_dx, dJ0phi_dy, dJ0apar_dx, dJ0apar_dy, kxfac, 1u);
+  };
+  if constexpr (MB == 1) {
+    launch_m_rows();
+  } else {
+    const unsigned int m_chunks = (Nm + MB - 1)/MB;
+    if ((size_t) Nxyz*m_chunks < lag_bracket_resident_threads) {
+      launch_m_rows();
+    } else {
+      const unsigned int point_blocks = (Nxyz + LAG_BRACKET_THREADS - 1)/LAG_BRACKET_THREADS;
+      laguerre_bracket_reg<NL, NJ, EM, MB> <<< point_blocks*m_chunks, LAG_BRACKET_THREADS, 0, stream >>>
+	(g_dx, g_dy, dJ0phi_dx, dJ0phi_dy, dJ0apar_dx, dJ0apar_dy, kxfac, m_chunks);
+    }
+  }
+}
+
+template <bool EM>
+static void dispatch_laguerre_bracket_reg(float* g_dx, float* g_dy, const float* dJ0phi_dx, const float* dJ0phi_dy,
+					  const float* dJ0apar_dx, const float* dJ0apar_dy, float kxfac,
+					  int Nl, int Nxyz, int Nm, cudaStream_t stream)
+{
+#define LAG_BRACKET_CASE(n) case n: launch_laguerre_bracket_reg<n, EM>(g_dx, g_dy, dJ0phi_dx, dJ0phi_dy, \
+					      dJ0apar_dx, dJ0apar_dy, kxfac, Nxyz, Nm, stream); break;
+  static_assert(LAG_BRACKET_NL_REG == 16, "one case per Nl = 1 .. LAG_BRACKET_NL_REG");
+  switch (Nl) {
+    LAG_BRACKET_CASE(1)  LAG_BRACKET_CASE(2)  LAG_BRACKET_CASE(3)  LAG_BRACKET_CASE(4)  LAG_BRACKET_CASE(5)
+    LAG_BRACKET_CASE(6)  LAG_BRACKET_CASE(7)  LAG_BRACKET_CASE(8)  LAG_BRACKET_CASE(9)  LAG_BRACKET_CASE(10)
+    LAG_BRACKET_CASE(11) LAG_BRACKET_CASE(12) LAG_BRACKET_CASE(13) LAG_BRACKET_CASE(14) LAG_BRACKET_CASE(15)
+    LAG_BRACKET_CASE(16)
+  }
+#undef LAG_BRACKET_CASE
+}
+
+void laguerre_bracket(float* g_dx, float* g_dy, const float* dJ0phi_dx, const float* dJ0phi_dy,
+		      const float* dJ0apar_dx, const float* dJ0apar_dy, const float* toGrid, const float* toSpectral,
+		      float kxfac, int Nl, int Nj, int Nxyz, int Nm, cudaStream_t stream)
+{
+  if (Nl <= LAG_BRACKET_NL_REG) {
+    if (dJ0apar_dx) dispatch_laguerre_bracket_reg<true> (g_dx, g_dy, dJ0phi_dx, dJ0phi_dy, dJ0apar_dx, dJ0apar_dy,
+							  kxfac, Nl, Nxyz, Nm, stream);
+    else            dispatch_laguerre_bracket_reg<false>(g_dx, g_dy, dJ0phi_dx, dJ0phi_dy, dJ0apar_dx, dJ0apar_dy,
+							  kxfac, Nl, Nxyz, Nm, stream);
+  } else {
+    const dim3 block(WARPSIZE), grid((Nxyz + WARPSIZE - 1)/WARPSIZE, Nm);
+    laguerre_bracket_smem <<< grid, block, laguerre_bracket_smem_bytes(Nj, dJ0apar_dx != nullptr), stream >>>
+      (g_dx, g_dy, dJ0phi_dx, dJ0phi_dy, dJ0apar_dx, dJ0apar_dy, toGrid, toSpectral, kxfac);
+  }
+}
+
+// rhs(m) -= vt (sqrt(m+1) NL(m+1) + sqrt(m) NL(m-1)) on the unmasked (kx, ky) (rk_arith::flutter): the A_par flutter
+// of Nonlinear_GK's real-space fallback (the fused path forms it in real space, FusedNL)
 __global__ void nl_flutter(cuComplex* __restrict__ rhs, const cuComplex* __restrict__ NL, const float vt_)
 {
   unsigned int idxyz = get_id1();
-  unsigned int idy = idxyz % nyc;
-  unsigned int idx = (idxyz / nyc) % nx;
+  unsigned int idy = idxyz % naky;
+  unsigned int idx = (idxyz / naky) % nakx;
   unsigned int idl = get_id2();
-  if (unmasked(idx, idy) && (idxyz < nx*nyc*nz) && idl<nl) {
+  if (unmasked(idx, idy) && (idxyz < nakx*naky*nz) && idl<nl) {
+    const ptrdiff_t slab = static_cast<ptrdiff_t>(nakx)*naky*nz;
     for (int m = m_lo; m < m_up; m++) {
       int m_local = m - m_lo;
-      int globalIdx = idxyz + nx*nyc*nz*(idl + nl*(m_local));
-      int mp1 = idxyz + nx*nyc*nz*(idl + nl*(m_local+1));
-      int mm1 = idxyz + nx*nyc*nz*(idl + nl*(m_local-1));
-      cuComplex NLmp1 = make_cuComplex(0.,0.);
-      cuComplex NLmm1 = make_cuComplex(0.,0.);
+      ptrdiff_t globalIdx = static_cast<ptrdiff_t>(idxyz) + slab*(idl + nl*(m_local));
+      ptrdiff_t mp1 = static_cast<ptrdiff_t>(idxyz) + slab*(idl + nl*(m_local+1));
+      ptrdiff_t mm1 = static_cast<ptrdiff_t>(idxyz) + slab*(idl + nl*(m_local-1));
+      cuComplex NLmp1 = make_cuComplex(0.f,0.f);
+      cuComplex NLmm1 = make_cuComplex(0.f,0.f);
       if(m>0) NLmm1 = NL[mm1];
       if(m<nm_glob-1) NLmp1 = NL[mp1];
       
-      rhs[globalIdx] = rhs[globalIdx] -vt_ * (sqrtf(m+1)*NLmp1 + sqrtf(m)*NLmm1);
+      const cuComplex r = rhs[globalIdx];
+      rhs[globalIdx] = make_cuComplex(rk_arith::flutter(r.x, NLmp1.x, sqrtf(m+1), NLmm1.x, sqrtf(m), vt_),
+                                      rk_arith::flutter(r.y, NLmp1.y, sqrtf(m+1), NLmm1.y, sqrtf(m), vt_));
     }
   }
 }
 
 
-# define LM(L, M) idxyz + nx*nyc*nz*((L) + nl*(M))
+# define LM(L, M) idxyz + nakx*naky*nz*((L) + nl*(M))
 __global__ void beer_toroidal_closures(const cuComplex* g, cuComplex* gRhs,
 				       const float* omegad,
 				       const cuComplex* nu,
@@ -1310,8 +1908,8 @@ __global__ void beer_toroidal_closures(const cuComplex* g, cuComplex* gRhs,
 {
   unsigned int idxyz = get_id1();
 
-  if (idxyz < nx*nyc*nz) {
-    const cuComplex iomegad = make_cuComplex(0., omegad[idxyz]);
+  if (idxyz < nakx*naky*nz) {
+    const cuComplex iomegad = make_cuComplex(0.f, omegad[idxyz]);
     const float abs_omegad = abs(omegad[idxyz]);
 
     const cuComplex iwd_s = iomegad * tz_;
@@ -1322,12 +1920,12 @@ __global__ void beer_toroidal_closures(const cuComplex* g, cuComplex* gRhs,
       - sqrtf(2) * iwd_s * ( nu[1].y*sqrtf(2)*g[LM(0,2)] + nu[2].y*g[LM(1,0)] );
     
     gRhs[LM(1,0)] = gRhs[LM(1,0)]
-      - 2. * awd_s * ( nu[3].x*sqrtf(2)*g[LM(0,2)] + nu[4].x*g[LM(1,0)] )
-      - 2. * iwd_s * ( nu[3].y*sqrtf(2)*g[LM(0,2)] + nu[4].y*g[LM(1,0)] );
+      - 2.f * awd_s * ( nu[3].x*sqrtf(2)*g[LM(0,2)] + nu[4].x*g[LM(1,0)] )
+      - 2.f * iwd_s * ( nu[3].y*sqrtf(2)*g[LM(0,2)] + nu[4].y*g[LM(1,0)] );
     
     gRhs[LM(0,3)] = gRhs[LM(0,3)]
-      - 1./sqrtf(6) * awd_s * ( nu[5].x*g[LM(0,1)] + nu[6].x*sqrtf(6)*g[LM(0,3)] + nu[7].x*g[LM(1,1)] )
-      - 1./sqrtf(6) * iwd_s * ( nu[5].y*g[LM(0,1)] + nu[6].y*sqrtf(6)*g[LM(0,3)] + nu[7].y*g[LM(1,1)] );
+      - 1.f/sqrtf(6.f) * awd_s * ( nu[5].x*g[LM(0,1)] + nu[6].x*sqrtf(6)*g[LM(0,3)] + nu[7].x*g[LM(1,1)] )
+      - 1.f/sqrtf(6.f) * iwd_s * ( nu[5].y*g[LM(0,1)] + nu[6].y*sqrtf(6)*g[LM(0,3)] + nu[7].y*g[LM(1,1)] );
     
     gRhs[LM(1,1)] = gRhs[LM(1,1)]
       - awd_s * ( nu[8].x*g[LM(0,1)] + nu[9].x*sqrtf(6)*g[LM(0,3)] + nu[10].x*g[LM(1,1)] )
@@ -1340,9 +1938,9 @@ __global__ void smith_perp_toroidal_closures(const cuComplex* g, cuComplex* gRhs
 {
   unsigned int idxyz = get_id1();
   
-  if (idxyz < nx*nyc*nz) {
+  if (idxyz < nakx*naky*nz) {
 
-    const cuComplex    iomegad = make_cuComplex(0., omegad[idxyz]);
+    const cuComplex    iomegad = make_cuComplex(0.f, omegad[idxyz]);
     const float     abs_omegad = abs(omegad[idxyz]);
     
     const cuComplex iwd_s =    iomegad * tz_;
@@ -1354,7 +1952,7 @@ __global__ void smith_perp_toroidal_closures(const cuComplex* g, cuComplex* gRhs
     for (int m=0; m < nm; m++) {
 
       // calculate closure expression as sum of lower laguerre moments
-      cuComplex clos = make_cuComplex(0.,0.);
+      cuComplex clos = make_cuComplex(0.f,0.f);
       for (int l=L; l>=nl-q; l--) clos = clos + (awd_s * Aclos[L-l].y + iwd_s * Aclos[L-l].x)*g[LM(l,m)];
 
       gRhs[LM(L,m)] = gRhs[LM(L,m)] - (L+1)*clos;
@@ -1364,44 +1962,50 @@ __global__ void smith_perp_toroidal_closures(const cuComplex* g, cuComplex* gRhs
  
 __global__ void stirring_kernel(const cuComplex force, cuComplex *moments, int forcing_index)
 {
-  moments[forcing_index] = moments[forcing_index] + force;
+  const int iky = forcing_index % nyc;
+  const int ikx = (forcing_index / nyc) % nx;
+  const int idz = forcing_index / (nyc * nx);
+  const size_t compact_index = compact_idx(iky, fft_kx_to_compact_kx(ikx, nx, nakx), idz, naky, nakx);
+  moments[compact_index] = moments[compact_index] + force;
 }
 
 __global__ void kz_stirring_kernel(const cuComplex force, cuComplex *moments, int kx, int ky, int kz)
 {
   unsigned int idz = get_id1();
-  float z = idz/nz* 2*M_PI*zp;
-  int forcing_index = ky + nyc*kx + nx*nyc*idz; 
+  // z of grid point idz, as Grids::z_h: 2 pi zp (idz - nz/2) / nz, in [-pi zp, pi zp)
+  float z = (float) (2*M_PI) * zp * ((int) idz - nz/2) / nz;
+  const size_t forcing_index = compact_idx(ky, kx, idz, naky, nakx);
   moments[forcing_index] = moments[forcing_index] + force*cosf(kz*z); 
 }
 
 
 __global__ void fieldlineaverage(cuComplex *favg, cuComplex *df, const cuComplex *f, const float *volJac)
 {
-
   unsigned int idxy = get_id1();
-  if (idxy < nx*nyc) {
-    unsigned int idy = idxy % nyc;
-    unsigned int idx = idxy / nyc;
+  if (idxy < nakx*naky) {
+    unsigned int idy = idxy % naky;
+    unsigned int idx = idxy / naky;
 
-    favg[idx] = make_cuComplex(0., 0.); 
-
-    // calculate <<f>> 
-    if (idy == 0 && unmasked(idx, idy)) {
-      for (int idz = 0; idz<nz; idz++) {
-	favg[idx] = favg[idx] + f[idxy + nx*nyc*idz] * volJac[idz];
+    // calculate <<f>> on zonal (ky = 0) modes without racing non-zonal warps on favg[idx]
+    if (idy == 0) {
+      cuComplex avg = make_cuComplex(0.f, 0.f);
+      if (unmasked(idx, idy)) {
+        for (int idz = 0; idz<nz; idz++) {
+          avg = avg + f[idxy + nakx*naky*idz] * volJac[idz];
+        }
+        for (int idz = 0; idz<nz; idz++) {
+          df[idxy + nakx*naky*idz] = f[idxy + nakx*naky*idz] - avg;
+        }
+      } else {
+        for (int idz = 0; idz<nz; idz++) {
+          df[idxy + nakx*naky*idz] = make_cuComplex(0.f, 0.f);
+        }
       }
-      for (int idz = 0; idz<nz; idz++) {
-	df[idxy + nx*nyc*idz] = f[idxy + nx*nyc*idz] - favg[idx];
-      }
-    }
-    
-    if (idy > 0 && unmasked(idx, idy)) {
-      for (int idz = 0; idz<nz; idz++) df[idxy + nx*nyc*idz] = f[idxy + nx*nyc*idz];
-    } 
-
-    if (masked(idx, idy)) {
-      for (int idz = 0; idz<nz; idz++) df[idxy + nx*nyc*idz] = make_cuComplex(0., 0.);
+      favg[idx] = avg;
+    } else if (unmasked(idx, idy)) {
+      for (int idz = 0; idz<nz; idz++) df[idxy + nakx*naky*idz] = f[idxy + nakx*naky*idz];
+    } else {
+      for (int idz = 0; idz<nz; idz++) df[idxy + nakx*naky*idz] = make_cuComplex(0.f, 0.f);
     }
   }
 }
@@ -1411,33 +2015,20 @@ __global__ void Wg_summand(float *G2, const cuComplex* g, const float* volJac, c
   unsigned int idxy = get_id1(); 
   unsigned int idz  = get_id2();
   unsigned int idlm = get_id3();
-  if (idxy < nx*nyc && idz < nz && idlm < nm*nl) {
-    unsigned int ig = idxy + nx*nyc*(idz + nz*idlm);
+  if (idxy < nakx*naky && idz < nz && idlm < nm*nl) {
+    unsigned int ig = idxy + nakx*naky*(idz + nz*idlm);
 
-    unsigned int idy = idxy % nyc;
-    unsigned int idx = idxy / nyc;
+    unsigned int idy = idxy % naky;
+    unsigned int idx = idxy / naky;
     if (unmasked(idx, idy)) {
 
-      float fac = 2.0;
-      if (idy==0) fac = 1.0;
+      float fac = 2.0f;
+      if (idy==0) fac = 1.0f;
       cuComplex fg = cuConjf(g[ig]) * g[ig] * volJac[idz] * fac;
-      G2[ig] = 0.5 * fg.x * nt_;
+      G2[ig] = 0.5f * fg.x * nt_;
     } else {
-      G2[ig] = 0.;
+      G2[ig] = 0.f;
     }
-  }
-}
-
-__global__ void rescale_kernel(cuComplex* f, float* phi_max, int N)
-{
-  unsigned int idxy  = get_id1();
-  unsigned int idz   = get_id2();
-  unsigned int idlms = get_id3();
-  
-  if (idxy < nyc*nx && idz < nz && idlms < N) {
-    float fac = 1./phi_max[idxy];
-    unsigned int ig = idxy + nyc*nx*(idz + nz*idlms);
-    f[ig] = fac * f[ig];
   }
 }
 
@@ -1446,17 +2037,17 @@ __global__ void Phi2_summand(float *p2, const cuComplex *phi, const float *volJa
 {
   idXYZ;  
 
-  if (idy < nyc && idx < nx && idz < nz) { 
+  if (idy < naky && idx < nakx && idz < nz) { 
     unsigned int idxyz = get_idxyz(idx, idy, idz);
     if (unmasked(idx, idy)) {    
-      float fac=2.;
-      if (idy==0) fac = 1.0;
+      float fac=2.f;
+      if (idy==0) fac = 1.0f;
 
       cuComplex tmp = cuConjf( phi[idxyz] ) * phi[idxyz] *fac * volJac[idz] ;
-      p2[idxyz] = 0.5 * tmp.x;
+      p2[idxyz] = 0.5f * tmp.x;
 
     } else {
-      p2[idxyz] = 0.;
+      p2[idxyz] = 0.f;
     }
   }
 }
@@ -1464,21 +2055,20 @@ __global__ void Phi2_summand(float *p2, const cuComplex *phi, const float *volJa
 __global__ void Phi2_zonal_summand(float *p2, const cuComplex *phi, const float *volJac)
 {
   idXYZ; 
-  
-  unsigned int idxyz = get_idxyz(idx, idy, idz);
 
-  if (idy < nyc && idx < nx && idz < nz) { 
+  if (idy < naky && idx < nakx && idz < nz) { 
+    unsigned int idxyz = get_idxyz(idx, idy, idz);
     if (unmasked(idx, idy)) {    
       cuComplex tmp;
       float fac;
-      if (idy==0) fac = 1.0;
-      else fac = 0.0;  // zero out non-zonal modes
+      if (idy==0) fac = 1.0f;
+      else fac = 0.0f;  // zero out non-zonal modes
 
       tmp = cuConjf( phi[idxyz] ) * phi[idxyz] *fac * volJac[idz] ;
-      p2[idxyz] = 0.5 * tmp.x;
+      p2[idxyz] = 0.5f * tmp.x;
 
     } else {
-      p2[idxyz] = 0.;
+      p2[idxyz] = 0.f;
     }
   }
 }
@@ -1487,22 +2077,20 @@ __global__ void Wphi_summand(float* p2, const cuComplex* phi, const float* volJa
 {
   idXYZ;
   
-  if (idy < nyc && idx < nx && idz < nz) { 
+  if (idy < naky && idx < nakx && idz < nz) { 
     unsigned int idxyz = get_idxyz(idx, idy, idz);
     if (unmasked(idx, idy)) {    
-      float fac=2.;
-      if (idy==0) fac = 1.0;
+      float fac=2.f;
+      if (idy==0) fac = 1.0f;
 
       float b_s = kperp2[idxyz]*rho2_s;
-      // g0(b) is the exact Gamma_0. Using sum_l Jflr(l,b)^2 instead would make this term
+      // 1 - Gamma_0(b) with the exact Gamma_0. Using sum_l Jflr(l,b)^2 instead would make this term
       // consistent with the truncated Laguerre basis; the two differ at finite nl.
-      float g0_s = g0(b_s);
-
-      cuComplex tmp = cuConjf( phi[idxyz] ) * ( 1.0 - g0_s ) * phi[idxyz] * fac * volJac[idz];
-      p2[idxyz] = 0.5 * tmp.x;
+      cuComplex tmp = cuConjf( phi[idxyz] ) * one_minus_g0(b_s) * phi[idxyz] * fac * volJac[idz];
+      p2[idxyz] = 0.5f * tmp.x;
 
     } else {
-      p2[idxyz] = 0.;
+      p2[idxyz] = 0.f;
     }
   }
 }
@@ -1513,21 +2101,20 @@ __global__ void Wapar_summand(float* p2, const cuComplex* apar, const float* vol
   unsigned int idx = get_id2();
   unsigned int idz = get_id3();
 
-  unsigned int idxyz = idy + nyc*(idx + nx*idz);
-
-  if (idy < nyc && idx < nx && idz < nz) { 
+  if (idy < naky && idx < nakx && idz < nz) { 
+    unsigned int idxyz = get_idxyz(idx, idy, idz);
     if (unmasked(idx, idy)) {    
       cuComplex tmp;
-      float fac=2.;
-      if (idy==0) fac = 1.0;
+      float fac=2.f;
+      if (idy==0) fac = 1.0f;
 
       float kp2 = kperp2[idxyz]*bmag[idz]*bmag[idz];
 
       tmp = cuConjf( apar[idxyz] ) * kp2 * apar[idxyz] * fac * volJac[idz];
-      p2[idxyz] = 0.5 * tmp.x;
+      p2[idxyz] = 0.5f * tmp.x;
 
     } else {
-      p2[idxyz] = 0.;
+      p2[idxyz] = 0.f;
     }
   }
 }
@@ -1541,20 +2128,19 @@ __global__ void Wphi_summand_krehm(float* p2,
 {
   idXYZ;
   
-  if (idy < nyc && idx < nx && idz < nz) { 
+  if (idy < naky && idx < nakx && idz < nz) { 
     unsigned int idxyz = get_idxyz(idx, idy, idz);
     if (unmasked(idx, idy)) {    
-      float fac=2.;
-      if (idy==0) fac = 1.0;
+      float fac=2.f;
+      if (idy==0) fac = 1.0f;
 
-      float kperp2 = kx[idx]*kx[idx] + ky[idy]*ky[idy];
-      float gam0 = g0(kperp2*rho_i*rho_i/2.);
-
-      cuComplex tmp = cuConjf( phi[idxyz] ) * ( 1.0 - gam0 ) * phi[idxyz] * fac * volJac[idz];
-      p2[idxyz] = 0.5 * tmp.x * 2. / (rho_i * rho_i);
+      const float kx_val = kx[compact_kx_to_fft_kx(idx, nx, nakx)];
+      float kperp2 = kx_val*kx_val + ky[idy]*ky[idy];
+      cuComplex tmp = cuConjf( phi[idxyz] ) * one_minus_g0(kperp2*rho_i*rho_i/2.f) * phi[idxyz] * fac * volJac[idz];
+      p2[idxyz] = 0.5f * tmp.x * 2.f / (rho_i * rho_i);
 
     } else {
-      p2[idxyz] = 0.;
+      p2[idxyz] = 0.f;
     }
   }
 }
@@ -1570,23 +2156,27 @@ __global__ void Wapar_summand_krehm(float* p2,
 {
   idXYZ;
   
-  if (idy < nyc && idx < nx && idz<nz) {
+  if (idy < naky && idx < nakx && idz<nz) {
     unsigned int idxyz = get_idxyz(idx, idy, idz);
     if(unmasked(idx, idy)) {
-      float fac=2.;
-      if (idy==0) fac = 1.0;
+      float fac=2.f;
+      if (idy==0) fac = 1.0f;
 
-      float kperp2 = kx[idx]*kx[idx] + ky[idy]*ky[idy];
+      const float kx_val = kx[compact_kx_to_fft_kx(idx, nx, nakx)];
+      float kperp2 = kx_val*kx_val + ky[idy]*ky[idy];
       cuComplex apar_perturb = apar[idxyz]; // - apar_ext[idxyz];
       cuComplex tmp = kperp2 * cuConjf( apar_perturb ) * apar_perturb * fac;
-      p2[idxyz] = 0.5 * tmp.x;
+      p2[idxyz] = 0.5f * tmp.x;
     } else {
-      p2[idxyz] = 0.;
+      p2[idxyz] = 0.f;
     }
   }
 }
 
-# define Gh_(XYZ, L, M) g[(int) (XYZ) + nx*nyc*nz*((L) + nl*(M-m_lo))]
+// Plane M of g at (XYZ, L) on the rank holding m = 0; zero where that plane does not exist or is not held there
+// (hermite_planes_m0.h: FS-55, FS-56)
+# define Gh_(XYZ, L, M) (hermite_plane_held_m0((M), nm_glob, nm, m_ghost) ? \
+                         g[(int) (XYZ) + nakx*naky*nz*((L) + nl*(M-m_lo))] : make_cuComplex(0.f, 0.f))
 __global__ void heat_flux_summand(float* qflux,
                                   const cuComplex* phi,
                                   const cuComplex* apar,
@@ -1602,32 +2192,32 @@ __global__ void heat_flux_summand(float* qflux,
 {
   idXYZ;
   
-  if (idy < nyc && idx < nx && idz < nz) { 
+  if (idy < naky && idx < nakx && idz < nz) { 
     unsigned int idxyz = get_idxyz(idx, idy, idz);
     if (unmasked(idx, idy) && m_lo == 0) {    
       
-      cuComplex vPhi_r = make_cuComplex(0., ky[idy]) * phi[idxyz];
-      cuComplex vA_r   = make_cuComplex(0., ky[idy]) * apar[idxyz];
-      cuComplex vB_r   = make_cuComplex(0., ky[idy]) * bpar[idxyz];
+      cuComplex vPhi_r = make_cuComplex(0.f, ky[idy]) * phi[idxyz];
+      cuComplex vA_r   = make_cuComplex(0.f, ky[idy]) * apar[idxyz];
+      cuComplex vB_r   = make_cuComplex(0.f, ky[idy]) * bpar[idxyz];
     
       float b_s = kperp2[idxyz]*rho2_s;
     
       // sum over l
-      cuComplex p_bar = make_cuComplex(0.,0.);
-      cuComplex q_bar = make_cuComplex(0.,0.);
-      cuComplex qB_bar = make_cuComplex(0.,0.);
+      cuComplex p_bar = make_cuComplex(0.f,0.f);
+      cuComplex q_bar = make_cuComplex(0.f,0.f);
+      cuComplex qB_bar = make_cuComplex(0.f,0.f);
 
       for (int il=0; il < nl; il++) {
-	p_bar = p_bar + Jfac(il, b_s)*Gh_(idxyz, il, 0) + rsqrtf(2.)*Jflr(il, b_s)*Gh_(idxyz, il, 2);
-	q_bar = q_bar + Jfac(il, b_s)*Gh_(idxyz, il, 1) + Jflr(il, b_s)*(sqrtf(1.5)*Gh_(idxyz, il, 3)+ Gh_(idxyz, il, 1));
-	qB_bar = qB_bar + (Jfac(il, b_s)+Jfac(il-1,b_s))*Gh_(idxyz, il, 0) + rsqrtf(2.)*JflrB(il, b_s)*Gh_(idxyz, il, 2);
+	p_bar = p_bar + Jfac(il, b_s)*Gh_(idxyz, il, 0) + rsqrtf(2.f)*Jflr(il, b_s)*Gh_(idxyz, il, 2);
+	q_bar = q_bar + Jfac(il, b_s)*Gh_(idxyz, il, 1) + Jflr(il, b_s)*(sqrtf(1.5f)*Gh_(idxyz, il, 3)+ Gh_(idxyz, il, 1));
+	qB_bar = qB_bar + (Jfac(il, b_s)+Jfac(il-1,b_s))*Gh_(idxyz, il, 0) + rsqrtf(2.f)*JflrB(il, b_s)*Gh_(idxyz, il, 2);
       }
     
-      cuComplex fg = (cuConjf(vPhi_r) * p_bar - vts * cuConjf(vA_r) * q_bar + tzs * cuConjf(vB_r) * qB_bar) * 2. * flxJac[idz];
+      cuComplex fg = (cuConjf(vPhi_r) * p_bar - vts * cuConjf(vA_r) * q_bar + tzs * cuConjf(vB_r) * qB_bar) * 2.f * flxJac[idz];
       qflux[idxyz] = fg.x * pres;
 
     } else {
-      qflux[idxyz] = 0.;
+      qflux[idxyz] = 0.f;
     }
   }
 }
@@ -1641,26 +2231,26 @@ __global__ void heat_flux_ES_summand(float* qflux, const cuComplex* phi, const c
 
   cuComplex fg;
 
-  unsigned int idxyz = idy + nyc*(idx + nx*idz);
-  if (idy < nyc && idx < nx && idz < nz) { 
+  if (idy < naky && idx < nakx && idz < nz) { 
+    unsigned int idxyz = get_idxyz(idx, idy, idz);
     if (unmasked(idx, idy) && idy > 0 && m_lo == 0) {    
       
-      cuComplex vPhi_r = make_cuComplex(0., ky[idy]) * phi[idxyz];
+      cuComplex vPhi_r = make_cuComplex(0.f, ky[idy]) * phi[idxyz];
     
       float b_s = kperp2[idxyz]*rho2_s;
     
       // sum over l
-      cuComplex p_bar = make_cuComplex(0.,0.);
+      cuComplex p_bar = make_cuComplex(0.f,0.f);
 
       for (int il=0; il < nl; il++) {
-	p_bar = p_bar + Jfac(il, b_s)*Gh_(idxyz, il, 0) + rsqrtf(2.)*Jflr(il, b_s)*Gh_(idxyz, il, 2);
+	p_bar = p_bar + Jfac(il, b_s)*Gh_(idxyz, il, 0) + rsqrtf(2.f)*Jflr(il, b_s)*Gh_(idxyz, il, 2);
       }
     
-      fg = (cuConjf(vPhi_r) * p_bar) * 2. * flxJac[idz];
+      fg = (cuConjf(vPhi_r) * p_bar) * 2.f * flxJac[idz];
       qflux[idxyz] = fg.x * pres;
 
     } else {
-      qflux[idxyz] = 0.;
+      qflux[idxyz] = 0.f;
     }
   }
 }
@@ -1674,26 +2264,26 @@ __global__ void heat_flux_Apar_summand(float* qflux, const cuComplex* apar, cons
 
   cuComplex fg;
 
-  unsigned int idxyz = idy + nyc*(idx + nx*idz);
-  if (idy < nyc && idx < nx && idz < nz) { 
+  if (idy < naky && idx < nakx && idz < nz) { 
+    unsigned int idxyz = get_idxyz(idx, idy, idz);
     if (unmasked(idx, idy) && idy > 0 && m_lo == 0) {    
       
-      cuComplex vA_r = make_cuComplex(0., ky[idy]) * apar[idxyz];
+      cuComplex vA_r = make_cuComplex(0.f, ky[idy]) * apar[idxyz];
     
       float b_s = kperp2[idxyz]*rho2_s;
     
       // sum over l
-      cuComplex q_bar = make_cuComplex(0.,0.);
+      cuComplex q_bar = make_cuComplex(0.f,0.f);
 
       for (int il=0; il < nl; il++) {
-	q_bar = q_bar + Jfac(il, b_s)*Gh_(idxyz, il, 1) + Jflr(il, b_s)*(sqrtf(1.5)*Gh_(idxyz, il, 3)+ Gh_(idxyz, il, 1));
+	q_bar = q_bar + Jfac(il, b_s)*Gh_(idxyz, il, 1) + Jflr(il, b_s)*(sqrtf(1.5f)*Gh_(idxyz, il, 3)+ Gh_(idxyz, il, 1));
       }
     
-      fg = (- vts * cuConjf(vA_r) * q_bar) * 2. * flxJac[idz];
+      fg = (- vts * cuConjf(vA_r) * q_bar) * 2.f * flxJac[idz];
       qflux[idxyz] = fg.x * pres;
 
     } else {
-      qflux[idxyz] = 0.;
+      qflux[idxyz] = 0.f;
     }
   }
 }
@@ -1707,26 +2297,26 @@ __global__ void heat_flux_Bpar_summand(float* qflux, const cuComplex* bpar, cons
 
   cuComplex fg;
 
-  unsigned int idxyz = idy + nyc*(idx + nx*idz);
-  if (idy < nyc && idx < nx && idz < nz) { 
+  if (idy < naky && idx < nakx && idz < nz) { 
+    unsigned int idxyz = get_idxyz(idx, idy, idz);
     if (unmasked(idx, idy) && idy > 0 && m_lo == 0) {    
       
-      cuComplex vB_r = make_cuComplex(0., ky[idy]) * bpar[idxyz];
+      cuComplex vB_r = make_cuComplex(0.f, ky[idy]) * bpar[idxyz];
     
       float b_s = kperp2[idxyz]*rho2_s;
     
       // sum over l
-      cuComplex qB_bar = make_cuComplex(0.,0.);
+      cuComplex qB_bar = make_cuComplex(0.f,0.f);
 
       for (int il=0; il < nl; il++) {
-	qB_bar = qB_bar + (Jfac(il, b_s)+Jfac(il-1,b_s))*Gh_(idxyz, il, 0) + rsqrtf(2.)*JflrB(il, b_s)*Gh_(idxyz, il, 2);
+	qB_bar = qB_bar + (Jfac(il, b_s)+Jfac(il-1,b_s))*Gh_(idxyz, il, 0) + rsqrtf(2.f)*JflrB(il, b_s)*Gh_(idxyz, il, 2);
       }
     
-      fg = (tzs * cuConjf(vB_r) * qB_bar) * 2. * flxJac[idz];
+      fg = (tzs * cuConjf(vB_r) * qB_bar) * 2.f * flxJac[idz];
       qflux[idxyz] = fg.x * pres;
 
     } else {
-      qflux[idxyz] = 0.;
+      qflux[idxyz] = 0.f;
     }
   }
 }
@@ -1746,20 +2336,20 @@ __global__ void particle_flux_summand(float* pflux,
 {
   idXYZ; 
   
-  if (idy < nyc && idx < nx && idz < nz && m_lo==0) { 
+  if (idy < naky && idx < nakx && idz < nz) { 
     unsigned int idxyz = get_idxyz(idx, idy, idz);
-    if (unmasked(idx, idy) && idy > 0) {    
+    if (m_lo == 0 && unmasked(idx, idy) && idy > 0) {    
       
-      cuComplex vPhi_r = make_cuComplex(0., ky[idy]) * phi[idxyz];
-      cuComplex vA_r = make_cuComplex(0., ky[idy]) * apar[idxyz];
-      cuComplex vB_r = make_cuComplex(0., ky[idy]) * bpar[idxyz];
+      cuComplex vPhi_r = make_cuComplex(0.f, ky[idy]) * phi[idxyz];
+      cuComplex vA_r = make_cuComplex(0.f, ky[idy]) * apar[idxyz];
+      cuComplex vB_r = make_cuComplex(0.f, ky[idy]) * bpar[idxyz];
     
       float b_s = kperp2[idxyz]*rho2_s;
     
       // sum over l
-      cuComplex n_bar = make_cuComplex(0.,0.);
-      cuComplex u_bar = make_cuComplex(0.,0.);
-      cuComplex uB_bar = make_cuComplex(0.,0.);
+      cuComplex n_bar = make_cuComplex(0.f,0.f);
+      cuComplex u_bar = make_cuComplex(0.f,0.f);
+      cuComplex uB_bar = make_cuComplex(0.f,0.f);
 
       for (int il=0; il < nl; il++) {
 	n_bar = n_bar + Jflr(il, b_s)*Gh_(idxyz, il, 0);
@@ -1767,11 +2357,11 @@ __global__ void particle_flux_summand(float* pflux,
 	uB_bar = uB_bar + JflrB(il, b_s)*Gh_(idxyz, il, 0);
       }
     
-      cuComplex fg = (cuConjf(vPhi_r) * n_bar - vts*cuConjf(vA_r)*u_bar + tzs*cuConjf(vB_r)*uB_bar) * 2. * flxJac[idz];
+      cuComplex fg = (cuConjf(vPhi_r) * n_bar - vts*cuConjf(vA_r)*u_bar + tzs*cuConjf(vB_r)*uB_bar) * 2.f * flxJac[idz];
       pflux[idxyz] = fg.x * n_s;
 
     } else {
-      pflux[idxyz] = 0.;
+      pflux[idxyz] = 0.f;
     }
   }
 }
@@ -1789,26 +2379,26 @@ __global__ void particle_flux_ES_summand(float* pflux,
 {
   idXYZ; 
   
-  if (idy < nyc && idx < nx && idz < nz && m_lo==0) { 
+  if (idy < naky && idx < nakx && idz < nz) { 
     unsigned int idxyz = get_idxyz(idx, idy, idz);
-    if (unmasked(idx, idy) && idy > 0) {    
+    if (m_lo == 0 && unmasked(idx, idy) && idy > 0) {    
       
-      cuComplex vPhi_r = make_cuComplex(0., ky[idy]) * phi[idxyz];
+      cuComplex vPhi_r = make_cuComplex(0.f, ky[idy]) * phi[idxyz];
     
       float b_s = kperp2[idxyz]*rho2_s;
     
       // sum over l
-      cuComplex n_bar = make_cuComplex(0.,0.);
+      cuComplex n_bar = make_cuComplex(0.f,0.f);
 
       for (int il=0; il < nl; il++) {
 	n_bar = n_bar + Jflr(il, b_s)*Gh_(idxyz, il, 0);
       }
     
-      cuComplex fg = (cuConjf(vPhi_r) * n_bar) * 2. * flxJac[idz];
+      cuComplex fg = (cuConjf(vPhi_r) * n_bar) * 2.f * flxJac[idz];
       pflux[idxyz] = fg.x * n_s;
 
     } else {
-      pflux[idxyz] = 0.;
+      pflux[idxyz] = 0.f;
     }
   }
 }
@@ -1826,26 +2416,26 @@ __global__ void particle_flux_Apar_summand(float* pflux,
 {
   idXYZ; 
   
-  if (idy < nyc && idx < nx && idz < nz && m_lo==0) { 
+  if (idy < naky && idx < nakx && idz < nz) { 
     unsigned int idxyz = get_idxyz(idx, idy, idz);
-    if (unmasked(idx, idy) && idy > 0) {    
+    if (m_lo == 0 && unmasked(idx, idy) && idy > 0) {    
       
-      cuComplex vA_r = make_cuComplex(0., ky[idy]) * apar[idxyz];
+      cuComplex vA_r = make_cuComplex(0.f, ky[idy]) * apar[idxyz];
     
       float b_s = kperp2[idxyz]*rho2_s;
     
       // sum over l
-      cuComplex u_bar = make_cuComplex(0.,0.);
+      cuComplex u_bar = make_cuComplex(0.f,0.f);
 
       for (int il=0; il < nl; il++) {
 	u_bar = u_bar + Jflr(il, b_s)*Gh_(idxyz, il, 1);
       }
     
-      cuComplex fg = (- vts*cuConjf(vA_r)*u_bar) * 2. * flxJac[idz];
+      cuComplex fg = (- vts*cuConjf(vA_r)*u_bar) * 2.f * flxJac[idz];
       pflux[idxyz] = fg.x * n_s;
 
     } else {
-      pflux[idxyz] = 0.;
+      pflux[idxyz] = 0.f;
     }
   }
 }
@@ -1863,26 +2453,26 @@ __global__ void particle_flux_Bpar_summand(float* pflux,
 {
   idXYZ; 
   
-  if (idy < nyc && idx < nx && idz < nz && m_lo==0) { 
+  if (idy < naky && idx < nakx && idz < nz) { 
     unsigned int idxyz = get_idxyz(idx, idy, idz);
-    if (unmasked(idx, idy) && idy > 0) {    
+    if (m_lo == 0 && unmasked(idx, idy) && idy > 0) {    
       
-      cuComplex vB_r = make_cuComplex(0., ky[idy]) * bpar[idxyz];
+      cuComplex vB_r = make_cuComplex(0.f, ky[idy]) * bpar[idxyz];
     
       float b_s = kperp2[idxyz]*rho2_s;
     
       // sum over l
-      cuComplex uB_bar = make_cuComplex(0.,0.);
+      cuComplex uB_bar = make_cuComplex(0.f,0.f);
 
       for (int il=0; il < nl; il++) {
 	uB_bar = uB_bar + JflrB(il, b_s)*Gh_(idxyz, il, 0);
       }
     
-      cuComplex fg = (tzs*cuConjf(vB_r)*uB_bar) * 2. * flxJac[idz];
+      cuComplex fg = (tzs*cuConjf(vB_r)*uB_bar) * 2.f * flxJac[idz];
       pflux[idxyz] = fg.x * n_s;
 
     } else {
-      pflux[idxyz] = 0.;
+      pflux[idxyz] = 0.f;
     }
   }
 }
@@ -1893,60 +2483,68 @@ __global__ void turbulent_heating_summand(float* heat, const cuComplex* phi, con
 {
   idXYZ; 
   
-  if (idy < nyc && idx < nx && idz < nz && m_lo==0 && unmasked(idx, idy)) { 
+  if (idy < naky && idx < nakx && idz < nz) { 
     unsigned int idxyz = get_idxyz(idx, idy, idz);
+    if (m_lo == 0 && unmasked(idx, idy)) {
 
-    const cuComplex phi_ = phi[idxyz];
-    const cuComplex apar_ = apar[idxyz];
-    const cuComplex bpar_ = bpar[idxyz];
-    const cuComplex phi_old_ = phi_old[idxyz];
-    const cuComplex apar_old_ = apar_old[idxyz];
-    const cuComplex bpar_old_ = bpar_old[idxyz];
-    const cuComplex dPhidt = (phi_ - phi_old_)/dt;
-    const cuComplex dAdt = (apar_ - apar_old_)/dt;
-    const cuComplex dBdt = (bpar_ - bpar_old_)/dt;
+      const cuComplex phi_ = phi[idxyz];
+      const cuComplex apar_ = apar[idxyz];
+      const cuComplex bpar_ = bpar[idxyz];
+      const cuComplex phi_old_ = phi_old[idxyz];
+      const cuComplex apar_old_ = apar_old[idxyz];
+      const cuComplex bpar_old_ = bpar_old[idxyz];
+      const cuComplex dPhidt = (phi_ - phi_old_)/dt;
+      const cuComplex dAdt = (apar_ - apar_old_)/dt;
+      const cuComplex dBdt = (bpar_ - bpar_old_)/dt;
 
-    const float rho2_ = sp.rho2;
-    const float vt_ = sp.vt;
-    const float zt_ = sp.zt;
-    const float tz_ = sp.tz;
-    const float nz_ = sp.nz;
-    const float b_s = kperp2[idxyz]*rho2_;
-    
-    // sum over l
-    cuComplex n_bar = make_cuComplex(0.,0.);
-    cuComplex u_bar = make_cuComplex(0.,0.);
-    cuComplex uB_bar = make_cuComplex(0.,0.);
-    cuComplex n_bar_old = make_cuComplex(0.,0.);
-    cuComplex u_bar_old = make_cuComplex(0.,0.);
-    cuComplex uB_bar_old = make_cuComplex(0.,0.);
+      const float rho2_ = sp.rho2;
+      const float vt_ = sp.vt;
+      const float zt_ = sp.zt;
+      const float tz_ = sp.tz;
+      const float nz_ = sp.nz;
+      const float b_s = kperp2[idxyz]*rho2_;
+      
+      // sum over l
+      cuComplex n_bar = make_cuComplex(0.f,0.f);
+      cuComplex u_bar = make_cuComplex(0.f,0.f);
+      cuComplex uB_bar = make_cuComplex(0.f,0.f);
+      cuComplex n_bar_old = make_cuComplex(0.f,0.f);
+      cuComplex u_bar_old = make_cuComplex(0.f,0.f);
+      cuComplex uB_bar_old = make_cuComplex(0.f,0.f);
 
-    for (int il=0; il < nl; il++) { 
-      unsigned int idxyz_l0 = idxyz + nx*nyc*nz*(il + nl*(0 - m_lo));
-      unsigned int idxyz_l1 = idxyz + nx*nyc*nz*(il + nl*(1 - m_lo));
-      cuComplex H_l0_old = g_old[idxyz_l0] + zt_*Jflr(il, b_s)*phi_old_ + JflrB(il, b_s)*bpar_old_;
-      cuComplex H_l1_old = g_old[idxyz_l1] - zt_*vt_*Jflr(il, b_s)*apar_old_;
+      for (int il=0; il < nl; il++) { 
+        unsigned int idxyz_l0 = idxyz + nakx*naky*nz*(il + nl*(0 - m_lo));
+        unsigned int idxyz_l1 = idxyz + nakx*naky*nz*(il + nl*(1 - m_lo));
+        // plane m = 1 is zero for nhermite = 1 (hermite_planes_m0.h, FS-56)
+        const bool m1_held = hermite_plane_held_m0(1, nm_glob, nm, m_ghost);
+        const cuComplex g_l1_old = m1_held ? g_old[idxyz_l1] : make_cuComplex(0.f, 0.f);
+        const cuComplex g_l1 = m1_held ? g[idxyz_l1] : make_cuComplex(0.f, 0.f);
+        cuComplex H_l0_old = g_old[idxyz_l0] + zt_*Jflr(il, b_s)*phi_old_ + JflrB(il, b_s)*bpar_old_;
+        cuComplex H_l1_old = g_l1_old - zt_*vt_*Jflr(il, b_s)*apar_old_;
+        
+        cuComplex H_l0 = g[idxyz_l0] + zt_*Jflr(il, b_s)*phi_ + JflrB(il, b_s)*bpar_;
+        cuComplex H_l1 = g_l1 - zt_*vt_*Jflr(il, b_s)*apar_;
+        
+        n_bar_old = n_bar_old + Jflr(il, b_s)*H_l0_old;
+        u_bar_old = u_bar_old + Jflr(il, b_s)*H_l1_old;
+        uB_bar_old = uB_bar_old + JflrB(il, b_s)*H_l0_old;
+        
+        n_bar = n_bar + Jflr(il, b_s)*H_l0;
+        u_bar = u_bar + Jflr(il, b_s)*H_l1;
+        uB_bar = uB_bar + JflrB(il, b_s)*H_l0;
+      }
+      cuComplex dn_bardt = (n_bar - n_bar_old)/dt;
+      cuComplex du_bardt = (u_bar - u_bar_old)/dt;
+      cuComplex duB_bardt = (uB_bar - uB_bar_old)/dt;
       
-      cuComplex H_l0 = g[idxyz_l0] + zt_*Jflr(il, b_s)*phi_ + JflrB(il, b_s)*bpar_;
-      cuComplex H_l1 = g[idxyz_l1] - zt_*vt_*Jflr(il, b_s)*apar_;
-      
-      n_bar_old = n_bar_old + Jflr(il, b_s)*H_l0_old;
-      u_bar_old = u_bar_old + Jflr(il, b_s)*H_l1_old;
-      uB_bar_old = uB_bar_old + JflrB(il, b_s)*H_l0_old;
-      
-      n_bar = n_bar + Jflr(il, b_s)*H_l0;
-      u_bar = u_bar + Jflr(il, b_s)*H_l1;
-      uB_bar = uB_bar + JflrB(il, b_s)*H_l0;
+      float fac = 2.0f;
+      if (idy==0) fac = 1.0f;
+      cuComplex h_dchidt = (cuConjf(dPhidt) * n_bar_old - vt_*cuConjf(dAdt)*u_bar_old + tz_*cuConjf(dBdt)*uB_bar_old) * fac * volJac[idz];
+      cuComplex chi_dhdt = (cuConjf(phi_old_) * dn_bardt - vt_*cuConjf(apar_old_)*du_bardt + tz_*cuConjf(bpar_old_)*duB_bardt) * fac * volJac[idz];
+      heat[idxyz] = 0.5f * (h_dchidt.x - chi_dhdt.x) * nz_;
+    } else {
+      heat[idxyz] = 0.f;
     }
-    cuComplex dn_bardt = (n_bar - n_bar_old)/dt;
-    cuComplex du_bardt = (u_bar - u_bar_old)/dt;
-    cuComplex duB_bardt = (uB_bar - uB_bar_old)/dt;
-    
-    float fac = 2.0;
-    if (idy==0) fac = 1.0;
-    cuComplex h_dchidt = (cuConjf(dPhidt) * n_bar_old - vt_*cuConjf(dAdt)*u_bar_old + tz_*cuConjf(dBdt)*uB_bar_old) * fac * volJac[idz];
-    cuComplex chi_dhdt = (cuConjf(phi_old_) * dn_bardt - vt_*cuConjf(apar_old_)*du_bardt + tz_*cuConjf(bpar_old_)*duB_bardt) * fac * volJac[idz];
-    heat[idxyz] = 0.5 * (h_dchidt.x - chi_dhdt.x) * nz_;
   }
 }
 
@@ -1955,17 +2553,22 @@ __global__ void calc_n_bar(cuComplex* n_bar, cuComplex* g, const cuComplex* phi,
   unsigned int idy = get_id1();
   unsigned int idx = get_id2();
   unsigned int idz = get_id3();
-  unsigned int idxyz = idy + nyc*(idx + nx*idz);
 
-  if (idy < nyc && idx < nx && idz < nz && m_lo==0 && unmasked(idx,idy) && idy>0) { 
-    const float b_ = kperp2[idxyz]*sp.rho2;
-    const float zt_ = sp.zt;
-    n_bar[idxyz] = make_cuComplex(0.,0.);
-    cuComplex phi_ = phi[idxyz];
-    cuComplex bpar_ = bpar[idxyz];
-    for (int il=0; il < nl; il++) {
-      cuComplex H0 = Gh_(idxyz, il, 0) + zt_*Jflr(il, b_)*phi_ + JflrB(il, b_)*bpar_;
-      n_bar[idxyz] = n_bar[idxyz] + Jflr(il, b_)*H0;
+  if (idy < naky && idx < nakx && idz < nz) {
+    unsigned int idxyz = get_idxyz(idx, idy, idz);
+    if (m_lo==0 && unmasked(idx,idy) && idy>0) { 
+      const float b_ = kperp2[idxyz]*sp.rho2;
+      const float zt_ = sp.zt;
+      cuComplex sum = make_cuComplex(0.f,0.f);
+      cuComplex phi_ = phi[idxyz];
+      cuComplex bpar_ = bpar[idxyz];
+      for (int il=0; il < nl; il++) {
+        cuComplex H0 = Gh_(idxyz, il, 0) + zt_*Jflr(il, b_)*phi_ + JflrB(il, b_)*bpar_;
+        sum = sum + Jflr(il, b_)*H0;
+      }
+      n_bar[idxyz] = sum;
+    } else {
+      n_bar[idxyz] = make_cuComplex(0.f, 0.f);
     }
   }
 }
@@ -1975,17 +2578,22 @@ __global__ void calc_upar_bar(cuComplex* upar_bar, cuComplex* g, const cuComplex
   unsigned int idy = get_id1();
   unsigned int idx = get_id2();
   unsigned int idz = get_id3();
-  unsigned int idxyz = idy + nyc*(idx + nx*idz);
 
-  if (idy < nyc && idx < nx && idz < nz && m_lo==0 && unmasked(idx,idy) && idy>0) { 
-    const float b_ = kperp2[idxyz]*sp.rho2;
-    const float zt_ = sp.zt;
-    const float vt_ = sp.vt;
-    upar_bar[idxyz] = make_cuComplex(0.,0.);
-    cuComplex apar_ = apar[idxyz];
-    for (int il=0; il < nl; il++) {
-      cuComplex H1 = Gh_(idxyz, il, 1) - zt_*vt_*Jflr(il, b_)*apar_;
-      upar_bar[idxyz] = upar_bar[idxyz] + Jflr(il, b_)*H1;
+  if (idy < naky && idx < nakx && idz < nz) {
+    unsigned int idxyz = get_idxyz(idx, idy, idz);
+    if (m_lo==0 && unmasked(idx,idy) && idy>0) { 
+      const float b_ = kperp2[idxyz]*sp.rho2;
+      const float zt_ = sp.zt;
+      const float vt_ = sp.vt;
+      cuComplex sum = make_cuComplex(0.f,0.f);
+      cuComplex apar_ = apar[idxyz];
+      for (int il=0; il < nl; il++) {
+        cuComplex H1 = Gh_(idxyz, il, 1) - zt_*vt_*Jflr(il, b_)*apar_;
+        sum = sum + Jflr(il, b_)*H1;
+      }
+      upar_bar[idxyz] = sum;
+    } else {
+      upar_bar[idxyz] = make_cuComplex(0.f, 0.f);
     }
   }
 }
@@ -1995,19 +2603,23 @@ __global__ void calc_uperp_bar(cuComplex* uperp_bar, cuComplex* g, const cuCompl
   unsigned int idy = get_id1();
   unsigned int idx = get_id2();
   unsigned int idz = get_id3();
-  unsigned int idxyz = idy + nyc*(idx + nx*idz);
 
-  if (idy < nyc && idx < nx && idz < nz && m_lo==0 && unmasked(idx,idy) && idy>0) { 
-    const float b_ = kperp2[idxyz]*sp.rho2;
-    const float zt_ = sp.zt;
-    uperp_bar[idxyz] = make_cuComplex(0.,0.);
-    cuComplex phi_ = phi[idxyz];
-    cuComplex bpar_ = bpar[idxyz];
-    for (int il=0; il < nl; il++) {
-      cuComplex H0 = Gh_(idxyz, il, 0) + zt_*Jflr(il, b_)*phi_ + JflrB(il, b_)*bpar_;
-      uperp_bar[idxyz] = uperp_bar[idxyz] + JflrB(il, b_)*H0;
+  if (idy < naky && idx < nakx && idz < nz) {
+    unsigned int idxyz = get_idxyz(idx, idy, idz);
+    if (m_lo==0 && unmasked(idx,idy) && idy>0) { 
+      const float b_ = kperp2[idxyz]*sp.rho2;
+      const float zt_ = sp.zt;
+      cuComplex sum = make_cuComplex(0.f,0.f);
+      cuComplex phi_ = phi[idxyz];
+      cuComplex bpar_ = bpar[idxyz];
+      for (int il=0; il < nl; il++) {
+        cuComplex H0 = Gh_(idxyz, il, 0) + zt_*Jflr(il, b_)*phi_ + JflrB(il, b_)*bpar_;
+        sum = sum + JflrB(il, b_)*H0;
+      }
+      uperp_bar[idxyz] = sum*sqrtf(b_);
+    } else {
+      uperp_bar[idxyz] = make_cuComplex(0.f, 0.f);
     }
-    uperp_bar[idxyz] = uperp_bar[idxyz]*sqrtf(b_);
   }
 }
 
@@ -2016,20 +2628,24 @@ __global__ void calc_T_bar(cuComplex* T_bar, cuComplex* g, const cuComplex* phi,
   unsigned int idy = get_id1();
   unsigned int idx = get_id2();
   unsigned int idz = get_id3();
-  unsigned int idxyz = idy + nyc*(idx + nx*idz);
 
-  if (idy < nyc && idx < nx && idz < nz && m_lo==0 && unmasked(idx,idy) && idy>0) { 
-    const float b_ = kperp2[idxyz]*sp.rho2;
-    const float zt_ = sp.zt;
-    T_bar[idxyz] = make_cuComplex(0.,0.);
-    cuComplex phi_ = phi[idxyz];
-    cuComplex bpar_ = bpar[idxyz];
-    for (int l=0; l < nl; l++) {
-      cuComplex H0 = Gh_(idxyz, l, 0) + zt_*Jflr(l, b_)*phi_ + JflrB(l, b_)*bpar_;
-      cuComplex H2 = Gh_(idxyz, l, 2);
-      T_bar[idxyz] = T_bar[idxyz] + JflrA(l, b_)*H0 + rsqrtf(2.)*Jflr(l, b_)*H2;
+  if (idy < naky && idx < nakx && idz < nz) {
+    unsigned int idxyz = get_idxyz(idx, idy, idz);
+    if (m_lo==0 && unmasked(idx,idy) && idy>0) { 
+      const float b_ = kperp2[idxyz]*sp.rho2;
+      const float zt_ = sp.zt;
+      cuComplex sum = make_cuComplex(0.f,0.f);
+      cuComplex phi_ = phi[idxyz];
+      cuComplex bpar_ = bpar[idxyz];
+      for (int l=0; l < nl; l++) {
+        cuComplex H0 = Gh_(idxyz, l, 0) + zt_*Jflr(l, b_)*phi_ + JflrB(l, b_)*bpar_;
+        cuComplex H2 = Gh_(idxyz, l, 2);
+        sum = sum + JflrA(l, b_)*H0 + rsqrtf(2.f)*Jflr(l, b_)*H2;
+      }
+      T_bar[idxyz] = sum*(2.f/3.f);
+    } else {
+      T_bar[idxyz] = make_cuComplex(0.f, 0.f);
     }
-    T_bar[idxyz] = T_bar[idxyz]*2./3.;
   }
 }
 
@@ -2089,6 +2705,22 @@ __global__ void kInit(float* kx,
   }
 }
 
+// Calls f(J_l, g[ig0 + stride*l]) for l = 0 .. n-1 in that order, with J_l = Jflr(l, b) from one walk of
+// JflrRecurrence (n - 1 steps, where n calls of Jflr walk n(n-1)/2) and the load of g issued before each step.
+template <typename F>
+static __device__ __forceinline__ void for_each_jflr_g(const float b, const unsigned int n, const cuComplex* g,
+                                                       const unsigned int ig0, const unsigned int stride, F f)
+{
+  JflrRecurrence r(b);
+  for (unsigned int l = 0; l < n; l++) {
+    const cuComplex gl = g[ig0 + stride*l];
+    if (l > 0) r.step(l);
+    f(r.value(), gl);
+  }
+}
+
+// The three field-solve moments below add sum_l (J factor)_l g_{l,m} to the moment in increasing l, in a register,
+// with one load and one store of the moment per point. g's (l, m) plane starts at nakx*naky*nz*(l + nl*m_local).
 __global__ void real_space_density(cuComplex* nbar, const cuComplex* g, const float *kperp2, const specie sp)
 {
   idXYZ;
@@ -2097,12 +2729,14 @@ __global__ void real_space_density(cuComplex* nbar, const cuComplex* g, const fl
     unsigned int idxyz = get_idxyz(idx, idy, idz);
 
     const float b_s = kperp2[idxyz] * sp.rho2;
-    for (unsigned int l=0; l < nl; l++) {
-      unsigned int m = 0; // only m=0 components needed here
-      unsigned int m_local = m - m_lo;
-      unsigned int ig = idxyz + nx*nyc*nz*(l + nl*m_local);
-      nbar[idxyz] = nbar[idxyz] + Jflr(l, b_s) * g[ig] * sp.nz;
-    }
+    unsigned int m = 0; // only m=0 components needed here
+    unsigned int m_local = m - m_lo;
+    const unsigned int slab = nakx*naky*nz;
+    cuComplex acc = nbar[idxyz];
+    for_each_jflr_g(b_s, nl, g, idxyz + slab*nl*m_local, slab, [&](const float J, const cuComplex gl) {
+      acc = acc + J * gl * sp.nz;
+    });
+    nbar[idxyz] = acc;
   }
 }
 
@@ -2113,13 +2747,15 @@ __global__ void real_space_par_current(cuComplex* jbar, const cuComplex* g, cons
   if (unmasked(idx, idy) && idz < nz) {
     unsigned int idxyz = get_idxyz(idx, idy, idz);
     const float b_s = kperp2[idxyz] * sp.rho2;
-    for (unsigned int l=0; l < nl; l++) {
-      unsigned int m = 1; // only m=1 components needed here
-      unsigned int m_local = m - m_lo;
-      unsigned int ig = idxyz + nx*nyc*nz*(l + nl*m_local);
+    unsigned int m = 1; // only m=1 components needed here
+    unsigned int m_local = m - m_lo;
+    const unsigned int slab = nakx*naky*nz;
+    cuComplex acc = jbar[idxyz];
+    for_each_jflr_g(b_s, nl, g, idxyz + slab*nl*m_local, slab, [&](const float J, const cuComplex gl) {
       // jparfac = beta_ref/2*Z_s*n_s*v_ts
-      jbar[idxyz] = jbar[idxyz] + Jflr(l, b_s) * g[ig] * sp.jparfac;
-    }
+      acc = acc + J * gl * sp.jparfac;
+    });
+    jbar[idxyz] = acc;
   }
 }
 
@@ -2131,13 +2767,52 @@ __global__ void real_space_perp_current(cuComplex* jbar, const cuComplex* g,
   if (unmasked(idx, idy) && idz < nz) {
     unsigned int idxyz = get_idxyz(idx, idy, idz);
     const float b_s = kperp2[idxyz] * sp.rho2;
-    for (unsigned int l=0; l < nl; l++) {
-      unsigned int m = 0; // only m=0 components needed here
-      unsigned int m_local = m - m_lo;
-      unsigned int ig = idxyz + nx*nyc*nz*(l + nl*m_local);
-      // jperpfac = -beta_ref/2*n_s*T_s
-      jbar[idxyz] = jbar[idxyz] + JflrB(l, b_s) * bmagInv[idz]*bmagInv[idz] * g[ig] * sp.jperpfac;
+    const float bI = bmagInv[idz];
+    unsigned int m = 0; // only m=0 components needed here
+    unsigned int m_local = m - m_lo;
+    const unsigned int slab = nakx*naky*nz;
+    cuComplex acc = jbar[idxyz];
+    float Jm1 = 0.f; // Jflr(-1, b)
+    for_each_jflr_g(b_s, nl, g, idxyz + slab*nl*m_local, slab, [&](const float J, const cuComplex gl) {
+      // jperpfac = -beta_ref/2*n_s*T_s; JFLR_B(J_l, J_{l-1}) is JflrB(l, b)
+      acc = acc + JFLR_B(J, Jm1) * bI*bI * gl * sp.jperpfac;
+      Jm1 = J;
+    });
+    jbar[idxyz] = acc;
+  }
+}
+
+__global__ void real_space_field_moments(cuComplex* nbar, cuComplex* jparbar, cuComplex* jperpbar,
+                                       const cuComplex* g, const float* kperp2, const float* bmagInv, const specie sp)
+{
+  idXYZ;
+
+  if (unmasked(idx, idy) && idz < nz) {
+    const unsigned int idxyz = get_idxyz(idx, idy, idz);
+    const unsigned int slab = nakx*naky*nz;
+    const unsigned int m0_local = 0 - m_lo;
+    const unsigned int m1_local = 1 - m_lo;
+    const unsigned int ig0 = idxyz + slab*nl*m0_local;
+    const unsigned int ig1 = idxyz + slab*nl*m1_local;
+    const float b_s = kperp2[idxyz] * sp.rho2;
+    const float bI = jperpbar ? bmagInv[idz] : 0.f;
+    cuComplex density = nbar[idxyz];
+    cuComplex perpendicular = jperpbar ? jperpbar[idxyz] : make_cuComplex(0.f, 0.f);
+    cuComplex parallel = jparbar ? jparbar[idxyz] : make_cuComplex(0.f, 0.f);
+    float Jm1 = 0.f;
+    JflrRecurrence r(b_s);
+    for (unsigned int l = 0; l < nl; l++) {
+      const cuComplex g0 = g[ig0 + slab*l];
+      if (l > 0) r.step(l);
+      const float J = r.value();
+      density = density + J * g0 * sp.nz;
+      if (jperpbar) perpendicular = perpendicular + JFLR_B(J, Jm1) * bI*bI * g0 * sp.jperpfac;
+      if (jparbar) parallel = parallel + J * g[ig1 + slab*l] * sp.jparfac;
+      Jm1 = J;
     }
+    nbar[idxyz] = density;
+    if (jperpbar) jperpbar[idxyz] = perpendicular;
+    if (jparbar) jparbar[idxyz] = parallel;
   }
 }
 
@@ -2215,13 +2890,15 @@ __global__ void sum_solverFacs(float* qneutFacPhi,
     if (long_wavelength_GK) b_s = kperp2_ * sp.rho2_long_wavelength_GK;
     else b_s = kperp2_ * sp.rho2;
 
-    float g0_s = 0.;
-    float g01_s = 0.;
-    float g11_s = 0.;
+    float g0_s = 0.f;
+    float g0_tail = 0.f; // sum_{l>=1} J_l^2
+    float g01_s = 0.f;
+    float g11_s = 0.f;
     for (int l=0; l < nl; l++) {
       const float Jl = Jflr(l, b_s);
       const float JlB = JflrB(l, b_s);
       g0_s += Jl*Jl;
+      if (l > 0) g0_tail += Jl*Jl;
       g01_s += Jl*JlB;
       g11_s += JlB*JlB;
     }
@@ -2229,20 +2906,22 @@ __global__ void sum_solverFacs(float* qneutFacPhi,
     if (long_wavelength_GK) {
       qneutFacPhi[idxyz] += sp.nz*sp.zt * b_s;
     } else {
-      qneutFacPhi[idxyz] += sp.nz*sp.zt * ( 1. - g0_s );
+      // 1 - sum_l J_l^2 = (1 - J_0^2) - sum_{l>=1} J_l^2 with J_0^2 = exp(-b): -expm1f(-b) keeps full relative
+      // precision as b -> 0, where 1 - g0_s cancels (relative error 4.6e-2 at b = 1e-6 in fp32; finding D25).
+      qneutFacPhi[idxyz] += sp.nz*sp.zt * ( -expm1f(-b_s) - g0_tail );
     }
 
     if(fapar>0.) {
       // since kperp2 == kperp**2/B**2, need to multiply by bmag**2 to get kperp**2 for Ampere's law
       if (first) ampereParFac[idxyz] = kperp2_*bmag[idz]*bmag[idz]; 
-      ampereParFac[idxyz] += sp.nz*sp.z/sp.mass*beta/2. * g0_s ;
+      ampereParFac[idxyz] += sp.nz*sp.z/sp.mass*beta/2.f * g0_s ;
     }
 
     if(fbpar>0.) {
       qneutFacBpar[idxyz] += -sp.nz * g01_s;
-      amperePerpFacPhi[idxyz] += sp.nz*beta/2. * bmagInv[idz]*bmagInv[idz] * g01_s;
+      amperePerpFacPhi[idxyz] += sp.nz*beta/2.f * bmagInv[idz]*bmagInv[idz] * g01_s;
       if(first) amperePerpFacBpar[idxyz] = 1.;
-      amperePerpFacBpar[idxyz] += sp.nt*beta/2. * bmagInv[idz]*bmagInv[idz] * g11_s;
+      amperePerpFacBpar[idxyz] += sp.nt*beta/2.f * bmagInv[idz]*bmagInv[idz] * g11_s;
     }
   }
 }
@@ -2276,27 +2955,16 @@ __global__ void qneutAdiab_part2(cuComplex* Phi,
   if ( unmasked(idx, idy) && idz < nz) {
 
     unsigned int idxyz = get_idxyz(idx, idy, idz);
-    unsigned int idxy  = idy + nyc*idx;
+    unsigned int idxy  = idy + naky*idx;
 
     float pfilter2 = qneutDenom[idxyz];
 
-    // This is okay because PhiAvgNum_zSum is local to each thread
-    cuDoubleComplex PhiAvgNum_zSum;
-    PhiAvgNum_zSum.x = (double) 0.;
-    PhiAvgNum_zSum.y = (double) 0.;
-
-    // inefficient
-    for (int i=0; i < nz; i++) {
-      PhiAvgNum_zSum.x = (double) PhiAvgNum_zSum.x + PhiAvgNum_tmp[idxy + i*nx*nyc].x; // numerator of Eq. 3
-      PhiAvgNum_zSum.y = (double) PhiAvgNum_zSum.y + PhiAvgNum_tmp[idxy + i*nx*nyc].y;
-    }
-    
-    cuDoubleComplex PhiAvg;	
+    // flux-surface average <Phi>, nonzero only for zonal modes (ky = 0, kx != 0)
+    cuComplex PhiAvg = make_cuComplex(0.f, 0.f);
     if (idy == 0 && idx != 0) {
-      PhiAvg.x = PhiAvgNum_zSum.x/( (double) PhiAvgDenom[idx] ); // Eq. 3
-      PhiAvg.y = PhiAvgNum_zSum.y/( (double) PhiAvgDenom[idx] ); 
-    } else {
-      PhiAvg.x = 0.; PhiAvg.y = 0.;
+      cuComplex PhiAvgNum_zSum = make_cuComplex(0.f, 0.f); // numerator of Eq. 3
+      for (int i=0; i < nz; i++) PhiAvgNum_zSum = PhiAvgNum_zSum + PhiAvgNum_tmp[idxy + i*nakx*naky];
+      PhiAvg = PhiAvgNum_zSum / PhiAvgDenom[idx]; // Eq. 3
     }
 
     Phi[idxyz].x = fphi * ( nbar[idxyz].x + tau_fac * PhiAvg.x ) / (tau_fac + pfilter2); // Eq 4
@@ -2347,29 +3015,31 @@ __global__ void qneutAdiab(cuComplex* Phi, const cuComplex* nbar,
   }
 }
 
-__device__ void i_kzLinked(void *dataOut, size_t offset, cufftComplex element, void *kzData, void *sharedPtr)
+// i kz at point j = offset % n of the chain FFTs of a class (IkzChains); offset is the element's offset in the batch
+// of chains
+__device__ inline cuComplex i_kz_chain(const IkzChains* d, size_t offset)
 {
-  // kz could instead be derived from offset/nLinks arithmetic rather than indexing kzData,
-  // but that would require passing nLinks into the callback.
-  float *kz = (float*) kzData;
-  int nLinks = (int) lrintf(1./(zp*kz[1]));
-  unsigned int idz = offset % (nz*nLinks);
-  cuComplex Ikz = make_cuComplex(0., kz[idz]);
-  float normalization = (float) 1./(nz*nLinks);
+  return make_cuComplex(0., d->kz[offset % d->n]);
+}
+
+// data: the class's IkzChains
+__device__ void i_kzLinked(void *dataOut, size_t offset, cufftComplex element, void *data, void *sharedPtr)
+{
+  const IkzChains* d = (const IkzChains*) data;
+  cuComplex Ikz = i_kz_chain(d, offset);
+  float normalization = 1.f/d->n;
   ((cuComplex*)dataOut)[offset] = Ikz*element*normalization;
 }
 
 // JMH // note: to make NTFT version of functions related to grad_parallel, almost always just need to replace nLinks w nLinks/nz
 // since NTFT treats nLinks as number of grid points in a chain, not number of nz segments in a chain
 
-__device__ void i_kzLinkedNTFT(void *dataOut, size_t offset, cufftComplex element, void *kzData, void *sharedPtr) // JMH
+// data: the class's IkzChains (n = nLinks, the grid points of an NTFT chain)
+__device__ void i_kzLinkedNTFT(void *dataOut, size_t offset, cufftComplex element, void *data, void *sharedPtr) // JMH
 {
-  // kz[1] = nz/(zp * nLinks)
-  float *kz = (float*) kzData;
-  int nLinks = (int) lrintf(nz/(zp*kz[1]));
-  unsigned int idz = offset % (nLinks);
-  cuComplex Ikz = make_cuComplex(0., kz[idz]);
-  float normalization = (float) 1./(nLinks); // nLinks is number of grid points already
+  const IkzChains* d = (const IkzChains*) data;
+  cuComplex Ikz = i_kz_chain(d, offset);
+  float normalization = 1.f/d->n;
   ((cuComplex*)dataOut)[offset] = Ikz*element*normalization;
 }
 
@@ -2378,10 +3048,10 @@ __device__ void mkz2_Linked(void *dataOut, size_t offset, cufftComplex element, 
   // kz could instead be derived from offset/nLinks arithmetic rather than indexing kzData,
   // but that would require passing nLinks into the callback.
   float *kz = (float*) kzData;
-  int nLinks = (int) lrintf(1./(zp*kz[1]));
+  int nLinks = (int) lrintf(1.f/(zp*kz[1]));
   unsigned int idz = offset % (nz*nLinks);
   cuComplex Ikz = make_cuComplex(0., kz[idz]);
-  float normalization = (float) 1./(nz*nLinks);
+  float normalization = 1.f/(nz*nLinks);
   ((cuComplex*)dataOut)[offset] = Ikz*Ikz*element*normalization;
 }
 
@@ -2391,15 +3061,15 @@ __device__ void mkz2_LinkedNTFT(void *dataOut, size_t offset, cufftComplex eleme
   int nLinks = (int) lrintf(nz/(zp*kz[1]));
   unsigned int idz = offset % (nLinks);
   cuComplex Ikz = make_cuComplex(0., kz[idz]);
-  float normalization = (float) 1./(nLinks);
+  float normalization = 1.f/nLinks;
   ((cuComplex*)dataOut)[offset] = Ikz*Ikz*element*normalization;
 }
 
 __device__ void zfts_Linked(void *dataOut, size_t offset, cufftComplex element, void *kzData, void *sharedPtr)
 {
   float *kz  = (float*) kzData;
-  int nLinks = (int) lrintf(1./(zp*kz[1]));
-  float normalization = (float) 1./(nz*nLinks);
+  int nLinks = (int) lrintf(1.f/(zp*kz[1]));
+  float normalization = 1.f/(nz*nLinks);
   ((cuComplex*)dataOut)[offset] = element*normalization;
 }
 
@@ -2407,18 +3077,19 @@ __device__ void zfts_LinkedNTFT(void *dataOut, size_t offset, cufftComplex eleme
 {
   float *kz  = (float*) kzData;
   int nLinks = (int) lrintf(nz/(zp*kz[1]));
-  float normalization = (float) 1./(nLinks);
+  float normalization = 1.f/nLinks;
   ((cuComplex*)dataOut)[offset] = element*normalization;
 }
 
+// hyperData of the two hyperz callbacks: the {nLinks, p_hyper_z} pair of the plan's own class (one pair per class).
 __device__ void hyperkzLinked(void *dataOut, size_t offset, cufftComplex element, void *hyperData, void *sharedPtr)
 {
-  int *data = (int*) hyperData;
+  const int *data = (const int*) hyperData;
   int nLinks = data[0];
   int p_hyper_z = data[1];
   int nzL = nz*nLinks;
   unsigned int idz = offset % (nzL);
-  float zpnLinv = (float) 1./(zp*nLinks);
+  float zpnLinv = 1.f/(zp*nLinks);
 
   float kz;
   if (idz < nzL/2+1) {
@@ -2428,28 +3099,23 @@ __device__ void hyperkzLinked(void *dataOut, size_t offset, cufftComplex element
     kz = (float) -idzs * zpnLinv;
   }
   float kzmax = (nzL/2 *zpnLinv);
-  float hypkz = pow( fabsf(kz/kzmax), p_hyper_z);
+  float hypkz = powf( fabsf(kz/kzmax), (float) p_hyper_z);
 
-  float normalization = (float) 1./nzL;
+  float normalization = 1.f/nzL;
   ((cuComplex*)dataOut)[offset] = -hypkz*element*normalization;
 }
 
+// NTFT chain of nLinks grid points: wavenumber index j in (-nLinks/2, nLinks/2], kz = j*nz/(zp*nLinks), and
+// |kz|/kz_max = 2|j|/nLinks with kz_max = nz/(2*zp), the z-grid Nyquist wavenumber (as in hyperkzLinked).
 __device__ void hyperkzLinkedNTFT(void *dataOut, size_t offset, cufftComplex element, void *hyperData, void *sharedPtr)
 {
-  int *data = (int*) hyperData;
+  const int *data = (const int*) hyperData;
   int nLinks = data[0];
   int p_hyper_z = data[1];
-  unsigned int nzL = nLinks;
-  unsigned int idz = offset % (nzL);
-  float zpnLinv = (float) nz/zp*nLinks;
-  float hypkz;
-  if (idz < nzL/2+1) {
-    hypkz = powf((float) idz * zpnLinv / (nzL/2 * zpnLinv), p_hyper_z);
-  } else {
-    int idzs = idz-nzL;
-    hypkz = powf((float) idzs * zpnLinv / (nzL/2 * zpnLinv), p_hyper_z);
-  }
-  float normalization = (float) 1./nzL;
+  int idz = offset % nLinks;
+  int j = (idz < nLinks/2+1) ? idz : idz - nLinks;
+  float hypkz = powf(2.f*fabsf((float) j)/nLinks, (float) p_hyper_z);
+  float normalization = 1.f/nLinks;
   ((cuComplex*)dataOut)[offset] = -hypkz*element*normalization;
 }
 
@@ -2457,9 +3123,9 @@ __device__ void hyperkzLinkedNTFT(void *dataOut, size_t offset, cufftComplex ele
 __device__ void abs_kzLinked(void *dataOut, size_t offset, cufftComplex element, void *kzData, void *sharedPtr)
 {
   float *kz = (float*) kzData;
-  int nLinks = (int) lrintf(1./(zp*kz[1]));
+  int nLinks = (int) lrintf(1.f/(zp*kz[1]));
   unsigned int idz = offset % (nz*nLinks);
-  float normalization = (float) 1./(nz*nLinks);
+  float normalization = 1.f/(nz*nLinks);
   ((cuComplex*)dataOut)[offset] = abs(kz[idz])*element*normalization;
 }
 
@@ -2468,7 +3134,7 @@ __device__ void abs_kzLinkedNTFT(void *dataOut, size_t offset, cufftComplex elem
   float *kz = (float*) kzData;
   int nLinks = (int) lrintf(nz/(zp*kz[1]));
   unsigned int idz = offset % (nLinks);
-  float normalization = (float) 1./(nLinks);
+  float normalization = 1.f/nLinks;
   ((cuComplex*)dataOut)[offset] = abs(kz[idz])*element*normalization;
 }
 
@@ -2502,37 +3168,6 @@ __global__ void init_kzLinkedNTFT(float* kz, int nLinks, bool dealias_kz)
   }
 }
 
-__global__ void init_hyperkzLinked(float* hyperkz, int nLinks, bool dealias_kz, int p_hyper_z)
-{
-  int nzL = nz*nLinks;
-  for (int i=0; i < nzL; i++) {
-    if (i < nzL/2+1) {
-      hyperkz[i] = pow((float) i/(zp*nLinks), p_hyper_z);
-    } else {
-      hyperkz[i] = pow((float) (i-nzL)/(zp*nLinks), p_hyper_z);
-    }
-    if (dealias_kz) {
-      if (i > (nzL-1)/3 && i < nzL - (nzL-1)/3) {hyperkz[i] = 0.0;}
-    }
-  }
-}
-
-// JMH // is this used? doesn't look like it
-__global__ void init_hyperkzLinkedNTFT(float* hyperkz, int nLinks, bool dealias_kz, int p_hyper_z)
-{
-  int nzL = nLinks;
-  for (int i=0; i < nzL; i++) {
-    if (i < nzL/2+1) {
-      hyperkz[i] = pow((float) i*nz/(zp*nLinks), p_hyper_z);
-    } else {
-      hyperkz[i] = pow((float) nz*(i-nzL)/(zp*nLinks), p_hyper_z);
-    }
-    if (dealias_kz) {
-      if (i > (nzL-1)/3 && i < nzL - (nzL-1)/3) {hyperkz[i] = 0.0;}
-    }
-  }
-}
-
 __device__ cufftCallbackStoreC  zfts_Linked_callbackPtr = zfts_Linked;
 __device__ cufftCallbackStoreC  zfts_LinkedNTFT_callbackPtr = zfts_LinkedNTFT;
 __device__ cufftCallbackStoreC   i_kzLinked_callbackPtr = i_kzLinked;
@@ -2549,14 +3184,15 @@ __global__ void ikzLinked_kernel(cuComplex* __restrict__ G_linked,
 			  const int nLinks, const int nChains, const int nMoms, const float norm)
 {
   unsigned int idz  = get_id1();
-  unsigned int idk  = get_id2();
   unsigned int idlm = get_id3();
-  if (idz < nz && idk < nLinks*nChains && idlm < nMoms) {
-    unsigned int idlink = idz + nz*(idk + nLinks*nChains*idlm);
-    unsigned int idp = idk % nLinks;
-    float kz = kzLinked[idz + nz*idp];
-    cuComplex ikz = make_cuComplex(0, kz);
-    G_linked[idlink] = G_linked[idlink]*ikz*norm;
+  if (idz < nz && idlm < nMoms) {
+    for (const unsigned int idk : grid_stride_range_y(nLinks*nChains)) {
+      unsigned int idlink = idz + nz*(idk + nLinks*nChains*idlm);
+      unsigned int idp = idk % nLinks;
+      float kz = kzLinked[idz + nz*idp];
+      cuComplex ikz = make_cuComplex(0, kz);
+      G_linked[idlink] = G_linked[idlink]*ikz*norm;
+    }
   }
 }
 
@@ -2565,13 +3201,14 @@ __global__ void abskzLinked_kernel(cuComplex* __restrict__ G_linked,
 			  const int nLinks, const int nChains, const int nMoms, const float norm)
 {
   unsigned int idz  = get_id1();
-  unsigned int idk  = get_id2();
   unsigned int idlm = get_id3();
-  if (idz < nz && idk < nLinks*nChains && idlm < nMoms) {
-    unsigned int idlink = idz + nz*(idk + nLinks*nChains*idlm);
-    unsigned int idp = idk % nLinks;
-    float kz = abs(kzLinked[idz + nz*idp]);
-    G_linked[idlink] = G_linked[idlink]*kz*norm;
+  if (idz < nz && idlm < nMoms) {
+    for (const unsigned int idk : grid_stride_range_y(nLinks*nChains)) {
+      unsigned int idlink = idz + nz*(idk + nLinks*nChains*idlm);
+      unsigned int idp = idk % nLinks;
+      float kz = abs(kzLinked[idz + nz*idp]);
+      G_linked[idlink] = G_linked[idlink]*kz*norm;
+    }
   }
 }
 
@@ -2580,13 +3217,14 @@ __global__ void mkz2Linked_kernel(cuComplex* __restrict__ G_linked,
 			  const int nLinks, const int nChains, const int nMoms, const float norm)
 {
   unsigned int idz  = get_id1();
-  unsigned int idk  = get_id2();
   unsigned int idlm = get_id3();
-  if (idz < nz && idk < nLinks*nChains && idlm < nMoms) {
-    unsigned int idlink = idz + nz*(idk + nLinks*nChains*idlm);
-    unsigned int idp = idk % nLinks;
-    float kz = kzLinked[idz + nz*idp];
-    G_linked[idlink] = -G_linked[idlink]*kz*kz*norm;
+  if (idz < nz && idlm < nMoms) {
+    for (const unsigned int idk : grid_stride_range_y(nLinks*nChains)) {
+      unsigned int idlink = idz + nz*(idk + nLinks*nChains*idlm);
+      unsigned int idp = idk % nLinks;
+      float kz = kzLinked[idz + nz*idp];
+      G_linked[idlink] = -G_linked[idlink]*kz*kz*norm;
+    }
   }
 }
 
@@ -2595,15 +3233,16 @@ __global__ void hyperkzLinked_kernel(cuComplex* __restrict__ G_linked,
 			  const int nLinks, const int nChains, const int nMoms, const float norm, const int p_hyper_z)
 {
   unsigned int idz  = get_id1();
-  unsigned int idk  = get_id2();
   unsigned int idlm = get_id3();
-  if (idz < nz && idk < nLinks*nChains && idlm < nMoms) {
-    unsigned int idlink = idz + nz*(idk + nLinks*nChains*idlm);
-    unsigned int idp = idk % nLinks;
-    float kz = kzLinked[idz + nz*idp];
-    float kzmax = nz/zp/2.;
-    float hypkz = powf( fabsf(kz/kzmax), p_hyper_z);
-    G_linked[idlink] = -G_linked[idlink]*hypkz*norm;
+  if (idz < nz && idlm < nMoms) {
+    for (const unsigned int idk : grid_stride_range_y(nLinks*nChains)) {
+      unsigned int idlink = idz + nz*(idk + nLinks*nChains*idlm);
+      unsigned int idp = idk % nLinks;
+      float kz = kzLinked[idz + nz*idp];
+      float kzmax = nz/(2.f*zp); // z-grid Nyquist wavenumber; nz/zp/2 truncated when zp does not divide nz
+      float hypkz = powf( fabsf(kz/kzmax), p_hyper_z);
+      G_linked[idlink] = -G_linked[idlink]*hypkz*norm;
+    }
   }
 }
 
@@ -2616,34 +3255,17 @@ __global__ void linkedCopy(const cuComplex* __restrict__ G,
 			   int nMoms, float scalar)
 {
   unsigned int idz  = get_id1();
-  unsigned int idk  = get_id2();
   unsigned int idlm = get_id3();
 
   // idk = p + nLinks*n
-  if (idz < nz && idk < nLinks*nChains && idlm < nMoms) {
-    unsigned int idlink = idz + nz*(idk + nLinks*nChains*idlm);
-    unsigned int globalIdx = iky[idk] + nyc*(ikx[idk] + nx*(idz + nz*idlm));
-    // NRM: seems hopeless to make these accesses coalesced. how bad is it?
-    G_linked[idlink] = G[globalIdx]*scalar;
-  }
-}
-
-__global__ void linkedCopyBack(const cuComplex* __restrict__ G_linked,
-                               cuComplex* __restrict__ G,
-                               int nLinks,
-                               int nChains,
-                               const int* __restrict__ ikx,
-                               const int* __restrict__ iky,
-                               int nMoms)
-{
-  unsigned int idz  = get_id1();
-  unsigned int idpn = get_id2();
-  unsigned int idlm = get_id3();
-
-  if (idz < nz && idpn < nLinks*nChains && idlm < nMoms) {
-    unsigned int idlink = idz + nz*(idpn + nLinks*nChains*idlm);
-    unsigned int globalIdx = iky[idpn] + nyc*(ikx[idpn] + nx*(idz + nz*idlm));
-    G[globalIdx] = G_linked[idlink];
+  if (idz < nz && idlm < nMoms) {
+    for (const unsigned int idk : grid_stride_range_y(nLinks*nChains)) {
+      unsigned int idlink = idz + nz*(idk + nLinks*nChains*idlm);
+      const int iakx = fft_kx_to_compact_kx(ikx[idk], nx, nakx);
+      unsigned int globalIdx = iky[idk] + naky*(iakx + nakx*(idz + nz*idlm));
+      // NRM: seems hopeless to make these accesses coalesced. how bad is it?
+      G_linked[idlink] = G[globalIdx]*scalar;
+    }
   }
 }
 
@@ -2660,19 +3282,11 @@ __global__ void __launch_bounds__(512) linkedCopyBackAll(cuComplex* G_linked[],
   unsigned int idy = get_id1();
   unsigned int idx = get_id2();
   if (unmasked(idx, idy)) {
-    for (int idzlm = __umul24(blockIdx.z, blockDim.z) + threadIdx.z; idzlm < nz*nMoms; idzlm += __umul24(blockDim.z, gridDim.z)) {
+    unsigned int idxy = idy + naky*idx;
+    for (const unsigned int idzlm : grid_stride_range_z(nz*nMoms)) {
       unsigned int idz = idzlm % nz;
       unsigned int idlm = idzlm / nz;
-      unsigned int naky = (1 + ((ny-1)/3));
-      unsigned int nakx = (1 + 2*((nx-1)/3));
-      unsigned int nshift = nx - nakx;
-      unsigned int globalIdx = idy + nyc*(idx + nx*idzlm);
-
-      unsigned int idakx = idx;
-      if (idx >= (nakx+1)/2) {
-        idakx = idx - nshift;
-      }
-      unsigned int idxy = idy + naky*idakx;
+      unsigned int globalIdx = idy + naky*(idx + nakx*idzlm);
 
       int idlink = idz + nz*(p_map[idxy] + nLinks_map[idxy]*(n_map[idxy] + nChains_map[idxy]*idlm));
       unsigned int c = c_map[idxy];
@@ -2681,25 +3295,88 @@ __global__ void __launch_bounds__(512) linkedCopyBackAll(cuComplex* G_linked[],
   }
 }
 
-__global__ void linkedAccumulateBack(const cuComplex* __restrict__ G_linked,
-                                     cuComplex* __restrict__ G,
-                                     int nLinks,
-                                     int nChains,
-                                     const int* __restrict__ ikx,
-                                     const int* __restrict__ iky,
-                                     int nMoms,
-                                     float scale)
+// The end-damping profile of a twist-and-shift chain at point idzp = z + nz p of a chain of n_links links, for
+// scatter_damp_linked and damp_ends_nu_linked (the profile cached in ChainGridPoint::damp_nu): the statements of
+// dampEnds_linked, which computed it per element and per stage until B3.
+// width = width of damping region in number of grid points.
+// The original default was to damp over 1/8 of the extended domain on either side;
+// it is now set from the damp_ends_widthfrac input.
+// A short chain would otherwise divide 0/0 below. The guard is the one in damp_ends_profile_ntft, but the profile
+// stays the stock linked one, which unlike NTFT's is not symmetric: the last point of a chain has x = 1/width,
+// so with width 1 only the first point is damped.
+// Historically the damping rate was a physical rate 5*vmax/L with
+// L = 2*pi*zp*nLinks*widthfrac; it is now set from damp_ends_amp/dt instead.
+__device__ __forceinline__ float damp_ends_profile(unsigned int idzp, unsigned int nLinks, float widthfrac)
 {
-  unsigned int idz = get_id1();
-  unsigned int idk = get_id2();
-  unsigned int idlm = get_id3();
+  float nu = 0.;
+  int width = (int) (nz*nLinks*widthfrac);
+  if (width == 0) width = 1;
+  if (idzp <= width ) {
+    float x = ((float) idzp)/width;
+    nu = 1 - 2*x*x/(1+x*x*x*x);
+  } else if (idzp >= nz*nLinks-width) {
+    float x = ((float) nz*nLinks-idzp)/width;
+    nu = 1 - 2*x*x/(1+x*x*x*x);
+  }
+  return nu;
+}
 
-  if (idz < nz && idk < nLinks*nChains && idlm < nMoms) {
-    unsigned int idlink = idz + nz*(idk + nLinks*nChains*idlm);
-    unsigned int globalIdx = iky[idk] + nyc*(ikx[idk] + nx*(idz + nz*idlm));
-    G[globalIdx] = G[globalIdx] + scale*G_linked[idlink];
+// Amp: float, the amplitude itself, or const float*, where it is in device memory (the template keeps the by-value
+// kernel's code as it was: the body stays in the kernel, with its parameters' __restrict__)
+template <class Amp>
+__global__ void __launch_bounds__(512) scatter_damp_linked(cuComplex* const* G_linked,
+                                                          cuComplex* __restrict__ GRhs,
+                                                          const cuComplex* __restrict__ G,
+                                                          const cuComplex* __restrict__ phi,
+                                                          const cuComplex* __restrict__ apar,
+                                                          const cuComplex* __restrict__ bpar,
+                                                          const float* __restrict__ kperp2,
+                                                          const specie sp,
+                                                          const int* __restrict__ p_map,
+                                                          const int* __restrict__ n_map,
+                                                          const int* __restrict__ c_map,
+                                                          const int* __restrict__ nLinks_map,
+                                                          const int* __restrict__ nChains_map,
+                                                          int nMoms, bool accumulate, float widthfrac, Amp amp_arg)
+{
+  const float amp = coef_value(amp_arg);
+  unsigned int idy = get_id1();
+  unsigned int idx = get_id2();
+  if (unmasked(idx, idy)) {
+    unsigned int idxy = idy + naky*idx;
+    for (const unsigned int idzlm : grid_stride_range_z(nz*nMoms)) {
+      unsigned int idz = idzlm % nz;
+      unsigned int idlm = idzlm / nz;
+      unsigned int globalIdx = idy + naky*(idx + nakx*idzlm);
+
+      int idlink = idz + nz*(p_map[idxy] + nLinks_map[idxy]*(n_map[idxy] + nChains_map[idxy]*idlm));
+      cuComplex v = G_linked[c_map[idxy]][idlink];
+      if (accumulate) v = GRhs[globalIdx] + v;
+      // only the ends of non-zonal (ky > 0) chains are damped, and G and the fields are read only where nu != 0
+      const float nu = idy > 0 ? damp_ends_profile(idz + nz*p_map[idxy], nLinks_map[idxy], widthfrac) : 0.f;
+      if (nu != 0.f) {
+        unsigned int idl = idlm % nl;
+        unsigned int idm = idlm / nl;
+        unsigned int idxyz = idy + naky*(idx + nakx*idz);
+        const float b_ = kperp2[idxyz] * sp.rho2;
+        // h = g' + phi*FM - vpar*Apar*FM, as chain_grid_tail
+        const cuComplex H_ = h_moment(G[globalIdx], idm + m_lo, idl, b_, idxyz, phi, apar, bpar, sp.zt, sp.vt);
+        v = v - nu*amp*H_;
+      }
+      GRhs[globalIdx] = v;
+    }
   }
 }
+
+template __global__ void scatter_damp_linked<float>(cuComplex* const*, cuComplex*, const cuComplex*, const cuComplex*,
+                                                    const cuComplex*, const cuComplex*, const float*, const specie,
+                                                    const int*, const int*, const int*, const int*, const int*, int,
+                                                    bool, float, float);
+template __global__ void scatter_damp_linked<const float*>(cuComplex* const*, cuComplex*, const cuComplex*,
+                                                           const cuComplex*, const cuComplex*, const cuComplex*,
+                                                           const float*, const specie, const int*, const int*,
+                                                           const int*, const int*, const int*, int, bool, float,
+                                                           const float*);
 
 __global__ void __launch_bounds__(512) linkedAccumulateBackAll(cuComplex* G_linked[],
                                      cuComplex* __restrict__ G,
@@ -2715,19 +3392,11 @@ __global__ void __launch_bounds__(512) linkedAccumulateBackAll(cuComplex* G_link
   unsigned int idy = get_id1();
   unsigned int idx = get_id2();
   if (unmasked(idx, idy)) {
-    for (int idzlm = __umul24(blockIdx.z, blockDim.z) + threadIdx.z; idzlm < nz*nMoms; idzlm += __umul24(blockDim.z, gridDim.z)) {
+    unsigned int idxy = idy + naky*idx;
+    for (const unsigned int idzlm : grid_stride_range_z(nz*nMoms)) {
       unsigned int idz = idzlm % nz;
       unsigned int idlm = idzlm / nz;
-      unsigned int naky = (1 + ((ny-1)/3));
-      unsigned int nakx = (1 + 2*((nx-1)/3));
-      unsigned int nshift = nx - nakx;
-      unsigned int globalIdx = idy + nyc*(idx + nx*idzlm);
-
-      unsigned int idakx = idx;
-      if (idx >= (nakx+1)/2) {
-        idakx = idx - nshift;
-      }
-      unsigned int idxy = idy + naky*idakx;
+      unsigned int globalIdx = idy + naky*(idx + nakx*idzlm);
 
       unsigned int idlink = idz + nz*(p_map[idxy] + nLinks_map[idxy]*(n_map[idxy] + nChains_map[idxy]*idlm));
       unsigned int c = c_map[idxy];
@@ -2748,11 +3417,11 @@ __global__ void linkedCopyNTFT(const cuComplex* __restrict__ G, cuComplex* __res
     if (idp < nLinks && idn < nChains && idlm < nMoms) {
       
       int idpn = idp + nLinks * idn;
-      // pull out ikx and idz indices
-      int ikx_ntft = ikx[idpn] % nx;
-      int idz = ikx[idpn] / nx;
+      // pull out compact iakx and idz indices
+      int iakx = ikx[idpn] % nakx;
+      int idz = ikx[idpn] / nakx;
       unsigned int idlink = idp + nLinks * (idn + nChains * idlm);
-      unsigned int globalIdx = iky[idpn] + nyc*(ikx_ntft + nx * (idz + nz * idlm));
+      unsigned int globalIdx = iky[idpn] + naky*(iakx + nakx * (idz + nz * idlm));
       
      
       G_linked[idlink] = G[globalIdx];
@@ -2771,12 +3440,12 @@ __global__ void linkedCopyBackNTFT(const cuComplex* __restrict__ G_linked, cuCom
       
       int idpn = idp + nLinks * idn;
       
-      // pull out ikx and idz indices
-      int ikx_ntft = ikx[idpn] % nx;
-      int idz = ikx[idpn] / nx;
+      // pull out compact iakx and idz indices
+      int iakx = ikx[idpn] % nakx;
+      int idz = ikx[idpn] / nakx;
       
       unsigned int idlink = idp + nLinks * (idn + nChains * idlm);
-      unsigned int globalIdx = iky[idpn] + nyc*(ikx_ntft + nx * (idz + nz * idlm));
+      unsigned int globalIdx = iky[idpn] + naky*(iakx + nakx * (idz + nz * idlm));
       
       G[globalIdx] = G_linked[idlink];
   }
@@ -2799,125 +3468,26 @@ __global__ void linkedAccumulateBackNTFT(const cuComplex* __restrict__ G_linked,
       
       int idpn = idp + nLinks * idn;
       
-      // pull out ikx and idz indices
-      int ikx_ntft = ikx[idpn] % nx;
-      int idz = ikx[idpn] / nx;
+      // pull out compact iakx and idz indices
+      int iakx = ikx[idpn] % nakx;
+      int idz = ikx[idpn] / nakx;
       
       unsigned int idlink = idp + nLinks * (idn + nChains * idlm);
-      unsigned int globalIdx = iky[idpn] + nyc*(ikx_ntft + nx * (idz + nz * idlm));
+      unsigned int globalIdx = iky[idpn] + naky*(iakx + nakx * (idz + nz * idlm));
       
       G[globalIdx] = G[globalIdx] + scale*G_linked[idlink];
   }
 }
 
-__global__ void __launch_bounds__(512) dampEnds_linked(cuComplex* G,
-                                cuComplex* phi,
-                                cuComplex* apar,
-                                cuComplex* bpar,
-                                float* kperp2,
-                                specie sp,
-				int* p_map,
-                                int* nLinks_map,
-                                int nMoms,
-                                cuComplex* GRhs,
-                                float widthfrac,
-                                float amp)
+// The end-damping profile of an NTFT chain at point idzl of a chain of nLinks grid points: dampEnds_linkedNTFT's
+// statements, which ran per element and per stage before the profile was cached in ChainGridPoint::damp_nu (B3).
+// width = width of damping region in number of grid points; set to widthfrac of the chain on either side.
+__device__ __forceinline__ float damp_ends_profile_ntft(unsigned int idzl, int nLinks, float widthfrac)
 {
-  unsigned int idy = get_id1(); 
-  unsigned int idx = get_id2();
-  unsigned int idzlm = get_id3();
-
-  // note: only damp ends of non-zonal (ky>0) modes, since ky=0 modes should be periodic
-  if (unmasked(idx,idy) && idy > 0 && idzlm < nz*nMoms) {
-    unsigned int idz = idzlm % nz;
-    unsigned int naky = (1 + ((ny-1)/3));
-    unsigned int nakx = (1 + 2*((nx-1)/3));
-    unsigned int nshift = nx - nakx;
-    unsigned int globalIdx = idy + nyc*(idx + nx*idzlm);
-
-    unsigned int idakx = idx;
-    if (idx >= (nakx+1)/2) {
-      idakx = idx - nshift;
-    }
-
     float nu = 0.;
-    // width = width of damping region in number of grid points.
-    // The original default was to damp over 1/8 of the extended domain on either side;
-    // it is now set from the damp_ends_widthfrac input.
-    unsigned int idzp = idz + nz*p_map[idy + naky*idakx];
-    unsigned int nLinks = nLinks_map[idy + naky*idakx];
-
-    int width = (int) nz*nLinks*widthfrac;
-    // Historically the damping rate was a physical rate 5*vmax/L with
-    // L = 2*pi*zp*nLinks*widthfrac; it is now set from damp_ends_amp/dt instead.
-    float vmax = sqrtf(2*nm_glob); // estimate of max vpar on grid
-    if (idzp <= width ) {
-      float x = ((float) idzp)/width;
-      nu = 1 - 2*x*x/(1+x*x*x*x);
-    } else if (idzp >= nz*nLinks-width) {
-      float x = ((float) nz*nLinks-idzp)/width;
-      nu = 1 - 2*x*x/(1+x*x*x*x);
-    }
-
-    unsigned int idl = (idzlm / nz) % nl;
-    unsigned int idm = (idzlm / nz) / nl;
-    unsigned int idxyz = idy + nyc*idx + nx*nyc*idz;
-    const float kperp2_ = kperp2[idxyz];
-    const float zt_ = sp.zt;
-    const float vt_ = sp.vt;
-    const float rho2_ = sp.rho2;
-    const float b_ = kperp2_ * rho2_;
-    // the quantity we want to damp is h = g' + phi*FM - vpar*Apar*FM, so we need to adjust m=0 and m=1 with fields
-    cuComplex H_ = G[globalIdx];
-    if(idm+m_lo==0) H_ = H_ + zt_*Jflr(idl, b_)*phi[idxyz] + JflrB(idl, b_)*bpar[idxyz];
-    if(idm+m_lo==1) H_ = H_ - zt_*vt_*Jflr(idl, b_)*apar[idxyz]; 
-    GRhs[globalIdx] = GRhs[globalIdx] - nu*amp*H_;
-  }
-}
-
-// NOTE: in the linked/NTFT chain arrays, ikxLinked/ikyLinked hold grid *indices*, not k values,
-// despite the names. (grad_parallel_linked reuses the kx/ky arrays to carry index values.)
-__global__ void dampEnds_linkedNTFT(cuComplex* G,
-				    cuComplex* phi, 
-				    cuComplex* apar, 
-				    cuComplex* bpar, 
-				    float* kperp2, 
-				    specie sp,
-				    int nLinks, 
-				    int nChains, 
-				    const int* ikx, 
-				    const int* iky, 
-				    int nMoms,
-			            cuComplex* GRhs, 
-				    float widthfrac, 
-				    float amp)
-{
-
-  unsigned int idp = get_id1();
-  unsigned int idn = get_id2();
-  unsigned idlm = get_id3();
-
-  if (idp < nLinks && idn < nChains && idlm < nMoms) {
-
-    int idpn = idp + nLinks * idn;
-
-    // pull out ikx and idz indices
-    int ikx_ntft = ikx[idpn] % nx;
-    int idz = ikx[idpn] / nx;
-    
-    unsigned int idzl = idp;
-    unsigned int globalIdx = iky[idpn] + nyc*(ikx_ntft + nx*(idz + nz*idlm));
-    unsigned int idxyz = iky[idpn] + nyc*(ikx_ntft + nx*idz);
-
-    float nu = 0.;
-    // width = width of damping region in number of grid points 
-    // set damping region width to 1/8 of extended domain (on either side)
-    
     int width = (int) nLinks * widthfrac;  
     if (width == 0) width = 1; //sometimes links are less than 1/widthfrac long in NTFT, this makes sure we don't get divide by zero errors
     
-    // float L = (float) 2*M_PI*zp*(int(nLinks/nz)+1)*widthfrac; //calculate L by rounding up nLinks to a multiple of Nz (like the conventional), or else the damping term becomes too large and Phi2 blows up
-    float vmax = sqrtf(2*nm_glob); // estimate of max vpar on grid
     if (idzl < width ) {
       float x = ((float) idzl)/width;
       nu = 1 - 2*x*x/(1+x*x*x*x);
@@ -2925,75 +3495,142 @@ __global__ void dampEnds_linkedNTFT(cuComplex* G,
       float x = ((float) nLinks-idzl-1)/width;
       nu = 1 - 2*x*x/(1+x*x*x*x);
     }
-    // only damp ends of non-zonal (ky>0) modes, since ky=0 modes should be periodic
-    if(iky[idpn]>0) {
+    return nu;
+}
+
+// hyperdiff's coefficient D_hyper ((kx^2 + ky^2)/(kx_max^2 + ky_max^2))^nu_hyper at the compact (kx, ky) grid point
+// (idx, idy): the one text of it for hyperdiff and chain_grid_tail
+__device__ __forceinline__ float hyperdiff_coefficient(const float* kx, const float* ky, unsigned int idx,
+                                                       unsigned int idy, float nu_hyper, float D_hyper)
+{
+  float kxmax = kx[(nx-1)/3];
+  float kymax = ky[(ny-1)/3];
+  const float kx_val = kx[compact_kx_to_fft_kx(static_cast<int>(idx), nx, nakx)];
+  return D_hyper*powf((kx_val*kx_val + ky[idy]*ky[idy])/(kxmax*kxmax + kymax*kymax), nu_hyper);
+}
+
+__global__ void damp_ends_nu_linked(ChainGridPoint* points, const int* __restrict__ p_map,
+                                    const int* __restrict__ nLinks_map, float widthfrac, unsigned int z0)
+{
+  unsigned int idy = get_id1();
+  unsigned int idx = get_id2();
+  unsigned int idz = get_id3() + z0;
+  // only damp ends of non-zonal (ky>0) modes, since ky=0 modes should be periodic
+  if (unmasked(idx, idy) && idy > 0 && idz < nz) {
+    unsigned int idxy = idy + naky*idx;
+    points[get_idxyz(idx, idy, idz)].damp_nu = damp_ends_profile(idz + nz*p_map[idxy], nLinks_map[idxy], widthfrac);
+  }
+}
+
+// NOTE: in the linked/NTFT chain arrays, ikxLinked/ikyLinked hold grid *indices*, not k values,
+// despite the names. (grad_parallel_linked reuses the kx/ky arrays to carry index values.)
+__global__ void damp_ends_nu_ntft(ChainGridPoint* points, int nLinks, int nChains, const int* __restrict__ ikx,
+                                  const int* __restrict__ iky, float widthfrac)
+{
+  unsigned int idp = get_id1();
+  unsigned int idn = get_id2();
+  if (idp < nLinks && idn < nChains) {
+    int idpn = idp + nLinks * idn;
+    // pull out compact iakx and idz indices
+    int iakx = ikx[idpn] % nakx;
+    int idz = ikx[idpn] / nakx;
+    points[compact_idx(iky[idpn], iakx, idz, naky, nakx)].damp_nu = damp_ends_profile_ntft(idp, nLinks, widthfrac);
+  }
+}
+
+// Tail: ChainGridTail, or ChainGridTailAt (its amp in device memory); the template keeps the by-value kernel's code as
+// it was (the body stays in the kernel)
+__device__ __forceinline__ ChainGridTail tail_value(const ChainGridTail& t) { return t; }
+__device__ __forceinline__ ChainGridTail tail_value(const ChainGridTailAt& t)
+{
+  ChainGridTail v = t.tail;
+  v.amp = *t.amp;
+  return v;
+}
+
+template <class Tail>
+__global__ void __launch_bounds__(512) chain_grid_tail(const ChainGridPoint* __restrict__ points, const Tail tail,
+                                                      const cuComplex* __restrict__ g,
+                                                      const cuComplex* __restrict__ phi,
+                                                      const cuComplex* __restrict__ apar,
+                                                      const cuComplex* __restrict__ bpar,
+                                                      const float* __restrict__ kperp2, const specie sp, int nMoms,
+                                                      cuComplex* __restrict__ rhs)
+{
+  const ChainGridTail t = tail_value(tail);
+  unsigned int idy = get_id1();
+  unsigned int idx = get_id2();
+  // the chain points: the unmasked (ky, kx) and (0, 0)
+  const bool unmasked_xy = unmasked(idx, idy);
+  if (!unmasked_xy && !(idx == 0 && idy == 0)) return;
+
+  // hyperdiff's coefficient, which depends on (kx, ky) only
+  const bool hyper = t.hyper && unmasked_xy;
+  float Dfac = 0.f;
+  if (hyper) Dfac = hyperdiff_coefficient(t.kx, t.ky, idx, idy, t.p_hyper, t.D_hyper);
+  // note: only damp ends of non-zonal (ky>0) modes, since ky=0 modes should be periodic
+  const bool damp = t.damp && idy > 0;
+
+  for (const unsigned int idzlm : grid_stride_range_z(nz*nMoms)) {
+    unsigned int idz = idzlm % nz;
+    unsigned int idlm = idzlm / nz;
+    unsigned int globalIdx = get_idxyz(idx, idy, idzlm);
+    unsigned int idxyz = get_idxyz(idx, idy, idz);
+    const ChainGridPoint point = points[idxyz];
+    const bool chains = point.line != nullptr && static_cast<int>(idlm) >= t.chains_first;
+    if (!chains && !hyper && !damp) continue;
+
+    cuComplex v;
+    if (chains) {
+      if (t.accumulate) {
+        v = rhs[globalIdx] + t.scale*point.line[point.stride*idlm];
+      } else {
+        v = point.line[point.stride*idlm];
+      }
+    } else {
+      v = rhs[globalIdx];
+    }
+    if (hyper) v = v - Dfac * g[globalIdx];
+    if (damp) {
       unsigned int idl = idlm % nl;
       unsigned int idm = idlm / nl;
-      const float kperp2_ = kperp2[idxyz];
-      const float zt_ = sp.zt;
-      const float vt_ = sp.vt;
-      const float rho2_ = sp.rho2;
-      const float b_ = kperp2_ * rho2_;
+      const float b_ = kperp2[idxyz] * sp.rho2;
       // the quantity we want to damp is h = g' + phi*FM - vpar*Apar*FM, so we need to adjust m=0 and m=1 with fields
-      cuComplex H_ = G[globalIdx];
-      if(idm+m_lo==0) H_ = H_ + zt_*Jflr(idl, b_)*phi[idxyz] + JflrB(idl, b_)*bpar[idxyz];
-      if(idm+m_lo==1) H_ = H_ - zt_*vt_*Jflr(idl, b_)*apar[idxyz]; 
-      GRhs[globalIdx] = GRhs[globalIdx] - nu*amp*H_;
-      //GRhs[globalIdx] = GRhs[globalIdx] - 5.0*nu*vmax/L*H_;
+      const cuComplex H_ = h_moment(g[globalIdx], idm + m_lo, idl, b_, idxyz, phi, apar, bpar, sp.zt, sp.vt);
+      v = v - point.damp_nu*t.amp*H_;
     }
+    rhs[globalIdx] = v;
   }
 }
 
-// Doesn't look like zeroEnds or linkedFilterEnds are used, not creating NTFT version yet // JMH
-__global__ void zeroEnds_linked(cuComplex* G, cuComplex* phi, cuComplex* apar, float* kperp2, specie sp,
-			       int nLinks, int nChains, const int* ikx, const int* iky, int nMoms)
+template __global__ void chain_grid_tail<ChainGridTail>(const ChainGridPoint*, const ChainGridTail, const cuComplex*,
+                                                        const cuComplex*, const cuComplex*, const cuComplex*,
+                                                        const float*, const specie, int, cuComplex*);
+template __global__ void chain_grid_tail<ChainGridTailAt>(const ChainGridPoint*, const ChainGridTailAt, const cuComplex*,
+                                                          const cuComplex*, const cuComplex*, const cuComplex*,
+                                                          const float*, const specie, int, cuComplex*);
+
+// rhs plus the parallel streaming term of global Hermite moment m at one (ky, kx, z, l): g_{m+1} and g_{m-1} at element
+// indices mp1 and mm1 of g (G() of the species; zero beyond the global moments), and the fields there for the m = 0, 1,
+// 2 terms. streaming_rhs and streaming_rhs_linked both evaluate the term here.
+__device__ __forceinline__ cuComplex streaming_term(cuComplex rhs, const cuComplex* __restrict__ g, int m, int mp1,
+                                                    int mm1, unsigned int l, cuComplex phi_, cuComplex apar_,
+                                                    cuComplex bpar_, float b_s, float zt_, float vt_, float gradpar)
 {
-  unsigned int idz = get_id1();
-  unsigned int idk = get_id2();
-  unsigned int idlm = get_id3();
+  cuComplex gmp1 = make_cuComplex(0.,0.);
+  cuComplex gmm1 = make_cuComplex(0.,0.);
+  if(m>0) gmm1 = g[mm1];
+  if(m<nm_glob-1) gmp1 = g[mp1];
 
-  if (idz < nz && idk < nLinks*nChains && idlm < nMoms) {
-    unsigned int idzl = idz + nz*(idk % nLinks);
-    unsigned int globalIdx = iky[idk] + nyc*(ikx[idk] + nx*(idz + nz*idlm));
-    unsigned int idxyz = iky[idk] + nyc*(ikx[idk] + nx*idz);
+  rhs = rhs -vt_ * (sqrtf(m+1)*gmp1 + sqrtf(m)*gmm1) * gradpar;
 
-    // only zero ends of non-zonal (ky>0) modes, since ky=0 modes should be periodic
-    if(iky[idk]>0 && (idzl==0 || idzl==nz*nLinks)) {
-      unsigned int idl = idlm % nl;
-      unsigned int idm = idlm / nl;
-      const float kperp2_ = kperp2[idxyz];
-      const float b_ = kperp2_ * sp.rho2;
-      G[globalIdx].x = 0.; G[globalIdx].y = 0.;
-      if(idm+m_lo==0) G[globalIdx] = -sp.zt*Jflr(idl, b_)*phi[idxyz]; // this seems to cause numerical instability...
-      if(idm+m_lo==1) G[globalIdx] = sp.zt*sp.vt*Jflr(idl, b_)*apar[idxyz];
-    }
-
-  }
-}
-
-__global__ void linkedFilterEnds(cuComplex* G, int ifilter,
-				 int nLinks, int nChains, const int* ikx, const int* iky, int nMoms)
-{
-  unsigned int idz = get_id1();
-  unsigned int idk = get_id2();
-  unsigned int idlm = get_id3();
-
-  if (idz < nz && idk < nLinks*nChains && idlm < nMoms) {
-    unsigned int idzl = idz + nz*(idk % nLinks);
-    unsigned int globalIdx = iky[idk] + nyc*(ikx[idk] + nx*(idz + nz*idlm));
-
-    float filter = 1.;
-    int width = 1;// nz*nLinks/ifilter;
-    if (idzl <= width ) {
-      float x = ((float) idzl)/width;
-      filter = 2*x*x/(1+x*x*x*x);
-    } else if (idzl >= nz*nLinks-width) {
-      float x = ((float) nz*nLinks-idzl)/width;
-      filter = 2*x*x/(1+x*x*x*x);
-    }
-    // only filter non-zonal (ky>0) modes, since ky=0 modes should be periodic
-    if(iky[idk]>0) G[globalIdx] = filter*G[globalIdx];
-  }
+  // field terms
+  if(m == 1) rhs = rhs - Jflr(l, b_s) * phi_ * zt_ * vt_ * gradpar
+               - JflrB(l, b_s) * bpar_ * vt_ * gradpar; // m = 1 has Phi & Bpar terms
+  // the following Apar terms are only needed in the formulation without dA/dt
+  if(m == 0) rhs = rhs + Jflr(l, b_s) * apar_ * zt_ * vt_ * vt_ * gradpar; // m = 0 has Apar term
+  if(m == 2) rhs = rhs + sqrtf(2.) * Jflr(l, b_s) * apar_ * zt_ * vt_ * vt_ * gradpar; // m = 2 has Apar term
+  return rhs;
 }
 
 __global__ void __launch_bounds__(512) streaming_rhs(const cuComplex* __restrict__ g,
@@ -3008,7 +3645,7 @@ __global__ void __launch_bounds__(512) streaming_rhs(const cuComplex* __restrict
   unsigned int idy  = get_id1();
   unsigned int idx  = get_id2();
   if (unmasked(idx, idy)) {
-    for (int idzl = __umul24(blockIdx.z, blockDim.z) + threadIdx.z; idzl < nz*nl; idzl += __umul24(blockDim.z, gridDim.z)) {
+    for (const unsigned int idzl : grid_stride_range_z(nz*nl)) {
       unsigned int idz = idzl % nz;     
       unsigned int l   = idzl / nz;
       unsigned int idxyz = get_idxyz(idx, idy, idz);
@@ -3024,30 +3661,61 @@ __global__ void __launch_bounds__(512) streaming_rhs(const cuComplex* __restrict
 
       for (int m = m_lo; m < m_up; m++) {
         int m_local = m - m_lo;
-        globalIdx = idy + nyc*( idx + nx*(idzl + nz*nl*(m_local)));	
-        int mp1 = idy + nyc*( idx + nx*(idzl + nz*nl*(m_local+1)));
-        int mm1 = idy + nyc*( idx + nx*(idzl + nz*nl*(m_local-1)));
-        cuComplex gmp1 = make_cuComplex(0.,0.);
-        cuComplex gmm1 = make_cuComplex(0.,0.);
-        if(m>0) gmm1 = g[mm1];
-        if(m<nm_glob-1) gmp1 = g[mp1];
-        
-        rhs_par[globalIdx] = rhs_par[globalIdx] -vt_ * (sqrtf(m+1)*gmp1 + sqrtf(m)*gmm1) * gradpar;
-        
-        // field terms
-        if(m == 1) rhs_par[globalIdx] = rhs_par[globalIdx] - Jflr(l, b_s) * phi_ * zt_ * vt_ * gradpar
-          	   - JflrB(l, b_s) * bpar_ * vt_ * gradpar; // m = 1 has Phi & Bpar terms
-        // the following Apar terms are only needed in the formulation without dA/dt
-        if(m == 0) rhs_par[globalIdx] = rhs_par[globalIdx] + Jflr(l, b_s) * apar_ * zt_ * vt_ * vt_ * gradpar; // m = 0 has Apar term
-        if(m == 2) rhs_par[globalIdx] = rhs_par[globalIdx] + sqrtf(2.) * Jflr(l, b_s) * apar_ * zt_ * vt_ * vt_ * gradpar; // m = 2 has Apar term
+        globalIdx = idy + naky*( idx + nakx*(idzl + nz*nl*(m_local)));	
+        int mp1 = idy + naky*( idx + nakx*(idzl + nz*nl*(m_local+1)));
+        int mm1 = idy + naky*( idx + nakx*(idzl + nz*nl*(m_local-1)));
+        rhs_par[globalIdx] = streaming_term(rhs_par[globalIdx], g, m, mp1, mm1, l, phi_, apar_, bpar_, b_s, zt_, vt_, gradpar);
       }
     }
   }
 }
 
+__global__ void __launch_bounds__(256) streaming_rhs_linked(const cuComplex* __restrict__ g,
+			      const cuComplex* __restrict__ phi,
+			      const cuComplex* __restrict__ apar,
+			      const cuComplex* __restrict__ bpar,
+			      const float* __restrict__ kperp2,
+			      const float gradpar,
+			      const specie sp,
+			      LinkedChainsOut out)
+{
+  const unsigned int k   = get_id1(); // chain point (map index)
+  const unsigned int idz = get_id2();
+  if (k < static_cast<unsigned int>(naky * nakx) && idz < static_cast<unsigned int>(nz)) {
+    const unsigned int idy = k % naky, idx = k / naky;
+    const ChainLine line = chain_line(nz, out.p_map[k], out.nLinks_map[k], out.n_map[k], out.nChains_map[k]);
+    cuComplex* __restrict__ chain = out.G_linked[out.c_map[k]] + line.offset;
+    // the term at the unmasked points; (0, 0) keeps the zero the caller gave GRhs, which linkedCopy gathered
+    const bool streams = unmasked(idx, idy);
+    const unsigned int idxyz = get_idxyz(idx, idy, idz);
+    const cuComplex phi_  = phi[idxyz];
+    const cuComplex apar_ = apar[idxyz];
+    const cuComplex bpar_ = bpar[idxyz];
+    const float b_s = sp.rho2 * kperp2[idxyz];
+    const float zt_ = sp.zt;
+    const float vt_ = sp.vt;
+
+    for (const unsigned int idlm : grid_stride_range_z(nl*nm)) {
+      const MomentLM lm = moment_lm(idlm, nl);
+      const unsigned int l = lm.l;
+      const int m_local = lm.m_local;
+      const int m = m_local + m_lo;
+      const unsigned int idzl = idz + nz*l;
+      int mp1 = idy + naky*( idx + nakx*(idzl + nz*nl*(m_local+1)));
+      int mm1 = idy + naky*( idx + nakx*(idzl + nz*nl*(m_local-1)));
+      cuComplex rhs = make_cuComplex(0.f, 0.f);
+      if (streams) rhs = streaming_term(rhs, g, m, mp1, mm1, l, phi_, apar_, bpar_, b_s, zt_, vt_, gradpar);
+      chain[chain_word(line, idz, idlm)] = rhs;
+    }
+  }
+}
+
 // main kernel function for calculating RHS
+// __launch_bounds__(256, 3): 24 warps per SM at 79 (sm_80) or 80 (sm_120) registers, no spills; a 64-register cap
+// (256, 4) was measured and dropped, slowing the linear decks (perf item B5; gx-notes
+// evidence/perf_plan_2026-10-29/ab/B5/probe/a100_job3/part2_table.md)
 # define S_H(L, M) s_h[sidxyz + (sDimx)*(L) + (sDimx)*(sDimy)*(M)]
-__global__ void __launch_bounds__(256) rhs_linear(const cuComplex* __restrict__ g,
+__global__ void __launch_bounds__(256, 3) rhs_linear(const cuComplex* __restrict__ g,
                            const cuComplex* __restrict__ phi,
                            const cuComplex* __restrict__ apar,
                            const cuComplex* __restrict__ bpar,
@@ -3062,19 +3730,20 @@ __global__ void __launch_bounds__(256) rhs_linear(const cuComplex* __restrict__ 
                            const float* __restrict__ ky,
                            const specie sp,
                            const specie sp_i,
+                           const bool has_main_ion,
                            cuComplex* __restrict__ rhs,
                            bool ei_colls,
                            float rhoc,
-                           float g_exb,
+                           float g_pvg,
                            float RBzeta,
                            float qsf)
 {
   extern __shared__ cuComplex s_h[]; // aliased below by macro S_H, defined above
   
   const unsigned int idxyz = get_id1();
-  const unsigned int idy = idxyz % nyc; 
-  const unsigned int idx = idxyz / nyc % nx;
-  const unsigned int idz = idxyz / (nx*nyc);
+  const unsigned int idy = idxyz % naky; 
+  const unsigned int idx = idxyz / naky % nakx;
+  const unsigned int idz = idxyz / (nakx*naky);
   if (unmasked(idx, idy) && idz < nz) {
     const unsigned int sidxyz = threadIdx.x;
     
@@ -3096,9 +3765,9 @@ __global__ void __launch_bounds__(256) rhs_linear(const cuComplex* __restrict__ 
     const float bgrad_ = bgrad[idz];  
   
     // this is coalesced
-    const cuComplex iky_ = make_cuComplex(0., ky[idy]); 
+    const cuComplex iky_ = make_cuComplex(0.f, ky[idy]); 
 
-    unsigned int nR = nyc * nx * nz;
+    unsigned int nR = naky * nakx * nz;
     
     // species-specific constants
     const float vt_ = sp.vt;
@@ -3114,16 +3783,19 @@ __global__ void __launch_bounds__(256) rhs_linear(const cuComplex* __restrict__ 
     float as_i = 1.0;
     float vt_i = 1.0;
     float nzvt_i = 1.0;
-    // for electrons, account for e-i collisions
+    // for electrons, account for e-i collisions with the main ion species sp_i
+    // (first kinetic ion species in input order, chosen on the host; see Parameters::init_species).
+    // Without a kinetic ion species (e.g. Boltzmann ions), the ions are immobile with Z = 1.
     if(sp.type == 1 && ei_colls) {
-      if( nspecies > 1 )
-	 nuei_ = sp_i.z * nu_;
-      else
-	 nuei_ = nu_;
-      // get as = z*n*vt*beta/2 from first ion species (assume this is main ions)
-      as_i = sp_i.jparfac; 
-      vt_i = sp_i.vt;
-      nzvt_i = sp_i.nz*sp_i.vt;
+      if( has_main_ion ) {
+        nuei_ = sp_i.z * nu_;
+        // as = z*n*vt*beta/2 of the main ions
+        as_i = sp_i.jparfac;
+        vt_i = sp_i.vt;
+        nzvt_i = sp_i.nz*sp_i.vt;
+      } else {
+        nuei_ = nu_;
+      }
     }
     
     const cuComplex icv_d_s = tz_ * make_cuComplex(0., cv_d[idxyz]);
@@ -3134,92 +3806,154 @@ __global__ void __launch_bounds__(256) rhs_linear(const cuComplex* __restrict__ 
     cuComplex uperp_bar_ = uperp_bar[idxyz];
     cuComplex t_bar_     =     t_bar[idxyz];
     
-    // read tile of g into shared mem
-    // each thread in the block reads in multiple values of l and m
-    // blockIdx for y and z and both of size unity in the kernel invocation
+    // read tile of g into shared mem: this thread's elements (sl, sm) = (threadIdx.y + i blockDim.y,
+    // threadIdx.z + j blockDim.z), sl fastest, are filled one at a time in that order, while the g loads of the next
+    // rhs_linear_elements_in_flight - 1 are already issued (g_ahead; the fill is bound by the latency of these loads)
     int nm_shared = nm+2*m_ghost;
     if(m_ghost==0) nm_shared+=4;
     int nl_shared = nl+2;
     int ghost = m_ghost==0 ? 2 : m_ghost;
-    for (int sm = threadIdx.z; sm < nm_shared; sm += blockDim.z) {
-      for (int sl = threadIdx.y; sl < nl_shared; sl += blockDim.y) {
-        int globalIdx = idxyz + nR*((sl-1) + nl*(sm-ghost));
+    {
+      const auto in_moments = [&](int sl, int sm) { const int l = sl-1, m = sm-ghost+m_lo; return !(m<0 || m>=nm_glob || l<0 || l>=nl); };
+      int sl = threadIdx.y;
+      int sm = threadIdx.y < nl_shared ? threadIdx.z : nm_shared; // the element filled next (none past the tile)
+      int sl_ahead = sl, sm_ahead = sm;                           // the next element whose g is loaded
+      cuComplex g_ahead[rhs_linear_elements_in_flight];           // g of the element filled next and of those after it
+      const auto load_ahead = [&](cuComplex& g_lm) {
+        if (in_moments(sl_ahead, sm_ahead)) {
+          int globalIdx = idxyz + nR*((sl_ahead-1) + nl*(sm_ahead-ghost));
+          g_lm = g[globalIdx];
+        }
+        sl_ahead += blockDim.y;
+        if (sl_ahead >= nl_shared) { sl_ahead = threadIdx.y; sm_ahead += blockDim.z; }
+      };
+#pragma unroll
+      for (int e = 0; e < rhs_linear_elements_in_flight - 1; e++) if (sm_ahead < nm_shared) load_ahead(g_ahead[e]);
+      while (sm < nm_shared) {
+        if (sm_ahead < nm_shared) load_ahead(g_ahead[rhs_linear_elements_in_flight - 1]);
+        const cuComplex g_lm = g_ahead[0];
+#pragma unroll
+        for (int e = 0; e < rhs_linear_elements_in_flight - 1; e++) g_ahead[e] = g_ahead[e+1];
         int l = sl-1;
         int m = sm-ghost+m_lo;
-        if(m<0 || m>=nm_glob || l<0 || l>=nl) {
+        if (!in_moments(sl, sm)) {
           S_H(sl, sm) = make_cuComplex(0., 0.);
         } else {
-          S_H(sl, sm) = g[globalIdx];
+          S_H(sl, sm) = g_lm;
+          const JflrWindow Jw = (m <= 1) ? jflr_window(l, b_s) : JflrWindow{}; // read by the field terms of m <= 1 only
           // add phi term for m=0 to change g into h
-          if (m==0) S_H(sl, sm) = S_H(sl, sm) + zt_*Jflr(l, b_s)*phi_ + JflrB(l, b_s)*bpar_;
+          if (m==0) S_H(sl, sm) = S_H(sl, sm) + zt_*Jw.J*phi_ + Jw.JB()*bpar_;
           // add apar term for m=1 (this is only needed in the formulation without dA/dt)
-          if (m==1) S_H(sl, sm) = S_H(sl, sm) - zt_*vt_*Jflr(l, b_s)*apar_;
+          if (m==1) S_H(sl, sm) = S_H(sl, sm) - zt_*vt_*Jw.J*apar_;
         }
+        sl += blockDim.y;
+        if (sl >= nl_shared) { sl = threadIdx.y; sm += blockDim.z; }
       }
     }
      
     __syncthreads();
     
-    // stencil (on non-ghost cells)
-    // blockIdx for y and z are unity in the kernel invocation
-    for (int m = threadIdx.z + m_lo; m < m_up; m += blockDim.z) {
-      for (int l = threadIdx.y; l < nl; l += blockDim.y) {
+    // stencil (on non-ghost cells): this thread's elements (l, m) = (threadIdx.y + i blockDim.y,
+    // m_lo + threadIdx.z + j blockDim.z), l fastest, are computed one at a time in that order, while the rhs loads of
+    // the next rhs_linear_elements_in_flight - 1 are already issued (rhs_ahead; one read-modify-write per element, so
+    // the stencil is bound by the latency of these loads). The element's statements stay one copy in the loop: copies
+    // of them unrolled into a batch let ptxas contract their products into the sums differently (perf item B5), which
+    // moves rhs by an ulp.
+    int l = threadIdx.y;
+    int m = threadIdx.y < nl ? threadIdx.z + m_lo : m_up; // the element computed next (none past the moments)
+    int l_ahead = l, m_ahead = m;                         // the next element whose rhs is loaded
+    cuComplex rhs_ahead[rhs_linear_elements_in_flight];   // rhs of the element computed next and of those after it
+    const auto load_ahead = [&](cuComplex& rhs_lm) {
+      int globalIdx = idxyz + nR*(l_ahead + nl*(m_ahead - m_lo));
+      rhs_lm = rhs[globalIdx];
+      l_ahead += blockDim.y;
+      if (l_ahead >= nl) { l_ahead = threadIdx.y; m_ahead += blockDim.z; }
+    };
+#pragma unroll
+    for (int e = 0; e < rhs_linear_elements_in_flight - 1; e++) if (m_ahead < m_up) load_ahead(rhs_ahead[e]);
+    while (m < m_up) {
+      if (m_ahead < m_up) load_ahead(rhs_ahead[rhs_linear_elements_in_flight - 1]);
+      const cuComplex rhs_lm = rhs_ahead[0];
+#pragma unroll
+      for (int e = 0; e < rhs_linear_elements_in_flight - 1; e++) rhs_ahead[e] = rhs_ahead[e+1];
         int m_local = m - m_lo;
         int globalIdx = idxyz + nR*(l + nl*m_local);
         int sl = l + 1;             // offset to get past ghosts
         int sm = m_local + m_ghost; // offset to get past ghosts
 	if(m_ghost==0) sm+=2;
   
-        rhs[globalIdx] = rhs[globalIdx] 
+        rhs[globalIdx] = rhs_lm
           - vt_ * bgrad_ * ( - sqrtf(m+1)*(l+1)*S_H(sl,sm+1) - sqrtf(m+1)* l   *S_H(sl-1,sm+1)  
                              + sqrtf(m  )* l   *S_H(sl,sm-1) + sqrtf(m  )*(l+1)*S_H(sl+1,sm-1) )
 	  - icv_d_s * ( sqrtf((m+1)*(m+2))*S_H(sl,sm+2) + (2*m+1)*S_H(sl,sm) + sqrtf(m*(m-1))*S_H(sl,sm-2) )
 	  - igb_d_s * (              (l+1)*S_H(sl+1,sm) + (2*l+1)*S_H(sl,sm)              + l*S_H(sl-1,sm) )
 	  - (nu_ + nuei_) * ( b_s + 2*l + m ) * ( S_H(sl,sm) );
 
+	// J terms of rows m <= 3 from one window: with shared J words, NVVM contracts four three-term sums (m = 0 phi and
+	// bpar drives and JflrA, m = 1 apar drive) differently than over separate Jflr calls. Per changed contraction
+	// |delta| <= 2 gamma_3 sum|t_i| (t_i the terms, gamma_3 = 3u/(1-3u)); relative to the sum that is 2 gamma_3 kappa,
+	// kappa = sum|t_i| / |sum t_i|, unbounded near cancellation; FTZ/underflow of a term is a separate case.
+	const JflrWindow Jw = (m <= 3) ? jflr_window(l, b_s) : JflrWindow{}; // read by the terms of m <= 3 only
+
 	// add drive and conservation terms in low hermite moments
 	if (m==0) {
 	  rhs[globalIdx] = rhs[globalIdx] 
            + iky_ * phi_ * (
-              Jflr(l-1,b_s)*l*tprim_
-	    + Jflr(l,  b_s)*(fprim_ + 2*l*tprim_)
-	    + Jflr(l+1,b_s)*(l+1)*tprim_ 
+              Jw.Jm1*l*tprim_
+	    + Jw.J*(fprim_ + 2*l*tprim_)
+	    + Jw.Jp1*(l+1)*tprim_
 	   )
            + iky_/zt_ * bpar_ * (
-              JflrB(l-1,b_s)*l*tprim_
-	    + JflrB(l,  b_s)*(fprim_ + 2*l*tprim_)
-	    + JflrB(l+1,b_s)*(l+1)*tprim_ 
+              Jw.JBm1()*l*tprim_
+	    + Jw.JB()*(fprim_ + 2*l*tprim_)
+	    + Jw.JBp1()*(l+1)*tprim_
 	   )
-	   + nu_ * sqrtf(b_s) * JflrB(l, b_s) * uperp_bar_
-	   + ( nu_ + nuei_ ) * 2. * ( l*Jflr(l-1,b_s) + 2.*l*Jflr(l,b_s) + (l+1)*Jflr(l+1,b_s) ) * t_bar_; 
+	   + nu_ * sqrtf(b_s) * Jw.JB() * uperp_bar_
+	   + ( nu_ + nuei_ ) * 2.f * Jw.JA() * t_bar_;
 	}
 
 	if (m==1) {
-	  cuComplex upar_bar_i = (nspecies>1 && as_i>0) ? kperp2_*bmag_*bmag_*apar_/as_i - nz_*vt_*upar_bar_/(nzvt_i) : make_cuComplex(0.,0.);
+	  cuComplex upar_bar_i = (has_main_ion && as_i>0.f) ? kperp2_*bmag_*bmag_*apar_/as_i - nz_*vt_*upar_bar_/(nzvt_i) : make_cuComplex(0.f,0.f);
 
 	  rhs[globalIdx] = rhs[globalIdx] 
            - vt_ * iky_ * apar_ * (
-              Jflr(l-1,b_s)*l*tprim_
-	    + Jflr(l,  b_s)*(fprim_ + (2*l+1)*tprim_)
-	    + Jflr(l+1,b_s)*(l+1)*tprim_ 
+              Jw.Jm1*l*tprim_
+	    + Jw.J*(fprim_ + (2*l+1)*tprim_)
+	    + Jw.Jp1*(l+1)*tprim_
 	   )
-      	   + Jflr(l,b_s) * (nu_*upar_bar_ + nuei_*vt_i/vt_*upar_bar_i);
-	   - 2.0 * iky_ * phi_ * Jflr(l, b_s)*( RBzeta*qsf*g_exb/(vt_*rhoc*bmag_)  ); // JFP: m=1 electrostatic flow shear term.
+	   + Jw.J * (nu_*upar_bar_ + nuei_*vt_i/vt_*upar_bar_i);
 
 	}
 	if (m==2) {
-	  rhs[globalIdx] = rhs[globalIdx] + iky_*phi_*Jflr(l,b_s)/sqrtf(2.)*tprim_ 
-	     + iky_/zt_*bpar_*JflrB(l, b_s)/sqrtf(2.)*tprim_ 
-	     + ( nu_ + nuei_ ) * sqrtf(2.) * Jflr(l,b_s) * t_bar_;
+	  rhs[globalIdx] = rhs[globalIdx] + iky_*phi_*Jw.J/sqrtf(2.)*tprim_
+	     + iky_/zt_*bpar_*Jw.JB()/sqrtf(2.)*tprim_
+	     + ( nu_ + nuei_ ) * sqrtf(2.) * Jw.J * t_bar_;
 	}  
 
 	if (m==3) {
 	  rhs[globalIdx] = rhs[globalIdx] 
-           - vt_ * iky_ * apar_ * sqrtf(3./2.) * tprim_ * Jflr(l,b_s);
+           - vt_ * iky_ * apar_ * sqrtf(3./2.) * tprim_ * Jw.J;
         }
-      } // l loop
-    } // m loop
-  } // idxyz < NxNycNz
+
+	// Parallel-velocity-gradient (PVG) drive of a sheared toroidal flow: -i ky P x <chi> F0, the companion of the
+	// fprim drive with fprim -> -P x, where P = I |q| g_pvg / (rhoc vt B), g_pvg = pvg_factor*g_exb, and I = R B_zeta
+	// signed as the geometry writes it: its sign carries the orientation of GX's x relative to the field (Miller,
+	// s-alpha: I > 0; vmec_c/pyvmec write I < 0 in their x-mirrored frame), so P keeps its sign relative to the ExB
+	// shift (g_exb = (rhoc/|q|) d omega/d rho, GS2 convention). x <chi> = x (J phi + JB bpar/zt) - vt x^2 J apar
+	// with x = psi_1, x^2 = psi_0 + sqrt(2) psi_2 (psi_m = He_m/sqrt(m!)), so the term enters m = 0, 1, 2 only.
+	// Origin: the rotating-frame source -<v_E>.grad psi (m I w_par/(T B)) (d omega/d psi) F0 (Barnes et al., PRL 106,
+	// 175004 (2011), eq. 1). In GS2 units this is -2 vpa g_exb itor_over_B/stm (GS2 dist_fn.fpp); with GX's
+	// vt = sqrt(T/m) the factor 2 cancels against vpa = x/sqrt(2) and g_exb(GS2) = g_exb(GX)/sqrt(2).
+	if (g_pvg != 0.f && m <= 2) {
+	  const cuComplex iky_P = iky_ * (RBzeta * fabsf(qsf) * g_pvg / (rhoc * vt_ * bmag_));
+	  if (m==0) rhs[globalIdx] = rhs[globalIdx] + iky_P * vt_ * Jw.J * apar_;
+	  if (m==1) rhs[globalIdx] = rhs[globalIdx] - iky_P * ( Jw.J * phi_ + Jw.JB() / zt_ * bpar_ );
+	  if (m==2) rhs[globalIdx] = rhs[globalIdx] + iky_P * sqrtf(2.f) * vt_ * Jw.J * apar_;
+	}
+      l += blockDim.y;
+      if (l >= nl) { l = threadIdx.y; m += blockDim.z; }
+    }
+  } // idxyz < NakyNakxNz
 }
 
 __global__ void rhs_linear_krehm(const cuComplex* g,
@@ -3244,11 +3978,11 @@ __global__ void rhs_linear_krehm(const cuComplex* g,
 
     for (int m = m_lo; m < m_up; m++) {
       int m_local = m - m_lo;
-      globalIdx = idxyz + nyc*nx*nz * (m_local  );
-      int mp1   = idxyz + nyc*nx*nz * (m_local+1);
-      int mm1   = idxyz + nyc*nx*nz * (m_local-1);
-      cuComplex gmp1 = make_cuComplex(0.,0.);
-      cuComplex gmm1 = make_cuComplex(0.,0.);
+      globalIdx = idxyz + naky*nakx*nz * (m_local  );
+      int mp1   = idxyz + naky*nakx*nz * (m_local+1);
+      int mm1   = idxyz + naky*nakx*nz * (m_local-1);
+      cuComplex gmp1 = make_cuComplex(0.f,0.f);
+      cuComplex gmm1 = make_cuComplex(0.f,0.f);
       if(m>0) gmm1 = g[mm1];
       if(m<nm_glob-1) gmp1 = g[mp1];
       
@@ -3258,7 +3992,7 @@ __global__ void rhs_linear_krehm(const cuComplex* g,
       // field terms
       if(m == 0) rhs_par[globalIdx] = rhs_par[globalIdx] - apar_/(de*de) * gradpar;  // m = 0 has Apar term      
       if(m == 1) rhs_par[globalIdx] = rhs_par[globalIdx] + phi_/(rhos*de) * gradpar; // m = 1 has Phi term      
-      if(m == 2) rhs_par[globalIdx] = rhs_par[globalIdx] - sqrtf(2.) * apar_/(de*de) * gradpar; // m = 2 has Apar term
+      if(m == 2) rhs_par[globalIdx] = rhs_par[globalIdx] - sqrtf(2.f) * apar_/(de*de) * gradpar; // m = 2 has Apar term
     }
   }
 }
@@ -3281,11 +4015,12 @@ __global__ void krehm_collisions(const cuComplex* g,
     const cuComplex apar_     = apar[idxyz];
     const cuComplex apar_ext_ = apar_ext[idxyz];
 
-    const float kperp2 = kx[idx]*kx[idx] + ky[idy]*ky[idy];
+    const float kx_val = kx[compact_kx_to_fft_kx(idx, nx, nakx)];
+    const float kperp2 = kx_val*kx_val + ky[idy]*ky[idy];
 
     for (unsigned int m = m_lo; m < m_up; m++) {
        unsigned int m_local = m - m_lo;
-       unsigned int globalIdx = idxyz + nyc*nx*nz*m_local;
+       unsigned int globalIdx = idxyz + naky*nakx*nz*m_local;
        
        // collision term
        if(m!=2) rhs[globalIdx] = rhs[globalIdx] - nu_ei*m*g[globalIdx];
@@ -3312,17 +4047,49 @@ __global__ void hyperdiff(const cuComplex* g,
   unsigned int l       = get_id2();
   unsigned int m_local = get_id3();
   
-  if (idxyz < nx*nyc*nz && l<nl && m_local<nm) {
-    unsigned int idy = idxyz % nyc;
-    unsigned int idx = (idxyz / nyc) % nx;
+  if (idxyz < nakx*naky*nz && l<nl && m_local<nm) {
+    unsigned int idy = idxyz % naky;
+    unsigned int idx = (idxyz / naky) % nakx;
     if (unmasked(idx, idy)) {	
-      float kxmax = kx[(nx-1)/3];
-      float kymax = ky[(ny-1)/3];
-      float Dfac = D_hyper*powf((kx[idx]*kx[idx] + ky[idy]*ky[idy])/(kxmax*kxmax + kymax*kymax), nu_hyper);
+      float Dfac = hyperdiff_coefficient(kx, ky, idx, idy, nu_hyper, D_hyper);
       
-      unsigned int ig = idxyz + nx*nyc*nz*(l + nl*m_local);
+      unsigned int ig = idxyz + nakx*naky*nz*(l + nl*m_local);
       rhs[ig] = rhs[ig] - Dfac * g[ig];
     }
+  }
+}
+
+// hypercollisions' body, shared by the by-value kernel and its pointer form (nu_hyper_lm in device memory)
+__device__ __forceinline__ void hypercollisions_const(const cuComplex* g, const float nu_hyper_l,
+                                                      const float nu_hyper_m, const float nu_hyper_lm,
+                                                      const int p_hyper_l, const int p_hyper_m, const int p_hyper_lm,
+                                                      cuComplex* rhs, const float vt)
+{
+  unsigned int idxyz = get_id1();
+  
+  unsigned int idy = idxyz % naky;
+  unsigned int idx = (idxyz / naky) % nakx;
+
+  // I thought there was now a factor of |kz| in the Hermite hypercollisions?
+  
+  if ( unmasked(idx, idy) && idxyz < nakx*naky*nz) {
+    float scaled_nu_hyp_l = (float) nl * nu_hyper_l;
+    float scaled_nu_hyp_m = (float) nm_glob * nu_hyper_m; // scaling appropriate for curvature. Too big for slab
+
+    unsigned int l = get_id2();                                                                
+    if (l<nl) {
+      unsigned int m = get_id3() + m_lo;
+      if (m>=m_lo && m<m_up) {                                                                 
+        int m_local = m - m_lo;
+        int globalIdx = idxyz + nakx*naky*nz*(l + nl*m_local);                                    
+        if (m>2 || l>1) { 
+          rhs[globalIdx] = rhs[globalIdx] -
+	    nu_hyper_lm*ipowf((float) (2*l + m)/(2*nl + nm_glob), p_hyper_lm)*g[globalIdx]
+             - vt*(scaled_nu_hyp_l*pow((float) l/nl, (float) p_hyper_l)                              
+             + scaled_nu_hyp_m*pow((float) m/nm_glob, (float) p_hyper_m))*g[globalIdx];                 
+        }   
+      }      
+    }   
   }
 }
 
@@ -3334,52 +4101,140 @@ __global__ void hypercollisions(const cuComplex* g,
                                 const int p_hyper_m,
                                 const int p_hyper_lm,
                                 cuComplex* rhs,
-                                const float vt) 
+                                const float vt)
 {
-  unsigned int idxyz = get_id1();
-  
-  unsigned int idy = idxyz % nyc;
-  unsigned int idx = (idxyz / nyc) % nx;
+  hypercollisions_const(g, nu_hyper_l, nu_hyper_m, nu_hyper_lm, p_hyper_l, p_hyper_m, p_hyper_lm, rhs, vt);
+}
 
-  // I thought there was now a factor of |kz| in the Hermite hypercollisions?
-  
-  if ( unmasked(idx, idy) && idxyz < nx*nyc*nz) {
-    float scaled_nu_hyp_l = (float) nl * nu_hyper_l;
-    float scaled_nu_hyp_m = (float) nm_glob * nu_hyper_m; // scaling appropriate for curvature. Too big for slab
+__global__ void hypercollisions(const cuComplex* g, const float nu_hyper_l, const float nu_hyper_m,
+                                const float* nu_hyper_lm, const int p_hyper_l, const int p_hyper_m,
+                                const int p_hyper_lm, cuComplex* rhs, const float vt)
+{
+  hypercollisions_const(g, nu_hyper_l, nu_hyper_m, *nu_hyper_lm, p_hyper_l, p_hyper_m, p_hyper_lm, rhs, vt);
+}
 
-    unsigned int l = get_id2();                                                                
-    if (l<nl) {
-      unsigned int m = get_id3() + m_lo;
-      if (m>=m_lo && m<m_up) {                                                                 
-        int m_local = m - m_lo;
-        int globalIdx = idxyz + nx*nyc*nz*(l + nl*m_local);                                    
-        if (m>2 || l>1) { 
-          rhs[globalIdx] = rhs[globalIdx] -
-	    nu_hyper_lm*pow((float) (2*l + m)/(2*nl + nm_glob), p_hyper_lm)*g[globalIdx]
-             - vt*(scaled_nu_hyp_l*pow((float) l/nl, (float) p_hyper_l)                              
-             + scaled_nu_hyp_m*pow((float) m/nm_glob, (float) p_hyper_m))*g[globalIdx];                 
-        }   
-      }      
-    }   
-  }
+// -nu m^p g, the kz hypercollision source of global Hermite moment m (hypercollisions_kz and hypercollisions_kz_linked)
+__device__ __forceinline__ cuComplex hypercollision_kz_term(float nu, int p, unsigned int m, cuComplex g)
+{
+  return -nu*powf((float) m, p)*g;
 }
 
 __global__ void hypercollisions_kz(const cuComplex* g, const float nu, const int p, cuComplex* res) {
   unsigned int idxyz = get_id1();
   
-  if (idxyz < nx*nyc*nz) {
+  if (idxyz < nakx*naky*nz) {
     // blockIdx for y and z are unity in the kernel invocation      
     unsigned int l = get_id2();                                                                
     if (l<nl) {
       unsigned int m = get_id3() + m_lo;
       if (m>=m_lo && m<m_up) {                                                                 
         int m_local = m - m_lo;
-        int globalIdx = idxyz + nx*nyc*nz*(l + nl*m_local);                                    
-        if (m>2) { 
-          res[globalIdx] = -nu*powf((float) m, p)*g[globalIdx];                 
+        int globalIdx = idxyz + nakx*naky*nz*(l + nl*m_local);                                    
+        // only m >= abs_dz_m_min (chain_fft_plans.h): below it res (tmpG) keeps its zeros, which GradParallelNTFT's abs_dz reads
+        if (m >= abs_dz_m_min) { 
+          res[globalIdx] = hypercollision_kz_term(nu, p, m, g[globalIdx]);
         }   
       }      
     }   
+  }
+}
+
+__global__ void __launch_bounds__(256) hypercollisions_kz_linked(const cuComplex* g, const float nu, const int p,
+                                                                 LinkedChainsOut out)
+{
+  const unsigned int k   = get_id1(); // chain point (map index)
+  const unsigned int idz = get_id2();
+  if (k < static_cast<unsigned int>(naky * nakx) && idz < static_cast<unsigned int>(nz)) {
+    const unsigned int idy = k % naky, idx = k / naky;
+    const ChainLine line = chain_line(nz, out.p_map[k], out.nLinks_map[k], out.n_map[k], out.nChains_map[k]);
+    cuComplex* chain = out.G_linked[out.c_map[k]] + line.offset;
+    for (const unsigned int j : grid_stride_range_z(out.count)) { // the chains' moment, (l, m) moment first + j of G
+      unsigned int idlm = out.first + j;
+      unsigned int m = hermite_moment(idlm, nl, m_lo);
+      unsigned int globalIdx = idy + naky*(idx + nakx*(idz + nz*idlm));
+      chain[chain_word(line, idz, j)] = hypercollision_kz_term(nu, p, m, g[globalIdx]);
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256) h_gather_linked(const cuComplex* __restrict__ g,
+                                                       const cuComplex* __restrict__ phi,
+                                                       const cuComplex* __restrict__ apar,
+                                                       const cuComplex* __restrict__ bpar,
+                                                       const float* __restrict__ kperp2,
+                                                       const specie sp,
+                                                       LinkedChainsOut out)
+{
+  const unsigned int k   = get_id1(); // chain point (map index)
+  const unsigned int idz = get_id2();
+  if (k < static_cast<unsigned int>(naky * nakx) && idz < static_cast<unsigned int>(nz)) {
+    const unsigned int idy = k % naky, idx = k / naky;
+    const ChainLine line = chain_line(nz, out.p_map[k], out.nLinks_map[k], out.n_map[k], out.nChains_map[k]);
+    cuComplex* __restrict__ chain = out.G_linked[out.c_map[k]] + line.offset;
+    const unsigned int idxyz = get_idxyz(idx, idy, idz);
+    const float b_s = sp.rho2 * kperp2[idxyz];
+    for (const unsigned int j : grid_stride_range_z(out.count)) { // the chains' moment j, (l, m) moment first + j of G
+      const int idlm = out.first + static_cast<int>(j);           // out.first is a multiple of nl (a ghost slab or 0)
+      const unsigned int l = j % nl;
+      const int m = (idlm - static_cast<int>(l))/nl + m_lo;      // global Hermite moment
+      cuComplex H = make_cuComplex(0.f, 0.f);
+      if (m >= 0 && m < kz_operator_h_moments(nm_glob)) {
+        const cuComplex g_ = m < nm_glob ? g[static_cast<ptrdiff_t>(idxyz) + static_cast<ptrdiff_t>(nakx)*naky*nz*idlm] : make_cuComplex(0.f, 0.f);
+        H = h_moment(g_, m, l, b_s, idxyz, phi, apar, bpar, sp.zt, sp.vt);
+      }
+      chain[chain_word(line, idz, j)] = H;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(kz_combine_positions*kz_combine_rows) kz_combine(cuComplex* __restrict__ chains,
+                                                                                   IkzChains q, int ghost_slabs,
+                                                                                   KzParallelTerms t, float norm)
+{
+  // tile row r = local Hermite moment m0 + r - 1 of the current tile, r = 0 .. kz_combine_tile_moments + 1
+  __shared__ cuComplex tile[(kz_combine_tile_moments + 2)*kz_combine_positions];
+  const unsigned int x = threadIdx.x;
+  const unsigned int pos = blockIdx.x*kz_combine_positions + x; // z + nz (p + nLinks n): point j = pos % n of chain pos / n
+  const unsigned int l = blockIdx.y;
+  const bool in = pos < q.n*q.nChains;
+  const long long moment_stride = static_cast<long long>(q.n)*q.nChains*nl; // one Hermite moment of the class array
+  cuComplex* const col = chains + pos + static_cast<long long>(q.n)*q.nChains*l;
+  const auto held = [&](int m_local) { return in && ((m_local >= 0 && m_local < nm) || ghost_slabs > 0); };
+  const unsigned int j = pos % q.n;
+  const float kz = in ? q.kz[j] : 0.f;
+  const cuComplex ikz = make_cuComplex(0.f, kz);
+  const float akz = abs(kz);
+  const int m_h = kz_operator_h_moments(nm_glob); // the moments that hold H: H_{m+1} = 0 from m = m_h - 1 on
+  if (threadIdx.y == 0) tile[x] = held(-1) ? col[-moment_stride] : make_cuComplex(0.f, 0.f);
+  for (int m0 = 0; m0 < nm; m0 += kz_combine_tile_moments) {
+    const int rows = min(kz_combine_tile_moments, nm - m0);
+    for (int r = 1 + threadIdx.y; r <= rows + 1; r += kz_combine_rows) {
+      const int m_local = m0 + r - 1;
+      tile[r*kz_combine_positions + x] = held(m_local) ? col[m_local*moment_stride] : make_cuComplex(0.f, 0.f);
+    }
+    __syncthreads();
+    if (in) {
+      for (int r = 1 + threadIdx.y; r <= rows; r += kz_combine_rows) {
+        const int mi = m0 + r - 1;
+        const int m = mi + m_lo;
+        cuComplex res = make_cuComplex(0.f, 0.f);
+        if (t.streaming && !(t.no_streaming && t.no_streaming[l + nl*mi])) {
+          cuComplex hp1 = make_cuComplex(0.f, 0.f);
+          cuComplex hm1 = make_cuComplex(0.f, 0.f);
+          if (m > 0) hm1 = tile[(r - 1)*kz_combine_positions + x];
+          if (m < m_h - 1) hp1 = tile[(r + 1)*kz_combine_positions + x];
+          const cuComplex s = make_cuComplex(0.f, 0.f) - t.vt * (sqrtf(m+1)*hp1 + sqrtf(m)*hm1) * t.gradpar;
+          res = s*ikz*norm;
+        }
+        if (t.hyper && m >= abs_dz_m_min)
+          res = res + hypercollision_kz_term(t.nu, t.p, m, tile[r*kz_combine_positions + x])*akz*norm;
+        col[mi*moment_stride] = res;
+      }
+    }
+    __syncthreads();
+    // the next tile's lower halo: this tile's last row as read (its moment's H, before the write above)
+    if (threadIdx.y == 0) tile[x] = tile[rows*kz_combine_positions + x];
+    __syncthreads();
   }
 }
 
@@ -3393,32 +4248,34 @@ __global__ void get_s1 (float* s10, float* s11, const float* kx, const float* ky
   //
   unsigned int idz = get_id1();
   if (idz < nz) {
-    s10[idz] = 0.;
-    s11[idz] = 0.;
-    for (int idy = 1; idy < nyc; idy++) {
-      for (int idx = 0; idx < nx; idx++) {
+    s10[idz] = 0.f;
+    s11[idz] = 0.f;
+    for (int idy = 1; idy < naky; idy++) {
+      for (int idx = 0; idx < nakx; idx++) {
 	if (unmasked(idx, idy)) {
 	  unsigned int idxyz = get_idxyz(idx, idy, idz); 
-	  float kp2 = kx[idx]*kx[idx] + ky[idy]*ky[idy];
+	  const float kx_val = kx[compact_kx_to_fft_kx(idx, nx, nakx)];
+	  float kp2 = kx_val*kx_val + ky[idy]*ky[idy];
 	  float df2 = df[idxyz].x*df[idxyz].x + df[idxyz].y*df[idxyz].y;
 
-	  s10[idz] += 2. * pow(ky[idy], 4) * df2; 
-	  s11[idz] += 2. * pow(kp2, 2)     * df2;
+	  s10[idz] += 2.f * ipowf(ky[idy], 4) * df2;
+	  s11[idz] += 2.f * kp2 * kp2 * df2;
 	}
       }      
     }
-    s10[idz] = 0.5 * (-w_osc + sqrtf(pow(w_osc, 2) + 2 * s10[idz]));
-    s11[idz] = 0.5 * (-w_osc + sqrtf(pow(w_osc, 2) + 2 * s11[idz]));
+    s10[idz] = 0.5f * (-w_osc + sqrtf(w_osc * w_osc + 2.f * s10[idz]));
+    s11[idz] = 0.5f * (-w_osc + sqrtf(w_osc * w_osc + 2.f * s11[idz]));
   }
 }
 
 __global__ void get_s01 (float* s01, const cuComplex* favg, const float* kx, const float w_osc) {
 
-  s01[0] = 0.;
-  for (int idx = 0; idx < nx; idx++) {
-    s01[0] += powf(fabsf(kx[idx]), 4) * (favg[idx].x*favg[idx].x + favg[idx].y*favg[idx].y);
+  s01[0] = 0.f;
+  for (int idx = 0; idx < nakx; idx++) {
+    const float kx_val = kx[compact_kx_to_fft_kx(idx, nx, nakx)];
+    s01[0] += powf(fabsf(kx_val), 4) * (favg[idx].x*favg[idx].x + favg[idx].y*favg[idx].y);
   }
-  s01[0] = 0.5 * (-w_osc + sqrtf(pow(w_osc, 2) + 2 * s01[0]));
+  s01[0] = 0.5f * (-w_osc + sqrtf(w_osc * w_osc + 2.f * s01[0]));
 }
 
 // This hyperdiffusivity is not applied to Hermite ghost cells
@@ -3435,21 +4292,22 @@ __global__ void get_s01 (float* s01, const cuComplex* favg, const float* kx, con
   unsigned int idy  = get_id1();
   unsigned int idxz = get_id2();
   unsigned int idlm = get_id3();
-  if ( idy < nyc && idxz < nx*nz && idlm < nl*nm ) {
-    unsigned int idx = idxz % nx;
-    unsigned int idz = idxz / nx;
+  if ( idy < naky && idxz < nakx*nz && idlm < nl*nm ) {
+    unsigned int idx = idxz % nakx;
+    unsigned int idz = idxz / nakx;
     if (unmasked(idx, idy)) {
       
-      unsigned int ig = idy + nyc*(idxz + nx*nz*idlm);
+      unsigned int ig = idy + naky*(idxz + nakx*nz*idlm);
       
       float kxmax = kx[(nx-1)/3];
       float kymax = ky[(ny-1)/3];
+      const float kx_val = kx[compact_kx_to_fft_kx(static_cast<int>(idx), nx, nakx)];
       float kpmax2 = kxmax*kxmax + kymax*kymax;
-      float kp2 = (kx[idx]*kx[idx] + ky[idy]*ky[idy])/kpmax2;
+      float kp2 = (kx_val*kx_val + ky[idy]*ky[idy])/kpmax2;
 	  
-      float D10 = D_HB * pow(kx[idx]/kxmax, 4);
-      float D01 = D_HB * pow(kx[idx]/kxmax, 4) * ky[idy]/kymax;
-      float D11 = D_HB * pow(kp2, p_HB);
+      float D10 = D_HB * ipowf(kx_val/kxmax, 4);
+      float D01 = D_HB * ipowf(kx_val/kxmax, 4) * ky[idy]/kymax;
+      float D11 = D_HB * ipowf(kp2, p_HB);
       
       float sfac = (idy == 0) ? s10[idz] * D10 : s11[idz] * D11 + s01[0] * D01;
       RHS[ig] = RHS[ig] - sfac * G[ig];
@@ -3457,10 +4315,14 @@ __global__ void get_s01 (float* s01, const cuComplex* favg, const float* kx, con
   }
 }
  
-# define Hc_(XYZ, L, M) (g[(int) (XYZ) + nx*nyc*nz*((L) + nl*(M))] + Jflr(L,b_s)*phi_*zt_ + JflrB(L,b_s)*bpar_)
-# define H1c_(XYZ, L, M) (g[(int) (XYZ) + nx*nyc*nz*((L) + nl*(M))] - Jflr(L,b_s)*apar_*zt_*vt_)
-# define Gc_(XYZ, L, M)  g[(int) (XYZ) + nx*nyc*nz*((L) + nl*(M))]
+# define Hc_(XYZ, L, M, W) (g[(int) (XYZ) + nakx*naky*nz*((L) + nl*(M))] + (W).J*phi_*zt_ + (W).JB()*bpar_)
+# define H1c_(XYZ, L, M, W) (g[(int) (XYZ) + nakx*naky*nz*((L) + nl*(M))] - (W).J*apar_*zt_*vt_)
+# define Gc_(XYZ, L, M)  g[(int) (XYZ) + nakx*naky*nz*((L) + nl*(M))]
 // H = G, except for m = 0, 1, 2
+// The three moments are summed over l in increasing order in registers and stored once per point; J_{l-1}, J_l and
+// J_{l+1} come from one walk of the recurrence (for_each_jflr_window), with the values and the expressions of the
+// former Jflr, JflrB and JflrA calls (Hc_ and H1c_ read the window W of the row). A Hermite rank on which no term
+// below contributes (m_lo > 0 and not t_bar's ghost condition) stores the zeros without walking J.
 __global__ void conservation_terms(cuComplex* upar_bar,
 				   cuComplex* uperp_bar,
 				   cuComplex* t_bar,
@@ -3472,9 +4334,9 @@ __global__ void conservation_terms(cuComplex* upar_bar,
 				   const specie sp)
 {
   unsigned int idxyz = get_id1();
-  if (idxyz < nx*nyc*nz) {
-    unsigned int idy = idxyz % nyc;
-    unsigned int idx = (idxyz / nyc) % nx;
+  if (idxyz < nakx*naky*nz) {
+    unsigned int idy = idxyz % naky;
+    unsigned int idx = (idxyz / naky) % nakx;
     
     if ( unmasked(idx, idy) ) {
       cuComplex phi_  = phi[idxyz];
@@ -3483,9 +4345,9 @@ __global__ void conservation_terms(cuComplex* upar_bar,
       const float zt_ = sp.zt;
       const float vt_ = sp.vt;      
       
-      upar_bar[idxyz]  = make_cuComplex(0., 0.);
-      uperp_bar[idxyz] = make_cuComplex(0., 0.);
-      t_bar[idxyz]     = make_cuComplex(0., 0.);
+      cuComplex upar  = make_cuComplex(0.f, 0.f);
+      cuComplex uperp = make_cuComplex(0.f, 0.f);
+      cuComplex tbar  = make_cuComplex(0.f, 0.f);
     
       float b_s = kperp2[idxyz] * sp.rho2;
 
@@ -3493,30 +4355,38 @@ __global__ void conservation_terms(cuComplex* upar_bar,
       int m2 = 2 - m_lo; // local index corresponding to global m = 2
       int m0 = 0 - m_lo; // local index corresponding to global m = 0
 
+      // any_term: whether a term below contributes on this rank (uperp and upar at m_lo == 0, which covers t_bar's
+      // nl == 1 case; t_bar's ghost condition for nl > 1); the same on every thread. It repeats the loop's gates:
+      // named bools shared by both change this kernel's SASS (KER-07b merge, D1-01), so the duplication stays.
+      const bool any_term = m_lo == 0 || (nl > 1 && m0 >= -m_ghost && m2 < nm + m_ghost);
+
       // sum over l
-      for (int l=0; l < nl; l++) {
+      if (any_term) for_each_jflr_window(b_s, nl, [&](const JflrWindow& Jw) {
+	const int l = Jw.l;
 	
 	// Hc_(...) is defined by macro above. Only use here for m=0. 
 	m_glob = 0 + m_lo;
-	if(m_glob == 0) uperp_bar[idxyz] = uperp_bar[idxyz] + (Jflr(l,b_s) + Jflr(l-1,b_s))*Hc_(idxyz, l, 0);
+	if(m_glob == 0) uperp = uperp + (Jw.J + Jw.Jm1)*Hc_(idxyz, l, 0, Jw);
 	
 	// H1c_(...) is defined by macro above. Only use here for m=1.
 	m_glob = 1 + m_lo;
-	if(m_glob == 1) upar_bar[idxyz] = upar_bar[idxyz] + Jflr(l,b_s)*H1c_(idxyz, l, 1);
+	if(m_glob == 1) upar = upar + Jw.J*H1c_(idxyz, l, 1, Jw);
 	
 	// energy conservation correction for nlaguerre = 1
 	m_glob = 2 + m_lo;
 	if (nl == 1 && m_glob == 2) {
-	  t_bar[idxyz] = t_bar[idxyz] + sqrtf(2.)*Jflr(l,b_s)*Gc_(idxyz, l, 2);
+	  tbar = tbar + sqrtf(2.)*Jw.J*Gc_(idxyz, l, 2);
 	} else if (nl > 1 && m0 >= -m_ghost && m2 < nm + m_ghost ) {
 	  // t_bar needs to be correct on procs containing m=0 and m=2. 
 	  // note: if nm = 1 (one Hermite per GPU), this will only work if m_ghost = 2, which is now enforced in grids.
 	  // for m_ghost = 1 multi-gpu comms would be required for nm = 1...
-	  t_bar[idxyz] = t_bar[idxyz] + sqrtf(2.)/3.*Jflr(l,b_s)*Gc_(idxyz, l, m2)
-	    + 2./3.*( l*Jflr(l-1,b_s) + 2.*l*Jflr(l,b_s) + (l+1)*Jflr(l+1,b_s) )*Hc_(idxyz, l, m0);
+	  tbar = tbar + sqrtf(2.f)/3.f*Jw.J*Gc_(idxyz, l, m2)
+	    + 2.f/3.f*Jw.JA()*Hc_(idxyz, l, m0, Jw);
 	}
-      }
-      uperp_bar[idxyz] = uperp_bar[idxyz]*sqrtf(b_s);
+      });
+      upar_bar[idxyz]  = upar;
+      uperp_bar[idxyz] = uperp*sqrtf(b_s);
+      t_bar[idxyz]     = tbar;
     }
   }
 }
@@ -3547,25 +4417,25 @@ __global__ void geo_shift(const double* kxstar, const float* ky, float* cv_d, fl
   unsigned int idx = get_id2();
   unsigned int idz = get_id3();
   if (unmasked(idx, idy) && idz < nz) { 
-    unsigned int idxy  = idy + nyc * idx;
-    unsigned int idxyz = idy + nyc * (idx + nx * idz);
+    const int ikx_fft  = compact_kx_to_fft_kx(static_cast<int>(idx), nx, nakx);
+    unsigned int idxy  = idy + nyc * ikx_fft;
+    unsigned int idxyz = get_idxyz(idx, idy, idz);
+    const float kxs = (float) kxstar[idxy];
 
-    if (shat == 0.0) {
-      kperp2[idxyz] = ( ky[idy] * ( ky[idy] * gds2[idz] + 2. * kxstar[idxy] * gds21[idz]) 
-			+ pow( kxstar[idxy], 2) * gds22[idz] ) * pow( bmagInv[idz], 2);
-    
-      cv_d[idxyz] = ky[idy] * cv[idz] + kxstar[idxy] * cv0[idz] ;     
-      gb_d[idxyz] = ky[idy] * gb[idz] + kxstar[idxy] * gb0[idz] ;
+    if (shat == 0.0f) {
+      kperp2[idxyz] = kperp2_metric(ky[idy], kxs, gds2[idz], gds21[idz], gds22[idz], bmagInv[idz]);
+
+      cv_d[idxyz] = ky[idy] * cv[idz] + kxs * cv0[idz] ;
+      gb_d[idxyz] = ky[idy] * gb[idz] + kxs * gb0[idz] ;
       omegad[idxyz] = cv_d[idxyz] + gb_d[idxyz];
 
     } else {
-      float shatInv = 1./shat; 
+      float shatInv = __frcp_rn(shat);
     
-      kperp2[idxyz] = ( ky[idy] * ( ky[idy] * gds2[idz] + 2. * kxstar[idxy] * shatInv * gds21[idz])
-			+ pow( kxstar[idxy] * shatInv, 2) * gds22[idz] ) * pow( bmagInv[idz], 2);
-      
-      cv_d[idxyz] = ky[idy] * cv[idz] + kxstar[idxy] * shatInv * cv0[idz]; // JFP: worth updating only radial component of drifts?
-      gb_d[idxyz] = ky[idy] * gb[idz] + kxstar[idxy] * shatInv * gb0[idz] ;
+      kperp2[idxyz] = kperp2_metric(ky[idy], kxs * shatInv, gds2[idz], gds21[idz], gds22[idz], bmagInv[idz]);
+
+      cv_d[idxyz] = ky[idy] * cv[idz] + kxs * shatInv * cv0[idz]; // JFP: worth updating only radial component of drifts?
+      gb_d[idxyz] = ky[idy] * gb[idz] + kxs * shatInv * gb0[idz] ;
       omegad[idxyz] = cv_d[idxyz] + gb_d[idxyz];
     }
   }
@@ -3579,35 +4449,40 @@ __global__ void geo_shift_ntft(const double* kxstar, const float* ky, float* cv_
   unsigned int idy = get_id1();
   unsigned int idx = get_id2();
   unsigned int idz = get_id3();
-  float shatInv = 1./shat; // note: no point in putting shat = 0 condition for NTFT so we don't check for it
+  float shatInv = __frcp_rn(shat); // note: no point in putting shat = 0 condition for NTFT so we don't check for it
   // for NTFT: Kxstar = scriptKxstar (existing kx grid) + deltaKx = scriptKx - ky*g_exb*t + deltaKx
   // do same NTFT equations but replace kx with kxstar (this is scriptKx -> scriptKxstar)
   if (unmasked(idx, idy) && idz < nz) { 
-  //if (idx < nx && idy < nyc && idz < nz) {
+    const int ikx_fft  = compact_kx_to_fft_kx(static_cast<int>(idx), nx, nakx);
     unsigned int idyz  = idy + nyc * idz;
-    unsigned int idxy  = idy + nyc * idx;
-    unsigned int idxyz = idy + nyc * (idx + nx * idz);
+    unsigned int idxy  = idy + nyc * ikx_fft;
+    unsigned int idxyz = get_idxyz(idx, idy, idz);
 
     if (idy > 0 && unmasked(idx, idy)) {
-      kperp2[idxyz] = ( pow(ky[idy] , 2) * (gds2[idz] - 2 * ftwist[idz] * gds21[idz] * shatInv + pow(ftwist[idz], 2) * gds22[idz] * pow(shatInv, 2)) 
-		      + pow(kxstar[idxy] + deltaKx[idyz], 2) * gds22[idz] * pow(shatInv, 2) ) * pow(bmagInv[idz], 2);
-      cv_d[idxyz] = ky[idy] * cv[idz] + (kxstar[idxy] + m0[idyz] / x0) * shatInv * cv0[idz]; // m0 not time dependent
-      gb_d[idxyz] = ky[idy] * gb[idz] + (kxstar[idxy] + m0[idyz] / x0) * shatInv * gb0[idz];
+      const float kxs = (float) kxstar[idxy];
+      kperp2[idxyz] = kperp2_metric_ntft(ky[idy], kxs + deltaKx[idyz], ftwist[idz], shatInv,
+                                         gds2[idz], gds21[idz], gds22[idz], bmagInv[idz]);
+      cv_d[idxyz] = ky[idy] * cv[idz] + (kxs + m0[idyz] / x0) * shatInv * cv0[idz]; // m0 not time dependent
+      gb_d[idxyz] = ky[idy] * gb[idz] + (kxs + m0[idyz] / x0) * shatInv * gb0[idz];
       omegad[idxyz] = cv_d[idxyz] + gb_d[idxyz];
     }
   }
 }
 
-__global__ void iKx_shift_ntft(cuComplex* iKx, const float g_exb, const double dt, const float* ky)
+// NTFT + ExB: d/dx in the nonlinear term is iKx = i*(kxstar + deltaKx) for the mode held in slot (kx, ky, z), taken
+// from the same kxstar as geo_shift_ntft. kxstar carries the shear (-ky*g_exb*t) and the +-dkx relabelling applied
+// when the slot is remapped, so iKx must be rebuilt from it after every kxstar_phase_shift, not accumulated.
+__global__ void iKx_ntft_exb(cuComplex* iKx, const double* kxstar, const float* deltaKx)
 {
   unsigned int idy = get_id1();
   unsigned int idx = get_id2();
   unsigned int idz = get_id3();
 
-// this is needed for d/dx in nonlinear term - if NTFT and flow shear, this becomes d/dx -> iKxstar = iKx - ky*g_exb*dt 
   if (idx < nx && idy < nyc && idz < nz) {
+    unsigned int idxy  = idy + nyc * idx;
+    unsigned int idyz  = idy + nyc * idz;
     unsigned int idxyz = idy + nyc * (idx + nx * idz);
-    iKx[idxyz] = iKx[idxyz] - make_cuComplex(0.,ky[idy]*g_exb*dt);
+    iKx[idxyz] = make_cuComplex(0.f, (float) kxstar[idxy] + deltaKx[idyz]);
   }
 }
 
@@ -3626,7 +4501,7 @@ The three most important quantities are kxstar, kxbar_ikx_new, and kxbar_ikx_old
 
 a) kx_star = kx(t=0) - ky gamma_E time
 b) kxbar_ikx_new is the nearest kx on grid at the new timestep
-c) kxbar_ikx_old is the nearest kx on grid at the previous timestep
+c) kxbar_ikx_old is the nearest kx on grid at the previous timestep: the slot's own kx (FS-69)
 
 All of these arrays have idx ordering (FFT ordering).
 
@@ -3639,37 +4514,58 @@ Geometric coefficients update: in geo_shift, kxstar is used to calculate the geo
 
 Nonlinear phase shift: we track the difference between kx_star = kx(t=0) - ky gamma_E time and kx_bar = the nearest kx on grid. We need this for the phase factor in the FFT. This is done in kxstar_phase_shift.
 
-Field and distribution function shift: when kx_star rounds to a new kx gridpoint, we shift the fields and g. This is done in field_shift and g_shift.
+Field and distribution function shift: when kx_star rounds to a new kx gridpoint, we shift the fields and g. This is done in kx_shift.
 
 ---------------------
 
 */
 
+// Launch: kxstar_phase_shift_grid(nx, nyc) blocks of kxstar_phase_shift_block(nx, nyc) threads (device_funcs.h), block idy
+// advancing ky row idy. Every slot of the row follows the row's decision, the aliased kx and the masked rows (naky <= idy
+// < nyc) included: kx_shift reads only the active slots' tables, but phase_mult reads the phase factor of slot idx at x
+// index idx, so kxstar - kx dkx is the row's one shear offset on every slot.
 __global__ void kxstar_phase_shift(double* kxstar, int* kxbar_ikx_new, int* kxbar_ikx_old, const float* ky, const float* x, cuComplex* phasefac, cuComplex* phasefac_minus, const float g_exb, const double dt, const float x0, const bool ExBshear_phase)
 {
-  unsigned int idy = get_id1();
-  unsigned int idx = get_id2();
-  double dkx = 1./static_cast<double>(x0);
-  // In the following 'round', as specified by C99 (and subsequent standards), rounds to the nearest integer, rounding halfway cases away from zero always.
-  if(idx < nx && idy < nyc && idy > 0) {
-    unsigned int idxy = idy + nyc * idx;
+  __shared__ bool row_crossed;
+  const unsigned int idy = blockIdx.x;
+  if (idy == 0 || idy >= nyc) return;  // the whole block: before the barrier
+  const double dkx = 1./static_cast<double>(x0);
+  const int sign_of_exb = ( g_exb > 0 ) ? 1 : -1;
 
-    // We track the difference between kx_star = kx(t=0) - ky gamma_E time and kx_bar = the nearest kx on grid. We need this for the phase factor in the FFT. Additionally, kxbar_ikx tells us how to shift ikx in the function field_shift, g_shift.
-
-    // IGA: To keep precision, we do the division as a double, then round, then cast back to float
-    kxbar_ikx_old[idxy] = static_cast<float>( round(kxstar[idxy]/dkx) );
-
+  // We track the difference between kx_star = kx(t=0) - ky gamma_E time and kx_bar = the nearest kx on grid. We need this for the phase factor in the FFT. Additionally, kxbar_ikx tells us how to shift ikx in the function kx_shift.
+  // The shear moves every mode of a ky row by the same ky g_exb dt, so the row crosses into the next kx along the
+  // shear as a whole (kx_shift then shifts the row by one slot, a zero entering at the edge). Deciding per slot from
+  // each slot's own kxstar split a row near a half-way point, rounding spreading kxstar/dkx - kx across it (FS-69
+  // round 2): a mode was held twice, another lost, and kxstar labelled the wrong mode from then on. The decision is
+  // the row's kx = 0 slot's (FFT index 0, kxstar = 0 exactly at t = 0): crossed when its kxstar/dkx is strictly past
+  // the half-way point toward the next kx along the shear. A half-way point keeps the row. With every step under
+  // one cell (the guard of flow_shear_shift) the remap keeps that slot's kxstar/dkx within one rounding of [-1/2, 1/2],
+  // and every other slot's within rounding of its own cell (gx-notes ab/FS-69/IMPLEMENTATION.md section 11).
+  for (unsigned int idx = threadIdx.x; idx < nx; idx += blockDim.x) {
+    const unsigned int idxy = idy + nyc * idx;
     // IGA Added explicit casts in case ( ky * g_exb ) is done in single precision before type promotion ( a_float * b_double or a_double * b_float will promote both to double, a * b * c will parse as ( a * b ) * c
     kxstar[idxy]        = kxstar[idxy] - static_cast<double>( ky[idy] ) * static_cast<double>( g_exb ) * dt;
-    kxbar_ikx_new[idxy] = static_cast<float>( round(kxstar[idxy]/dkx) ); 
+    if (idx == 0) row_crossed = sign_of_exb * (kxstar[idxy]/dkx) < -0.5;  // IGA: the division in double
+  }
+  __syncthreads();
 
-    if (kxbar_ikx_new[idxy] != kxbar_ikx_old[idxy]) { // if the nearest neighbour kx changes.
-      int sign_of_exb = ( g_exb > 0 ) ? 1 : -1;
-      kxstar[idxy] = kxstar[idxy] + sign_of_exb * dkx; // this functions the same as field/g_shift mechanism of copying from the above/below to new nearest grid point
+  for (unsigned int idx = threadIdx.x; idx < nx; idx += blockDim.x) {
+    const unsigned int idxy = idy + nyc * idx;
+    // The slot's own kx labels the mode it holds (round() of kxstar/dkx cannot tell which slot a value on a cell's
+    // edge belongs to; FS-69); kxbar_ikx_new is that kx or, on a crossing, the next kx along the shear.
+    const int ikx = get_ikx(idx);
+    kxbar_ikx_old[idxy] = ikx;
+    kxbar_ikx_new[idxy] = row_crossed ? ikx - sign_of_exb : ikx;
+
+    if (row_crossed) {
+      kxstar[idxy] = kxstar[idxy] + sign_of_exb * dkx; // this functions the same as the kx_shift mechanism of copying from the above/below to new nearest grid point
     }
- 
+
     if (ExBshear_phase) { // only update if including factor
-      float phase = (kxstar[idxy] - kxbar_ikx_new[idxy]*dkx)*x[idx]; // kx_star - kx_bar, which multiplied by x, is the phase.
+      // kx_star - kx_bar, which multiplied by x, is the phase. kx_bar is this slot's grid kx: after the remap above,
+      // kx_star again labels the mode now stored in this slot, while kxbar_ikx_new still holds the neighbour's
+      // index on a crossing step (it tells kx_shift where to copy from).
+      float phase = (kxstar[idxy] - get_ikx(idx)*dkx)*x[idx];
       sincosf(phase, &phasefac[idxy].y, &phasefac[idxy].x); // Read sin(phase) and cos(phase) into real and imaginary parts of complex exponential.
       sincosf(-phase, &phasefac_minus[idxy].y, &phasefac_minus[idxy].x);
     }
@@ -3681,70 +4577,51 @@ __global__ void kxstar_phase_shift(double* kxstar, int* kxbar_ikx_new, int* kxba
 // there might be a better way of doing this if we let a mode trek across the entire kx grid before we remap (if it is > nakx/2) instead of across a single mode
 // would need to change how we track kxstar above, could be good future project to improve efficiency
 
-__global__ void field_shift(cuComplex* field_new, const cuComplex* field_old, const int* kxbar_ikx_new, const int* kxbar_ikx_old, const float g_exb)
+// In-place ExB remap of nlm planes of NakyNakxNz (nlm = 1: a field): each slot whose kxbar changed puts the pre-remap value of
+// slot kxbar_ikx_old into slot kxbar_ikx_new; a mode sheared beyond the grid zeroes the incoming edge slot kxbar_ikx_new +- nakx.
+// Pre-remap values: `copy` (made before the launch) or, if null, the block's (ky > 0, z, lm) rows staged in shared memory
+// before a barrier. Needs every move in its row: at most one crossing per remap call (ky*|g_exb|*dt < dkx; flow_shear_shift
+// refuses the call otherwise), and the tables of kxstar_phase_shift: kxbar_ikx_old the slot's own kx, kxbar_ikx_new
+// that or the next kx along the shear, so that every index lies in the row and |kxbar_ikx_new| > nakx/2 only at the
+// edge slot a mode leaves the grid from, whose zero goes to the opposite edge. The tables decide a whole ky row at once,
+// so a call moves a row by one slot or leaves it: no mode is written twice or lost before it reaches the edge.
+// Grid (Naky, Nz, ceil(nlm/blockDim.y)); shared memory blockDim.y*Nakx cuComplex when staging, 0 with a copy.
+__global__ void kx_shift(cuComplex* a, const cuComplex* copy, const int nlm, const int* kxbar_ikx_new, const int* kxbar_ikx_old,
+                         const float g_exb)
 {
-  unsigned int idy = get_id1();
-  unsigned int idx = get_id2();
-  unsigned int idz = get_id3();
+  extern __shared__ cuComplex staged[];
+  const int idy  = blockIdx.x;
+  const int idz  = blockIdx.y;
+  const int idlm = blockIdx.z * blockDim.y + threadIdx.y;
+  const size_t row0 = idy + static_cast<size_t>(naky) * nakx * (idz + static_cast<size_t>(nz) * idlm);  // slot iakx of this row is at row0 + naky*iakx
 
-  int nakx = 1 + 2*((nx-1)/3);
-
-  if(unmasked(idx, idy) && idz < nz && idy > 0) {
-    int idxy  = idy + nyc * idx;
-    //if field is sheared beyond resolution or mask, set incoming field to 0
-    //if (idx == 0) {
-    //  }
-    if(abs(kxbar_ikx_new[idxy]) > nakx/2) {
-      int sign_of_exb = ( g_exb > 0 ) ? 1 : -1;
-      int kxbar_ikx_remap = kxbar_ikx_new[idxy] + sign_of_exb * nakx;
-      int idx_remap = get_idx(kxbar_ikx_remap); // this shifts from ikx to idx
-      int idxyz_remap = get_idxyz(idx_remap, idy, idz);
-      field_new[idxyz_remap].x = 0.;
-      field_new[idxyz_remap].y = 0.;
-    } else if (kxbar_ikx_old[idxy] != kxbar_ikx_new[idxy]) { // if kxbar_ikx has changed, shift the fields to the new value
-      int idx_old = get_idx(kxbar_ikx_old[idxy]); // this shifts from ikx to idx
-      int idx_new = get_idx(kxbar_ikx_new[idxy]); // this shifts from ikx to idx
-      int idxyz_old = get_idxyz(idx_old, idy, idz);
-      int idxyz_new = get_idxyz(idx_new, idy, idz);
-      field_new[idxyz_new] = field_old[idxyz_old];
-      //if (idx == 0) {
-      //}
-    }
+  // the crossing state is per ky, so all threads of the block decide together and an idle ky costs one pass over its table row
+  bool shifts = false;
+  for (int iakx = threadIdx.x + blockDim.x * threadIdx.y; iakx < nakx; iakx += blockDim.x * blockDim.y) {
+    const int ikx_fft = compact_kx_to_fft_kx(iakx, nx, nakx);
+    const int idxy = idy + nyc * ikx_fft;
+    shifts |= idy > 0 && unmasked(iakx, idy)
+              && (abs(kxbar_ikx_new[idxy]) > nakx/2 || kxbar_ikx_old[idxy] != kxbar_ikx_new[idxy]);
   }
-}
+  if (!__syncthreads_or(shifts)) return;
 
-__global__ void g_shift(cuComplex* g_new, const cuComplex* g_old, const int* kxbar_ikx_new, const int* kxbar_ikx_old, const float g_exb)
-{
-  unsigned int idy = get_id1();
-  unsigned int idxz = get_id2();
-  unsigned int idlm = get_id3();
-
-  int nakx = 1 + 2*((nx-1)/3);
-
-  if(idy < nyc && idxz < nx*nz && idlm < nl*nm && idy > 0) {
-    unsigned int idx = idxz % nx;
-    if (unmasked(idx, idy)) {
-      unsigned int idz = idxz / nx;
-      unsigned int idxy = idy + nyc*idx;
-      //if (idx == 0) {
-      //}
-      //if g is sheared beyond resolution or mask, set incoming field to 0
-      if(abs(kxbar_ikx_new[idxy]) > nakx/2) {
-        int sign_of_exb = ( g_exb > 0 ) ? 1 : -1;
-        int kxbar_ikx_remap = kxbar_ikx_new[idxy] + sign_of_exb * nakx;
-        int idx_remap = get_idx(kxbar_ikx_remap);
-        int ig_remap = idy + nyc * (idx_remap + nx * (idz + nz * idlm));
-        g_new[ig_remap].x = 0.;
-        g_new[ig_remap].y = 0.;
-      } else if (kxbar_ikx_old[idxy] != kxbar_ikx_new[idxy]) { // if kxbar_ikx has changed, shift g to the new value
-        int idx_old = get_idx(kxbar_ikx_old[idxy]);
-        int idx_new = get_idx(kxbar_ikx_new[idxy]);
-        int ig_old = idy + nyc * (idx_old + nx * (idz + nz * idlm));
-        int ig_new = idy + nyc * (idx_new + nx * (idz + nz * idlm));
-        g_new[ig_new] = g_old[ig_old];
-	// We seem to have an issue with the kx = 0 mode shifting one timestep too late?
-	//if (idx == 0) {
-	//}
+  // the source of slot s is src[stride*s]: the staged row, or this row of the copy
+  const cuComplex* src = copy ? copy + row0 : staged + threadIdx.y * nakx;
+  const int stride = copy ? naky : 1;
+  if (!copy && idlm < nlm) {
+    for (int iakx = threadIdx.x; iakx < nakx; iakx += blockDim.x) staged[threadIdx.y * nakx + iakx] = a[row0 + naky * iakx];
+  }
+  __syncthreads();
+  if (idlm < nlm) {
+    for (int iakx = threadIdx.x; iakx < nakx; iakx += blockDim.x) {
+      if (!unmasked(iakx, idy)) continue;
+      const int ikx_fft = compact_kx_to_fft_kx(iakx, nx, nakx);
+      const int idxy = idy + nyc * ikx_fft;
+      if (abs(kxbar_ikx_new[idxy]) > nakx/2) { // sheared beyond the grid: the slot it would enter gets zero
+        const int sign_of_exb = ( g_exb > 0 ) ? 1 : -1;
+        a[row0 + naky * signed_kx_to_compact_kx(kxbar_ikx_new[idxy] + sign_of_exb * nakx, nakx)] = make_cuComplex(0.f, 0.f);
+      } else if (kxbar_ikx_old[idxy] != kxbar_ikx_new[idxy]) {
+        a[row0 + naky * signed_kx_to_compact_kx(kxbar_ikx_new[idxy], nakx)] = src[stride * signed_kx_to_compact_kx(kxbar_ikx_old[idxy], nakx)];
       }
     }
   }

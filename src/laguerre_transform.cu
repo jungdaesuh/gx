@@ -1,31 +1,36 @@
 #include "laguerre_transform.h"
+#include "get_error.h"
+#include "grid_sizes.h"
 
 LaguerreTransform::LaguerreTransform(Grids* grids, int batch_size, cudaStream_t stream) :
-  grids_(grids), L(grids->Nl), J(grids->Nj), batch_size_(batch_size),
-  toGrid(nullptr), toSpectral(nullptr), roots(nullptr)
+  L(grids->Nl), J(grids->Nj), grids_(grids),
+  toGrid(nullptr), toSpectral(nullptr), roots(nullptr),
+  handle(nullptr), stream_(stream), handle_created_(false), batch_size_(batch_size)
 {
-  float * toGrid_h     = nullptr;  float * toSpectral_h = nullptr;  float * roots_h      = nullptr;
-  toGrid_h     = (float*) malloc(sizeof(float)*L*J);
-  toSpectral_h = (float*) malloc(sizeof(float)*L*J);
-  roots_h      = (float*) malloc(sizeof(float)*J);
+  const int table_elements = grid_laguerre_table_elements(L, J);
+  positive_grid_size(batch_size, "Laguerre batch size");
+  const std::size_t table_bytes = grid_size_bytes(sizeof(float), table_elements, "Laguerre transform table");
+  grid_size_bytes(sizeof(double), grid_size_product(J, J), "Laguerre Jacobi matrix");
+  float * toGrid_h     = (float*) malloc(table_bytes);
+  float * toSpectral_h = (float*) malloc(table_bytes);
+  float * roots_h      = (float*) malloc(sizeof(float)*J);
 
-  cudaMalloc ((void**) &toGrid,     sizeof(float)*L*J);
-  cudaMalloc ((void**) &toSpectral, sizeof(float)*L*J);
-  cudaMalloc ((void**) &roots,      sizeof(float)*J);
+  checkCuda(cudaMalloc((void**) &toGrid,     table_bytes));
+  checkCuda(cudaMalloc((void**) &toSpectral, table_bytes));
+  checkCuda(cudaMalloc((void**) &roots,      sizeof(float)*J));
 
   initTransforms(toGrid_h, toSpectral_h, roots_h);
 
-  CP_TO_GPU (toGrid,     toGrid_h,     sizeof(float)*L*J);
-  CP_TO_GPU (toSpectral, toSpectral_h, sizeof(float)*L*J);
+  CP_TO_GPU (toGrid,     toGrid_h,     table_bytes);
+  CP_TO_GPU (toSpectral, toSpectral_h, table_bytes);
   CP_TO_GPU (roots,      roots_h,      sizeof(float)*J);
+  // Pageable host-to-device cudaMemcpy <= 64 KiB can return after host staging while the stream-0 DMA is still in
+  // flight; drain stream 0 so callers reading the tables on a cudaStreamNonBlocking stream observe completed writes.
+  checkCuda(cudaStreamSynchronize(0));
 
-  cublasCreate (&handle);
-  cublasSetStream(handle, stream);
-  cudaStreamSynchronize(stream);
-  cudaDeviceSynchronize();
-  if (toGrid_h)     free (toGrid_h);
-  if (toSpectral_h) free (toSpectral_h);
-  if (roots_h)      free (roots_h);
+  free(toGrid_h);
+  free(toSpectral_h);
+  free(roots_h);
 }
 
 LaguerreTransform::~LaguerreTransform()
@@ -33,7 +38,25 @@ LaguerreTransform::~LaguerreTransform()
   if (toGrid)     cudaFree(toGrid);
   if (toSpectral) cudaFree(toSpectral);
   if (roots)      cudaFree(roots);
-  cublasDestroy(handle);
+  if (handle_created_) cublasDestroy(handle);
+}
+
+void LaguerreTransform::ensure_handle()
+{
+  if (handle_created_) return;
+  cublasStatus_t status = cublasCreate(&handle);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    fprintf(stderr, "ERROR in LaguerreTransform cublasCreate (%d: %s)\n", status, cublasGetStatusName(status));
+    exit(EXIT_FAILURE);
+  }
+  status = cublasSetStream(handle, stream_);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    fprintf(stderr, "ERROR in LaguerreTransform cublasSetStream (%d: %s)\n", status, cublasGetStatusName(status));
+    cublasDestroy(handle);
+    handle = nullptr;
+    exit(EXIT_FAILURE);
+  }
+  handle_created_ = true;
 }
 
 void LaguerreTransform::initTransforms(float* toGrid_h, float* toSpectral_h, float* roots_h)
@@ -47,7 +70,7 @@ void LaguerreTransform::initTransforms(float* toGrid_h, float* toSpectral_h, flo
     gsl_matrix_set(Jacobi, i, i+1, i+1.);
     gsl_matrix_set(Jacobi, i+1, i, i+1.);
   }
-  gsl_matrix_set(Jacobi, J-1, J-1, 2*J-1);
+  gsl_matrix_set(Jacobi, J-1, J-1, 2.*J-1.);
     
   gsl_vector *eval = gsl_vector_alloc (J);
   gsl_matrix *evec = gsl_matrix_alloc (J, J);
@@ -103,17 +126,18 @@ void LaguerreTransform::initTransforms(float* toGrid_h, float* toSpectral_h, flo
 
 void LaguerreTransform::transformToGrid(float* G_in, float* g_res)
 {
+  ensure_handle();
   int m = grids_->NxNyNz;
   int n = J;
   int k = L;
   float alpha = 1.;
   int lda = grids_->NxNyNz;
-  int strideA = grids_->NxNyNz*L;
+  const long long strideA = grid_blas_stride(grids_->NxNyNz, L);
   int ldb = L;
   int strideB = 0;
   float beta = 0.;
   int ldc = grids_->NxNyNz;
-  int strideC = grids_->NxNyNz*J;
+  const long long strideC = grid_blas_stride(grids_->NxNyNz, J);
   //  printf("J = %d \n",J);
   cublasStatus_t status = cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N,
      m, n, k, &alpha,
@@ -127,17 +151,18 @@ void LaguerreTransform::transformToGrid(float* G_in, float* g_res)
 
 void LaguerreTransform::transformToSpectral(float* g_in, float* G_res)
 {
+  ensure_handle();
   int m = grids_->NxNyNz;
   int n = L;
   int k = J;
   float alpha = 1.;
   int lda = grids_->NxNyNz;
-  int strideA = grids_->NxNyNz*J;
+  const long long strideA = grid_blas_stride(grids_->NxNyNz, J);
   int ldb = J;
   int strideB = 0;
   float beta = 0.;
   int ldc = grids_->NxNyNz;
-  int strideC = grids_->NxNyNz*L;
+  const long long strideC = grid_blas_stride(grids_->NxNyNz, L);
 
   // column-major order, according to the manuals. WTF?
   // So I should transpose everything? 

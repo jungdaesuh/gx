@@ -1,4 +1,5 @@
 #include "grad_parallel.h"
+#include <vector>
 #include <stdlib.h>
 #include "get_error.h"
 #define GCHAINS <<< dG[c], dB[c], 0, stream[c] >>>
@@ -12,59 +13,71 @@
 // Included for prime factorization, needed for checking if primes > 127 are present
 #include "util.h"
 
-GradParallelLinked::GradParallelLinked(Parameters* pars, Grids* grids)
- : pars_(pars), grids_(grids)
+// The chain construction and layout
+#include "linked_chains.h"
+
+// Launch shape of the (ky, kx) x grid-stride kernels
+#include "kxky_stride_shape.h"
+#include "thread_index.h"
+#include "kernel_limits_stop.h"
+#include "element_count.h"
+#include <cstring>
+
+namespace {
+// The run's class dimensions (linked_chains::class_dims), with the k_z operator's ghost slabs on each class array for
+// an instance that runs it; stops the run on a class array whose chain words pass 2^32 (FS-69)
+linked_chains::ClassDims compute_linked_class_dims(const Parameters* pars, const Grids* grids, ParallelFlows flows)
 {
-  int jtwist = pars_->jtwist;
+  const int ghost_slabs = flows.kz_operator ? kz_operator_ghost_slabs(grids->m_ghost, grids->Nm_glob) : 0;
+  linked_chains::ClassDims d = linked_chains::class_dims(grids->Naky, grids->Nakx, pars->jtwist, grids->Nz, grids->Nl,
+                                                         grids->Nm, ghost_slabs);
+  stop_on_kernel_limits(d.chain_word_limits, pars->iproc, pars->mpcom);
+  return d;
+}
+} // namespace
+
+void GradParallelLinked::reserve_scratch(const Parameters* pars, const Grids* grids, ParallelFlows flows,
+                                         PhaseCursor& scratch)
+{
+  const linked_chains::ClassDims dims = compute_linked_class_dims(pars, grids, flows);
+  for (int c = 0; c < dims.classes; ++c) {
+    scratch.reserve<cuComplex>(dims.class_elems[c]);
+  }
+}
+
+GradParallelLinked::GradParallelLinked(Parameters* pars, Grids* grids, ParallelFlows flows, PhaseCursor* scratch)
+ : pars_(pars), grids_(grids), kz_operator_(flows.kz_operator), scratch_owned_(scratch != nullptr)
+{
   nLinks       = nullptr;  nChains      = nullptr;
   ikxLinked_h  = nullptr;  ikyLinked_h  = nullptr;
   ikxLinked    = nullptr;  ikyLinked    = nullptr;
-  kzLinked     = nullptr;  G_linked     = nullptr;
-  dG           = nullptr;  dB           = nullptr;
+  kzLinked     = nullptr;  G_linked     = nullptr;  G_linked_d = nullptr;
+  ikz_chains_h = nullptr;  ikz_chains   = nullptr;
+  G_linked_abs_dz = nullptr;  G_linked_abs_dz_d = nullptr;
+  G_linked_kz = nullptr;  G_linked_kz_d = nullptr;  dG_combine = nullptr;
+  dG           = nullptr;  dB           = nullptr;  dG_abs_dz = nullptr;
   dG_back      = nullptr;  dB_back      = nullptr;
   p_map = nullptr; n_map = nullptr; c_map = nullptr; nLinks_map = nullptr; nChains_map = nullptr;
+  hyperz_cb_data = nullptr;
+  chain_grid_ = nullptr;
  
-  zft_plan_forward           = nullptr;
-  zft_plan_inverse           = nullptr;
-
-  zft_plan_forward_singlemom = nullptr;
-
-  dz_plan_forward            = nullptr;
-  dz_plan_inverse            = nullptr;
-
-  dz2_plan_forward            = nullptr;
-
-  dz_plan_forward_singlemom  = nullptr;
-  dz_plan_inverse_singlemom  = nullptr;       
-
-  hyperz_plan_forward            = nullptr;
-  hyperz_plan_inverse            = nullptr;
-
-  abs_dz_plan_forward = nullptr;
-  dz2_plan_forward_singlemom  = nullptr;
-  abs_dz_plan_forward_singlemom = nullptr;
+  fft_plans = nullptr;
 
   int naky = grids_->Naky;
   int nakx = grids_->Nakx;
 
-  int *idxRight = (int*) malloc(sizeof(int)*naky*nakx);
-  int *idxLeft = (int*) malloc(sizeof(int)*naky*nakx);
+  linked_chains::ClassDims dims = compute_linked_class_dims(pars_, grids_, flows);
+  nClasses = dims.classes;
 
-  int *linksR = (int*) malloc(sizeof(int)*naky*nakx);
-  int *linksL = (int*) malloc(sizeof(int)*naky*nakx);
-
-  int *n_k = (int*) malloc(sizeof(int)*naky*nakx);
   int *nLinks_map_h = (int*) malloc(sizeof(int)*naky*nakx);
   int *nChains_map_h = (int*) malloc(sizeof(int)*naky*nakx);
   int *n_map_h = (int*) malloc(sizeof(int)*naky*nakx);
   int *c_map_h = (int*) malloc(sizeof(int)*naky*nakx);
 
-  nClasses = get_nClasses(idxRight, idxLeft, linksR, linksL, n_k, naky, nakx, jtwist);
-
   nLinks   = (int*) malloc(sizeof(int)*nClasses);
   nChains  = (int*) malloc(sizeof(int)*nClasses);
-
-  get_nLinks_nChains(nLinks, nChains, n_k, nClasses, naky, nakx);
+  std::memcpy(nLinks, dims.links.data(), sizeof(int) * nClasses);
+  std::memcpy(nChains, dims.chains.data(), sizeof(int) * nClasses);
 
   if (pars_->use_fft_callbacks) {
     for( int c=0; c < nClasses; c++ ) {
@@ -75,8 +88,9 @@ GradParallelLinked::GradParallelLinked(Parameters* pars, Grids* grids)
           std::cerr << std::endl;
           std::cerr << "WARNING: In constructing the extended flux tubes, nLinks[" << c << "] = " << nLinks[c] << " which has prime factors larger than 127." << std::endl;
           std::cerr << "WARNING: cuFFT callbacks do not support fourier transforms with large prime factors. Setting use_fft_callbacks = false." << std::endl << std::endl;
-          pars_->use_fft_callbacks = false;
         }
+        // on every rank: nLinks is the grid's, the same on all ranks, and so must be the plans built from it (FS-28)
+        pars_->use_fft_callbacks = false;
       }
     }
   }
@@ -89,59 +103,74 @@ GradParallelLinked::GradParallelLinked(Parameters* pars, Grids* grids)
     ikyLinked_h[c] = (int*) malloc(sizeof(int)*nLinks[c]*nChains[c]);
   }
 
-  kFill(nClasses, nChains, nLinks, ikyLinked_h, ikxLinked_h, linksL, linksR, idxRight, nLinks_map_h, nChains_map_h, n_map_h, c_map_h, naky, nakx);
+  linked_chains::kFill(nClasses, nChains, nLinks, ikyLinked_h, ikxLinked_h, dims.linksL.data(), dims.linksR.data(),
+                       dims.idxRight.data(), nLinks_map_h, nChains_map_h, n_map_h, c_map_h, naky, nakx, grids_->Nx);
 
   dG = (dim3*) malloc(sizeof(dim3)*nClasses);
   dB = (dim3*) malloc(sizeof(dim3)*nClasses);
+  dG_abs_dz = (dim3*) malloc(sizeof(dim3)*nClasses);
 
-  zft_plan_forward = (cufftHandle*) malloc(sizeof(cufftHandle*)*nClasses);
-  zft_plan_inverse = (cufftHandle*) malloc(sizeof(cufftHandle*)*nClasses);
-  zft_plan_forward_singlemom = (cufftHandle*) malloc(sizeof(cufftHandle*)*nClasses);
-
-  dz_plan_forward = (cufftHandle*) malloc(sizeof(cufftHandle*)*nClasses);
-  dz_plan_inverse = (cufftHandle*) malloc(sizeof(cufftHandle*)*nClasses);
-  dz_plan_forward_singlemom = (cufftHandle*) malloc(sizeof(cufftHandle*)*nClasses);
-  dz_plan_inverse_singlemom = (cufftHandle*) malloc(sizeof(cufftHandle*)*nClasses);
-
-  hyperz_plan_forward = (cufftHandle*) malloc(sizeof(cufftHandle*)*nClasses);
-  hyperz_plan_inverse = (cufftHandle*) malloc(sizeof(cufftHandle*)*nClasses);
-
-  abs_dz_plan_forward = (cufftHandle*) malloc(sizeof(cufftHandle*)*nClasses);
-  dz2_plan_forward = (cufftHandle*) malloc(sizeof(cufftHandle*)*nClasses);
-  dz2_plan_forward_singlemom = (cufftHandle*) malloc(sizeof(cufftHandle*)*nClasses);
-  
-  abs_dz_plan_forward_singlemom = (cufftHandle*) malloc(sizeof(cufftHandle*)*nClasses);
+  // abs_dz's batch of the moments m >= abs_dz_m_min only for a species on the base's path with the kz term (its
+  // caller, Linear_GK::rhs), the k_z operator's only for an instance that runs it (parallel_flows.h)
+  abs_dz_range = linked_abs_dz_moments(grids_->Nl, grids_->m_lo, grids_->Nm, flows);
+  // the k_z operator's ghost slabs and plan only for an instance that runs it (Linear_GK's with a species that takes
+  // it, see the header)
+  kz_ghost_slabs = dims.ghost_slabs;
+  const ChainMomentCounts moment_counts = linked_moment_counts(grids_->Nl, grids_->m_lo, grids_->Nm, grids_->m_ghost,
+                                                              grids_->Nm_glob, flows);
+  const int kz_moments = moment_counts.kz_operator;
+  fft_map = pars_->use_fft_callbacks ? chain_fft_plans(linked_callback_roles, moment_counts)
+                                     : chain_fft_plans(nullptr, 0, moment_counts);
+  fft_plans = (cufftHandle*) malloc(sizeof(cufftHandle)*nClasses*fft_map.n_plans);
 
   // these are (host) arrays of pointers to device memory
   ikxLinked = (int**) malloc(sizeof(int*)*nClasses);
   ikyLinked = (int**) malloc(sizeof(int*)*nClasses);
   kzLinked = (float**) malloc(sizeof(float*)*nClasses);
 
+  // each class array with the k_z operator's ghost slabs (none on one rank), G_linked[c] from local moment 0 on
   G_linked = (cuComplex**) malloc(sizeof(cuComplex*)*nClasses);
+  G_linked_kz = (cuComplex**) malloc(sizeof(cuComplex*)*nClasses);
   for(int c=0; c<nClasses; c++) {
-    int nLC = nLinks[c]*nChains[c];
-    size_t sLClmz = sizeof(cuComplex)*nLC*grids_->Nl*grids_->Nm*grids_->Nz;
-    checkCuda(cudaMalloc((void**) &G_linked[c], sLClmz));
-    cudaMemset(G_linked[c], 0., sLClmz);
+    G_linked_kz[c] = alloc_scratch_or_device<cuComplex>(scratch, dims.class_elems[c], true);
+    G_linked[c] = G_linked_kz[c] + chain_moment_offset(grids_->Nz, nLinks[c], nChains[c], grids_->Nl*kz_ghost_slabs);
   }
-  // device array of pointers to device memory
-  cudaMalloc((void***) &G_linked_d, sizeof(cuComplex*)*nClasses);
+  // device arrays of pointers to device memory
+  checkCuda(cudaMalloc((void***) &G_linked_d, sizeof(cuComplex*)*nClasses));
   CP_TO_GPU(G_linked_d, G_linked, sizeof(cuComplex*)*nClasses);
+  checkCuda(cudaMalloc((void***) &G_linked_kz_d, sizeof(cuComplex*)*nClasses));
+  CP_TO_GPU(G_linked_kz_d, G_linked_kz, sizeof(cuComplex*)*nClasses);
+  // abs_dz's chain view for a species on the base's path with the kz term, also on a rank without a moment
+  // m >= abs_dz_m_min (count 0: the view then starts past the local moments and nothing is written through it), as at
+  // 51baad82 (linked_abs_dz_chain_view, parallel_flows.h)
+  if (linked_abs_dz_chain_view(flows)) {
+    G_linked_abs_dz = (cuComplex**) malloc(sizeof(cuComplex*)*nClasses);
+    for(int c=0; c<nClasses; c++) {
+      G_linked_abs_dz[c] = G_linked[c] + chain_moment_offset(grids_->Nz, nLinks[c], nChains[c], abs_dz_range.first);
+    }
+    checkCuda(cudaMalloc((void***) &G_linked_abs_dz_d, sizeof(cuComplex*)*nClasses));
+    CP_TO_GPU(G_linked_abs_dz_d, G_linked_abs_dz, sizeof(cuComplex*)*nClasses);
+  }
 
   stream = (cudaStream_t*) malloc(sizeof(cudaStream_t)*nClasses);
+  checkCuda( cudaEventCreateWithFlags(&main_ready_, cudaEventDisableTiming) );
+  checkCuda( cudaEventCreateWithFlags(&class_done_, cudaEventDisableTiming) );
+
+  // blocks of a chain launch's z dimension (dG): nt3 threads each over n_moments (l, m) moments
+  const auto chain_moment_blocks = [](int n_moments, int nt3) { return 1 + (n_moments-1)/nt3; };
 
   for(int c=0; c<nClasses; c++) {
 
     // allocate and copy into device memory
     int nLC = nLinks[c]*nChains[c];
-    cudaMalloc ((void**) &ikxLinked[c],      sizeof(int)*nLC);
-    cudaMalloc ((void**) &ikyLinked[c],      sizeof(int)*nLC);
+    checkCuda(cudaMalloc((void**) &ikxLinked[c], sizeof(int)*nLC));
+    checkCuda(cudaMalloc((void**) &ikyLinked[c], sizeof(int)*nLC));
 
     CP_TO_GPU(ikxLinked[c], ikxLinked_h[c], sizeof(int)*nLC);
     CP_TO_GPU(ikyLinked[c], ikyLinked_h[c], sizeof(int)*nLC);
 
     checkCuda( cudaMalloc((void**) &kzLinked[c], sizeof(float)*grids_->Nz*nLinks[c]) );
-    checkCuda( cudaMemset(kzLinked[c], 0.,       sizeof(float)*grids_->Nz*nLinks[c]) );
+    checkCuda( cudaMemset(kzLinked[c], 0,        sizeof(float)*grids_->Nz*nLinks[c]) );
 
     // set up streams
     checkCuda( cudaStreamCreateWithFlags(&stream[c], cudaStreamDefault) );
@@ -154,82 +183,74 @@ GradParallelLinked::GradParallelLinked(Parameters* pars, Grids* grids)
 
     // kernel launch dims for linkedCopy kernel
     // max thread block is 512 threads (WARPSIZE x 512/WARPSIZE x 1)
+    // y: the chain points, in a grid-stride loop in the kernels, so the grid stops at the y limit (round-3 audit F3: a
+    // periodic run has Naky Nakx chains of one link, beyond 65535 blocks of 16 from 1048561 chains on)
     nn1 = grids_->Nz;                   nt1 = min( nn1, WARPSIZE );    nb1 = 1 + (nn1-1)/nt1;
-    nn2 = nLinks[c]*nChains[c];         nt2 = min( nn2,  512/WARPSIZE );    nb2 = 1 + (nn2-1)/nt2; 
-    nn3 = grids_->Nmoms;                nt3 = min( nn3,  1 );    nb3 = 1 + (nn3-1)/nt3;
+    nn2 = nLinks[c]*nChains[c];         nt2 = min( nn2,  512/WARPSIZE );    nb2 = grid_stride_blocks(nn2, nt2, MAX_BLOCK_DIM_YZ);
+    nn3 = grids_->Nmoms;                nt3 = min( nn3,  1 );    nb3 = chain_moment_blocks(nn3, nt3);
     dB[c] = dim3(nt1, nt2, nt3);
     dG[c] = dim3(nb1, nb2, nb3);
 
-    // kernel launch dims for linkedCopyBackAll and linkedAccumulateBackAll kernels
-    // max thread block is 512 threads (WARPSIZE x 512/WARPSIZE x 1)
-    // z block dim = min(Nz*Nl*Nm, MAX_BLOCK_DIM_YZ). kernels have grid-stride loop in z to handle case when z dim = MAX_BLOCK_DIM_YZ.
-    nn1 = grids_->Nyc;             nt1 = min(nn1, WARPSIZE);    nb1 = (nn1-1)/nt1 + 1;
-    nn2 = grids_->Nx;              nt2 = min(nn2, 512/WARPSIZE);    nb2 = (nn2-1)/nt2 + 1;
-    nn3 = grids_->Nz*grids_->Nm*grids_->Nl;   nt3 = min(nn3,  1);    nb3 = (nn3-1)/nt3 + 1;
-    dB_all = dim3(nt1, nt2, nt3);
-    dG_all = dim3(nb1, nb2, min(MAX_BLOCK_DIM_YZ, nb3));	 
-    
     //    dG[c] = dim3(1 + (grids_->Nz-1)/dB[c].x,
     //		 1 + (nLinks[c]*nChains[c]-1)/dB[c].y,
   }
 
-  for(int c=0; c<nClasses; c++) {
-    // set up transforms
-    checkCuda( cufftCreate(    &zft_plan_forward[c]) );
-    checkCuda( cufftCreate(    &zft_plan_inverse[c]) );
-    checkCuda( cufftCreate(    &zft_plan_forward_singlemom[c]) );
+  // launch shape of linkedCopyBackAll, linkedAccumulateBackAll and scatter_damp_linked: (ky, kx) on threads x and y,
+  // their grid-stride loop over (z, l, m) split over z
+  int dev;
+  cudaDeviceProp prop;
+  checkCuda( cudaGetDevice(&dev) );
+  checkCuda( cudaGetDeviceProperties(&prop, dev) );
+  const auto back_shape = [&](int n_moments, dim3& grid, dim3& block) {
+    const KxKyStrideShape shape = choose_kxky_stride_shape(
+      {prop.multiProcessorCount, prop.warpSize, prop.maxThreadsDim[2], MAX_BLOCK_DIM_YZ},
+      {grids_->Naky, grids_->Nakx, grids_->Nz*n_moments});
+    block = dim3(shape.block_x, shape.block_y, shape.block_z);
+    grid = dim3(shape.grid_x, shape.grid_y, shape.grid_z);
+  };
+  back_shape(grids_->Nmoms, dG_all, dB_all);
 
-    checkCuda( cufftCreate(    &dz_plan_forward[c]) );
-    checkCuda( cufftCreate(    &dz_plan_inverse[c]) );
-
-    checkCuda( cufftCreate(    &dz_plan_forward_singlemom[c]) );
-    checkCuda( cufftCreate(    &dz_plan_inverse_singlemom[c]) );
-
-    checkCuda( cufftCreate(&hyperz_plan_forward[c]) );
-    checkCuda( cufftCreate(&hyperz_plan_inverse[c]) );
-
-    checkCuda( cufftCreate(&abs_dz_plan_forward[c]) );
-    checkCuda( cufftCreate(    &dz2_plan_forward[c]) );
-    checkCuda( cufftCreate(    &dz2_plan_forward_singlemom[c]) );
-
-    checkCuda( cufftCreate(&abs_dz_plan_forward_singlemom[c]) );
-
-    int size = nLinks[c]*grids_->Nz;
-    size_t workSize;
-    int nClm = nChains[c]*grids_->Nl*grids_->Nm; 
-    checkCuda(cufftMakePlanMany(zft_plan_forward[c], 1, &size, NULL, 1, 0, NULL, 1, 0, CUFFT_C2C, nClm, &workSize));
-    checkCuda(cufftMakePlanMany(zft_plan_inverse[c], 1, &size, NULL, 1, 0, NULL, 1, 0, CUFFT_C2C, nClm, &workSize));
-
-    checkCuda(cufftMakePlanMany(zft_plan_forward_singlemom[c], 1, &size, NULL, 1, 0, NULL, 1, 0, CUFFT_C2C, nChains[c], &workSize));
-
-    checkCuda(cufftMakePlanMany(dz_plan_forward[c], 1, &size, NULL, 1, 0, NULL, 1, 0, CUFFT_C2C, nClm, &workSize));
-    checkCuda(cufftMakePlanMany(dz_plan_inverse[c], 1, &size, NULL, 1, 0, NULL, 1, 0, CUFFT_C2C, nClm, &workSize));
-
-    checkCuda(cufftMakePlanMany(dz_plan_forward_singlemom[c], 1, &size, NULL, 1, 0, NULL, 1, 0, CUFFT_C2C, nChains[c], &workSize));
-    checkCuda(cufftMakePlanMany(dz_plan_inverse_singlemom[c], 1, &size, NULL, 1, 0, NULL, 1, 0, CUFFT_C2C, nChains[c], &workSize));
-
-    checkCuda(cufftMakePlanMany(hyperz_plan_forward[c], 1, &size, NULL, 1, 0, NULL, 1, 0, CUFFT_C2C, nClm, &workSize));
-    checkCuda(cufftMakePlanMany(hyperz_plan_inverse[c], 1, &size, NULL, 1, 0, NULL, 1, 0, CUFFT_C2C, nClm, &workSize));
-
-    checkCuda(cufftMakePlanMany(abs_dz_plan_forward[c], 1, &size, NULL, 1, 0, NULL, 1, 0, CUFFT_C2C, nClm, &workSize));
-    checkCuda(cufftMakePlanMany(dz2_plan_forward[c], 1, &size, NULL, 1, 0, NULL, 1, 0, CUFFT_C2C, nClm, &workSize));
-    checkCuda(cufftMakePlanMany(dz2_plan_forward_singlemom[c], 1, &size, NULL, 1, 0, NULL, 1, 0, CUFFT_C2C, nChains[c], &workSize));
-
-    checkCuda(cufftMakePlanMany(abs_dz_plan_forward_singlemom[c], 1, &size, NULL, 1, 0, NULL, 1, 0, CUFFT_C2C, 
-                      nChains[c], &workSize));
-
-    // set streams to parallelize over classes
-    checkCuda( cufftSetStream(dz_plan_forward[c], stream[c]) );
-    checkCuda( cufftSetStream(dz_plan_inverse[c], stream[c]) );
-    checkCuda( cufftSetStream(dz_plan_forward_singlemom[c], stream[c]) );
-    checkCuda( cufftSetStream(dz_plan_inverse_singlemom[c], stream[c]) );
-    checkCuda( cufftSetStream(hyperz_plan_forward[c], stream[c]) );
-    checkCuda( cufftSetStream(hyperz_plan_inverse[c], stream[c]) );
-    checkCuda( cufftSetStream(abs_dz_plan_forward[c], stream[c]) );
-    checkCuda( cufftSetStream(dz_plan_forward[c], stream[c]) );
-    checkCuda( cufftSetStream(dz2_plan_forward_singlemom[c], stream[c]) );
-    checkCuda( cufftSetStream(abs_dz_plan_forward_singlemom[c], stream[c]) );
+  // abs_dz's launches over its moments; a rank without any (abs_dz_range.count = 0) launches nothing in abs_dz
+  if (abs_dz_range.count > 0) {
+    for(int c=0; c<nClasses; c++) {
+      dG_abs_dz[c] = dim3(dG[c].x, dG[c].y, chain_moment_blocks(abs_dz_range.count, dB[c].z));
+    }
+    back_shape(abs_dz_range.count, dG_abs_dz_all, dB_abs_dz_all);
   }
+
+  // the k_z operator: h_gather_linked over every chain point, z and the kz_moments of the chains; kz_combine per class.
+  // Built, and its grids checked, only for an instance that runs it (its launches run exactly then).
+  if (kz_operator_) {
+    const ChainProducerLaunch gather = chain_producer_launch(grids_->Naky*grids_->Nakx, grids_->Nz, kz_moments,
+      h_gather_linked_moments_per_thread, prop.multiProcessorCount*prop.maxThreadsPerMultiProcessor, MAX_BLOCK_DIM_YZ);
+    dB_gather = dim3(gather.block_x, gather.block_y, gather.block_z);
+    dG_gather = dim3(gather.grid_x, gather.grid_y, gather.grid_z);
+    check_launch_grid(dG_gather, "GradParallelLinked dG_gather (grad_parallel_linked.cu): h_gather_linked", pars_->iproc,
+                      pars_->mpcom);
+    dB_combine = dim3(kz_combine_positions, kz_combine_rows, 1);
+    dG_combine = (dim3*) malloc(sizeof(dim3)*nClasses);
+    for(int c=0; c<nClasses; c++) {
+      const unsigned int positions = grids_->Nz*nLinks[c]*nChains[c];
+      dG_combine[c] = dim3(1 + (positions-1)/kz_combine_positions, grids_->Nl, 1);
+      check_launch_grid(dG_combine[c], "GradParallelLinked dG_combine (grad_parallel_linked.cu): kz_combine", pars_->iproc,
+                        pars_->mpcom);
+    }
+  }
+
+  // all plans of a class run on its stream, so that the classes proceed in parallel
+  for(int c=0; c<nClasses; c++) {
+    int size = nLinks[c]*grids_->Nz;
+    for(int p=0; p<fft_map.n_plans; p++) {
+      cufftHandle& fft_plan = fft_plans[c*fft_map.n_plans + p];
+      size_t workSize;
+      checkCuda( cufftCreate(&fft_plan) );
+      checkCuda( cufftMakePlanMany(fft_plan, 1, &size, NULL, 1, 0, NULL, 1, 0, CUFFT_C2C,
+                                   nChains[c]*fft_map.moments[p], &workSize) );
+      checkCuda( cufftSetStream(fft_plan, stream[c]) );
+    }
+  }
+
+  make_ikz_chains(nClasses, nLinks, nChains, grids_->Nz, kzLinked, &ikz_chains_h, &ikz_chains);
 
   if(pars_->use_fft_callbacks) {
     set_callbacks();
@@ -243,22 +264,31 @@ GradParallelLinked::GradParallelLinked(Parameters* pars, Grids* grids)
   checkCuda( cudaMalloc ((void**) &c_map, sizeof(int)*naky*nakx) );
   checkCuda( cudaMalloc ((void**) &nLinks_map, sizeof(int)*naky*nakx) );
   checkCuda( cudaMalloc ((void**) &nChains_map, sizeof(int)*naky*nakx) );
-  CP_TO_GPU(p_map, linksL, sizeof(int)*naky*nakx);
+  CP_TO_GPU(p_map, dims.linksL.data(), sizeof(int)*naky*nakx);
   CP_TO_GPU(n_map, n_map_h, sizeof(int)*naky*nakx);
   CP_TO_GPU(c_map, c_map_h, sizeof(int)*naky*nakx);
   CP_TO_GPU(nLinks_map, nLinks_map_h, sizeof(int)*naky*nakx);
   CP_TO_GPU(nChains_map, nChains_map_h, sizeof(int)*naky*nakx);
+
+  // the chains seen from the grid layout, and the end-damping profile of each chain point (damp_ends_nu_linked_launch:
+  // (ky, kx) on threads x and y as back_shape puts them, z on the grid's z in chunks), only for an instance whose
+  // species take the dissipation tail (flows.tail: Linear_GK's with a species not on the k_z operator)
+  if (flows.tail) {
+    chain_grid_ = new ChainGrid(grids_->Nakx, grids_->Naky, grids_->Nz, grids_->Nmoms,
+                                linked_chains::chain_grid_words(nClasses, nLinks, nChains, ikyLinked_h, ikxLinked_h,
+                                                                grids_->Nx, grids_->Nakx, grids_->Naky, grids_->Nz),
+                                G_linked, linked_chains::chain_grid_strides(nClasses, nLinks, nChains, grids_->Nz));
+    dim3 grid, block;
+    back_shape(1, grid, block);
+    damp_ends_nu_linked_launch(chain_grid_->points(), p_map, nLinks_map, pars_->damp_ends_widthfrac, grid, block,
+                               grids_->Nz, pars_->iproc, pars_->mpcom);
+  }
   
   if(pars_->debug && pars_->iproc == 0)  this->linkPrint();
-  free(n_k);
   free(nLinks_map_h);
   free(nChains_map_h);
   free(n_map_h);
   free(c_map_h);
-  free(idxLeft);
-  free(idxRight);
-  free(linksR);
-  free(linksL);
 }
 
 GradParallelLinked::~GradParallelLinked()
@@ -267,49 +297,26 @@ GradParallelLinked::~GradParallelLinked()
   if (nChains) free(nChains);
   if (dB)      free(dB);
   if (dG)      free(dG);
+  if (dG_abs_dz) free(dG_abs_dz);
+  if (dG_combine) free(dG_combine);
   if (dB_back)      free(dB_back);
   if (dG_back)      free(dG_back);
 
   for(int c=0; c<nClasses; c++) {
-
-    cufftDestroy(    zft_plan_forward[c]          );
-    cufftDestroy(    zft_plan_inverse[c]          );
-    cufftDestroy(    zft_plan_forward_singlemom[c]);
-
-    cufftDestroy(    dz_plan_forward[c]           );
-    cufftDestroy(    dz_plan_inverse[c]           );
-    cufftDestroy(    dz_plan_forward_singlemom[c] );
-    cufftDestroy(    dz_plan_inverse_singlemom[c] );
-
-    cufftDestroy(hyperz_plan_forward[c]           );
-    cufftDestroy(hyperz_plan_inverse[c]           );
-
-    cufftDestroy(abs_dz_plan_forward[c]);
-    cufftDestroy(   dz2_plan_forward[c]           );
-    cufftDestroy(   dz2_plan_forward_singlemom[c] );
-    cufftDestroy(abs_dz_plan_forward_singlemom[c]);
-
     if (ikxLinked_h[c])       free(ikxLinked_h[c]);
     if (ikyLinked_h[c])       free(ikyLinked_h[c]);
     if (ikxLinked[c])         cudaFree(ikxLinked[c]);
     if (ikyLinked[c])         cudaFree(ikyLinked[c]);
     if (kzLinked[c])          cudaFree(kzLinked[c]);
-    if (G_linked[c])          cudaFree(G_linked[c]);
+    free_if_unowned(G_linked_kz[c], scratch_owned_);
   }
-  if (zft_plan_forward)              free(    zft_plan_forward);
-  if (zft_plan_inverse)              free(    zft_plan_inverse);
-  if (zft_plan_forward_singlemom)    free(    zft_plan_forward_singlemom);
-
-  if (dz_plan_forward)               free(    dz_plan_forward);
-  if (dz_plan_inverse)               free(    dz_plan_inverse);
-  if (dz_plan_forward_singlemom)     free(    dz_plan_forward_singlemom);
-  if (dz_plan_inverse_singlemom)     free(    dz_plan_inverse_singlemom);
-  if (hyperz_plan_forward)           free(hyperz_plan_forward);
-  if (hyperz_plan_inverse)           free(hyperz_plan_inverse);
-  if (abs_dz_plan_forward) free(abs_dz_plan_forward);
-  if (dz2_plan_forward)              free(   dz2_plan_forward);
-  if (dz2_plan_forward_singlemom)    free(   dz2_plan_forward_singlemom);
-  if (abs_dz_plan_forward_singlemom) free(abs_dz_plan_forward_singlemom);
+  if (fft_plans) {
+    for(int p=0; p<nClasses*fft_map.n_plans; p++) cufftDestroy(fft_plans[p]);
+    free(fft_plans);
+  }
+  // the class streams, after the plans bound to them (FS-31)
+  for(int c=0; c<nClasses; c++) cudaStreamDestroy(stream[c]);
+  free(stream);
 
   if (ikxLinked_h)         free(ikxLinked_h);
   if (ikyLinked_h)         free(ikyLinked_h);
@@ -317,12 +324,97 @@ GradParallelLinked::~GradParallelLinked()
   if (ikxLinked)           free(ikxLinked);
   if (ikyLinked)           free(ikyLinked);
   if (G_linked)            free(G_linked);
+  if (G_linked_kz)         free(G_linked_kz);
+  if (G_linked_d)          cudaFree(G_linked_d);
+  if (G_linked_kz_d)       cudaFree(G_linked_kz_d);
+  if (G_linked_abs_dz)     free(G_linked_abs_dz);
+  if (G_linked_abs_dz_d)   cudaFree(G_linked_abs_dz_d);
   if (kzLinked)            free(kzLinked);
   if (p_map)  cudaFree(p_map);
   if (n_map)  cudaFree(n_map);
   if (c_map)  cudaFree(c_map);
   if (nLinks_map)  cudaFree(nLinks_map);
   if (nChains_map)  cudaFree(nChains_map);
+  if (hyperz_cb_data) cudaFree(hyperz_cb_data);
+  if (ikz_chains_h) free(ikz_chains_h);
+  if (ikz_chains)   cudaFree(ikz_chains);
+  if (chain_grid_)  delete chain_grid_;
+  cudaEventDestroy(main_ready_);
+  cudaEventDestroy(class_done_);
+}
+
+void damp_ends_nu_linked_launch(ChainGridPoint* points, const int* p_map, const int* nLinks_map, float widthfrac,
+                                dim3 grid_xy, dim3 block_xy, int nz, int iproc, MPI_Comm comm)
+{
+  for (int z0 = 0; z0 < nz; z0 += MAX_BLOCK_DIM_YZ) {
+    const dim3 grid(grid_xy.x, grid_xy.y, std::min(nz - z0, MAX_BLOCK_DIM_YZ)), block(block_xy.x, block_xy.y, 1);
+    check_launch_grid(grid, "damp_ends_nu_linked_launch grid (grad_parallel_linked.cu): damp_ends_nu_linked", iproc,
+                      comm);
+    damp_ends_nu_linked <<< grid, block >>> (points, p_map, nLinks_map, widthfrac, z0);
+  }
+}
+
+ChainGrid::ChainGrid(int nakx, int naky, int nz, int n_moments, const std::vector<ChainGridWord>& words,
+                     cuComplex* const* chains, const std::vector<std::size_t>& stride)
+ : n_moments_(n_moments)
+{
+  std::vector<ChainGridPoint> points(words.size(), ChainGridPoint{nullptr, 0, 0.f});
+  for (std::size_t i = 0; i < words.size(); i++) {
+    const int c = words[i].c;
+    if (c >= 0) points[i] = ChainGridPoint{chains[c] + words[i].word, static_cast<unsigned int>(stride[c]), 0.f};
+  }
+  checkCuda( cudaMalloc((void**) &points_, sizeof(ChainGridPoint)*points.size()) );
+  CP_TO_GPU(points_, points.data(), sizeof(ChainGridPoint)*points.size());
+
+  int dev;
+  cudaDeviceProp prop;
+  checkCuda( cudaGetDevice(&dev) );
+  checkCuda( cudaGetDeviceProperties(&prop, dev) );
+  const int n_outer = nz*n_moments;
+  const KxKyStrideShape shape = cut_kxky_stride_grid_z(choose_kxky_stride_shape(
+    {prop.multiProcessorCount, prop.warpSize, prop.maxThreadsDim[2], MAX_BLOCK_DIM_YZ}, {naky, nakx, n_outer}),
+    n_outer, chain_grid_tail_elements_per_thread);
+  block_ = dim3(shape.block_x, shape.block_y, shape.block_z);
+  grid_ = dim3(shape.grid_x, shape.grid_y, shape.grid_z);
+}
+
+ChainGrid::~ChainGrid()
+{
+  cudaFree(points_);
+}
+
+void ChainGrid::tail_around(const ChainGridTail& t, const std::function<void()>& between, const cuComplex* g,
+                            const cuComplex* phi, const cuComplex* apar, const cuComplex* bpar, const float* kperp2,
+                            const specie& sp, cuComplex* rhs) const
+{
+  ChainGridTail before = t, after = {};
+  before.damp = false;
+  after.chains_first = n_moments_;
+  after.damp = t.damp;
+  after.amp = t.amp;
+  tail(before, g, phi, apar, bpar, kperp2, sp, rhs);
+  between();
+  tail(after, g, phi, apar, bpar, kperp2, sp, rhs);
+}
+
+void ChainGrid::tail(const ChainGridTail& t, const cuComplex* g, const cuComplex* phi, const cuComplex* apar,
+                     const cuComplex* bpar, const float* kperp2, const specie& sp, cuComplex* rhs,
+                     cudaStream_t stream, const float* amp) const
+{
+  if (t.chains_first >= n_moments_ && !t.hyper && !t.damp) return; // no term: no element would be read or written
+  if (amp) chain_grid_tail <<< grid_, block_, 0, stream >>> (points_, ChainGridTailAt{t, amp}, g, phi, apar, bpar, kperp2,
+                                                             sp, n_moments_, rhs);
+  else     chain_grid_tail <<< grid_, block_, 0, stream >>> (points_, t, g, phi, apar, bpar, kperp2, sp, n_moments_, rhs);
+}
+
+void make_ikz_chains(int nClasses, const int* nLinks, const int* nChains, int points_per_link, float* const* kzLinked,
+                     IkzChains** host, IkzChains** device)
+{
+  *host = (IkzChains*) malloc(sizeof(IkzChains)*nClasses);
+  for(int c=0; c<nClasses; c++)
+    (*host)[c] = {kzLinked[c], static_cast<unsigned int>(nLinks[c]*points_per_link), static_cast<unsigned int>(nChains[c])};
+  checkCuda(cudaMalloc((void**) device, sizeof(IkzChains)*nClasses));
+  CP_TO_GPU(*device, *host, sizeof(IkzChains)*nClasses);
 }
 
 void GradParallelLinked::dealias(MomentsG* G)
@@ -349,7 +441,7 @@ void GradParallelLinked::zft(MomentsG* G)
   for(int c=0; c<nClasses; c++) {
     linkedCopy GCHAINS (G->G(), G_linked[c], nLinks[c], nChains[c], ikxLinked[c], ikyLinked[c], grids_->Nmoms, 1./(grids_->Nz*nLinks[c]));
 
-    checkCuda(cufftExecC2C (zft_plan_forward[c], G_linked[c], G_linked[c], CUFFT_FORWARD)); // normalization included in linkedCopy
+    checkCuda(cufftExecC2C (plan(ChainFFT::zft_forward, c), G_linked[c], G_linked[c], CUFFT_FORWARD)); // normalization included in linkedCopy
   }
   linkedCopyBackAll <<< dG_all, dB_all >>> (G_linked_d, G->G(), p_map, n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms);
 }
@@ -359,7 +451,7 @@ void GradParallelLinked::zft_inverse(MomentsG* G)
   for(int c=0; c<nClasses; c++) {
     linkedCopy GCHAINS (G->G(), G_linked[c], nLinks[c], nChains[c], ikxLinked[c], ikyLinked[c], grids_->Nmoms);
 
-    checkCuda(cufftExecC2C (zft_plan_inverse[c], G_linked[c], G_linked[c], CUFFT_INVERSE));
+    checkCuda(cufftExecC2C (plan(ChainFFT::zft_inverse, c), G_linked[c], G_linked[c], CUFFT_INVERSE));
   }
   linkedCopyBackAll <<< dG_all, dB_all >>> (G_linked_d, G->G(), p_map, n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms);
 }
@@ -372,14 +464,19 @@ void GradParallelLinked::zft(cuComplex* m, cuComplex* res)
   for(int c=0; c<nClasses; c++) {  // these only use the G(0,0) part of G_linked
     linkedCopy GCHAINS (m, G_linked[c], nLinks[c], nChains[c], ikxLinked[c], ikyLinked[c], nMoms, 1./(grids_->Nz*nLinks[c]));
 
-    checkCuda(cufftExecC2C(zft_plan_forward_singlemom[c], G_linked[c], G_linked[c], CUFFT_FORWARD)); // normalization included in linkedCopy
+    checkCuda(cufftExecC2C(plan(ChainFFT::zft_forward_singlemom, c), G_linked[c], G_linked[c], CUFFT_FORWARD)); // normalization included in linkedCopy
   }
   linkedCopyBackAll <<< dG_all, dB_all >>> (G_linked_d, res, p_map, n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms);
 }
 
-void GradParallelLinked::applyBCs(MomentsG* G, MomentsG* GRhs, Fields* f, float* kperp2, double dt)
+// d/dz of class c's chains in place, over every (l, m) moment (G_linked[c]), on the class's stream
+void GradParallelLinked::dz_chain_transform(int c)
 {
-  dampEnds_linked <<<dG_all, dB_all>>> (G->G(), f->phi, f->apar, f->bpar, kperp2, *(G->species), p_map, nLinks_map, grids_->Nmoms, GRhs->G(), pars_->damp_ends_widthfrac, (float) pars_->damp_ends_amp/dt);
+  checkCuda( cufftExecC2C (plan(ChainFFT::dz_forward, c), G_linked[c], G_linked[c], CUFFT_FORWARD) );
+  if(!pars_->use_fft_callbacks) {
+    ikzLinked_kernel GCHAINS (G_linked[c], kzLinked[c], nLinks[c], nChains[c], grids_->Nmoms, 1./(grids_->Nz*nLinks[c]));
+  }
+  checkCuda( cufftExecC2C (plan(ChainFFT::dz_inverse, c), G_linked[c], G_linked[c], CUFFT_INVERSE) );
 }
 
 void GradParallelLinked::dz(MomentsG* G, MomentsG* res, bool accumulate) 
@@ -387,19 +484,8 @@ void GradParallelLinked::dz(MomentsG* G, MomentsG* res, bool accumulate)
   for(int c=0; c<nClasses; c++) {
     // each "class" has a different number of links in the chains, and a different number of chains.
     linkedCopy GCHAINS (G->G(), G_linked[c], nLinks[c], nChains[c], ikxLinked[c], ikyLinked[c], grids_->Nmoms);
-
-    checkCuda( cufftExecC2C (dz_plan_forward[c], G_linked[c], G_linked[c], CUFFT_FORWARD) );
-    if(!pars_->use_fft_callbacks) {
-      ikzLinked_kernel GCHAINS (G_linked[c], kzLinked[c], nLinks[c], nChains[c], grids_->Nmoms, 1./(grids_->Nz*nLinks[c]));
-    }
-    checkCuda( cufftExecC2C (dz_plan_inverse[c], G_linked[c], G_linked[c], CUFFT_INVERSE) );
   }
-
-  if(accumulate) {
-    linkedAccumulateBackAll <<< dG_all, dB_all >>> (G_linked_d, res->G(), p_map, n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms, 1.0);
-  } else {
-    linkedCopyBackAll <<< dG_all, dB_all >>> (G_linked_d, res->G(), p_map, n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms);
-  }
+  dz_from_chains(res, accumulate);
 }
 
 void GradParallelLinked::dz2(MomentsG* G) 
@@ -408,11 +494,11 @@ void GradParallelLinked::dz2(MomentsG* G)
     // each "class" has a different number of links in the chains, and a different number of chains.
     linkedCopy GCHAINS (G->G(), G_linked[c], nLinks[c], nChains[c], ikxLinked[c], ikyLinked[c], grids_->Nmoms);
 
-    checkCuda( cufftExecC2C (dz2_plan_forward[c], G_linked[c], G_linked[c], CUFFT_FORWARD) );
+    checkCuda( cufftExecC2C (plan(ChainFFT::dz2_forward, c), G_linked[c], G_linked[c], CUFFT_FORWARD) );
     if(!pars_->use_fft_callbacks) {
       mkz2Linked_kernel GCHAINS (G_linked[c], kzLinked[c], nLinks[c], nChains[c], grids_->Nmoms, 1./(grids_->Nz*nLinks[c]));
     }
-    checkCuda( cufftExecC2C (dz_plan_inverse[c], G_linked[c], G_linked[c], CUFFT_INVERSE) );
+    checkCuda( cufftExecC2C (plan(ChainFFT::dz_inverse, c), G_linked[c], G_linked[c], CUFFT_INVERSE) );
   }
   linkedCopyBackAll <<< dG_all, dB_all >>> (G_linked_d, G->G(), p_map, n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms);
 }
@@ -426,11 +512,11 @@ void GradParallelLinked::dz(cuComplex* m, cuComplex* res, bool accumulate)
     // these only use the G(0,0) part of G_linked
     linkedCopy GCHAINS (m, G_linked[c], nLinks[c], nChains[c], ikxLinked[c], ikyLinked[c], nMoms);
 
-    checkCuda( cufftExecC2C(dz_plan_forward_singlemom[c], G_linked[c], G_linked[c], CUFFT_FORWARD) );
+    checkCuda( cufftExecC2C(plan(ChainFFT::dz_forward_singlemom, c), G_linked[c], G_linked[c], CUFFT_FORWARD) );
     if(!pars_->use_fft_callbacks) {
       ikzLinked_kernel GCHAINS (G_linked[c], kzLinked[c], nLinks[c], nChains[c], nMoms, 1./(grids_->Nz*nLinks[c]));
     }
-    checkCuda( cufftExecC2C(dz_plan_inverse_singlemom[c], G_linked[c], G_linked[c], CUFFT_INVERSE) );
+    checkCuda( cufftExecC2C(plan(ChainFFT::dz_inverse_singlemom, c), G_linked[c], G_linked[c], CUFFT_INVERSE) );
   }
   if(accumulate) {
     linkedAccumulateBackAll <<< dG_all, dB_all >>> (G_linked_d, res, p_map, n_map, c_map, nLinks_map, nChains_map, nMoms, 1.0);
@@ -445,11 +531,11 @@ void GradParallelLinked::hyperz(MomentsG* G, MomentsG* res, float nu, bool accum
     // each "class" has a different number of links in the chains, and a different number of chains.
     linkedCopy GCHAINS (G->G(), G_linked[c], nLinks[c], nChains[c], ikxLinked[c], ikyLinked[c], grids_->Nmoms);
 
-    checkCuda( cufftExecC2C (hyperz_plan_forward[c], G_linked[c], G_linked[c], CUFFT_FORWARD) );
+    checkCuda( cufftExecC2C (plan(ChainFFT::hyperz_forward, c), G_linked[c], G_linked[c], CUFFT_FORWARD) );
     if(!pars_->use_fft_callbacks) {
       hyperkzLinked_kernel GCHAINS (G_linked[c], kzLinked[c], nLinks[c], nChains[c], grids_->Nmoms, 1./(grids_->Nz*nLinks[c]), pars_->p_hyper_z);
     }
-    checkCuda( cufftExecC2C (hyperz_plan_inverse[c], G_linked[c], G_linked[c], CUFFT_INVERSE) );
+    checkCuda( cufftExecC2C (plan(ChainFFT::hyperz_inverse, c), G_linked[c], G_linked[c], CUFFT_INVERSE) );
   }
   if(accumulate) {
     linkedAccumulateBackAll <<< dG_all, dB_all >>> (G_linked_d, res->G(), p_map, n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms, nu);
@@ -458,23 +544,127 @@ void GradParallelLinked::hyperz(MomentsG* G, MomentsG* res, float nu, bool accum
   }
 }
 
-void GradParallelLinked::abs_dz(MomentsG* G, MomentsG* res, bool accumulate) 
+// res += |d/dz| G over the Hermite moments m >= abs_dz_m_min only (chain_fft_plans.h). Precondition (grad_parallel.h):
+// G is zero below abs_dz_m_min; those moments of G are not read and those of res are not written. The lower moments
+// are the leading slabs of G, res and the chains (idlm = l + Nl m), so the gather and abs_dz_from_chains run on the
+// trailing abs_dz_range slabs. Each chain line is transformed on its own, so the lines kept see the same arithmetic as
+// in the transform over all moments when cuFFT runs the smaller batch with the same kernels (as on the gated decks); a
+// batch for which it picks another kernel differs from it by round-off.
+void GradParallelLinked::abs_dz(MomentsG* G, MomentsG* res) 
 {
+  if (abs_dz_range.count == 0) return; // dG_abs_dz is not set: no gather
   for(int c=0; c<nClasses; c++) {
     // each "class" has a different number of links in the chains, and a different number of chains.
-    linkedCopy GCHAINS (G->G(), G_linked[c], nLinks[c], nChains[c], ikxLinked[c], ikyLinked[c], grids_->Nmoms);
+    linkedCopy <<< dG_abs_dz[c], dB[c], 0, stream[c] >>> (G->G(abs_dz_range.first), G_linked_abs_dz[c], nLinks[c], nChains[c], ikxLinked[c], ikyLinked[c], abs_dz_range.count);
+  }
+  abs_dz_from_chains(res);
+}
 
-    checkCuda( cufftExecC2C (abs_dz_plan_forward[c], G_linked[c], G_linked[c], CUFFT_FORWARD) );
-    if(!pars_->use_fft_callbacks) {
-      abskzLinked_kernel GCHAINS (G_linked[c], kzLinked[c], nLinks[c], nChains[c], grids_->Nmoms, 1./(grids_->Nz*nLinks[c]));
-    }
-    checkCuda( cufftExecC2C (dz_plan_inverse[c], G_linked[c], G_linked[c], CUFFT_INVERSE) );
+// |d/dz| of class c's chains in place, over the abs_dz_range moments (G_linked_abs_dz[c]), on the class's stream
+void GradParallelLinked::abs_dz_chain_transform(int c)
+{
+  cuComplex* G_lc = G_linked_abs_dz[c];
+  checkCuda( cufftExecC2C (plan(ChainFFT::abs_dz_forward, c), G_lc, G_lc, CUFFT_FORWARD) );
+  if(!pars_->use_fft_callbacks) {
+    abskzLinked_kernel <<< dG_abs_dz[c], dB[c], 0, stream[c] >>> (G_lc, kzLinked[c], nLinks[c], nChains[c], abs_dz_range.count, 1./(grids_->Nz*nLinks[c]));
   }
+  checkCuda( cufftExecC2C (plan(ChainFFT::abs_dz_inverse, c), G_lc, G_lc, CUFFT_INVERSE) );
+}
+
+LinkedChainsOut GradParallelLinked::dz_chains() const
+{
+  return {G_linked_d, p_map, n_map, c_map, nLinks_map, nChains_map, 0, grids_->Nmoms};
+}
+
+LinkedChainsOut GradParallelLinked::abs_dz_chains() const
+{
+  return {G_linked_abs_dz_d, p_map, n_map, c_map, nLinks_map, nChains_map, abs_dz_range.first, abs_dz_range.count};
+}
+
+void GradParallelLinked::fork_classes(cudaStream_t main_stream)
+{
+  if (main_stream == 0) return;
+  checkCuda( cudaEventRecord(main_ready_, main_stream) );
+  for(int c=0; c<nClasses; c++) checkCuda( cudaStreamWaitEvent(stream[c], main_ready_, 0) );
+}
+
+void GradParallelLinked::join_classes(cudaStream_t main_stream)
+{
+  if (main_stream == 0) return;
+  for(int c=0; c<nClasses; c++) {
+    checkCuda( cudaEventRecord(class_done_, stream[c]) );
+    checkCuda( cudaStreamWaitEvent(main_stream, class_done_, 0) );
+  }
+}
+
+// The producer of the chains ran on main_stream (stream contract, grad_parallel.h)
+void GradParallelLinked::dz_from_chains(MomentsG* res, bool accumulate, cudaStream_t main_stream)
+{
+  fork_classes(main_stream);
+  for(int c=0; c<nClasses; c++) dz_chain_transform(c);
+  join_classes(main_stream);
   if(accumulate) {
-    linkedAccumulateBackAll <<< dG_all, dB_all >>> (G_linked_d, res->G(), p_map, n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms, 1.0);
+    linkedAccumulateBackAll <<< dG_all, dB_all, 0, main_stream >>> (G_linked_d, res->G(), p_map, n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms, 1.0);
   } else {
-    linkedCopyBackAll <<< dG_all, dB_all >>> (G_linked_d, res->G(), p_map, n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms);
+    linkedCopyBackAll <<< dG_all, dB_all, 0, main_stream >>> (G_linked_d, res->G(), p_map, n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms);
   }
+}
+
+LinkedChainsOut GradParallelLinked::kz_chains() const
+{
+  return {G_linked_kz_d, p_map, n_map, c_map, nLinks_map, nChains_map, -grids_->Nl*kz_ghost_slabs,
+          grids_->Nl*(grids_->Nm + 2*kz_ghost_slabs)};
+}
+
+// The k_z operator (grad_parallel.h). h_gather_linked and the scatter run on main_stream, the class transforms on the
+// class streams, ordered as for dz_from_chains' producers.
+void GradParallelLinked::parallel_terms(const cuComplex* g, const cuComplex* phi, const cuComplex* apar,
+                                        const cuComplex* bpar, const float* kperp2, const specie& sp,
+                                        const KzParallelTerms& t, cuComplex* rhs, cudaStream_t main_stream,
+                                        const float* damp_amp)
+{
+  h_gather_linked <<< dG_gather, dB_gather, 0, main_stream >>> (g, phi, apar, bpar, kperp2, sp, kz_chains());
+  fork_classes(main_stream);
+  for(int c=0; c<nClasses; c++) {
+    checkCuda( cufftExecC2C (plan(ChainFFT::kz_operator_forward, c), G_linked_kz[c], G_linked_kz[c], CUFFT_FORWARD) );
+    kz_combine <<< dG_combine[c], dB_combine, 0, stream[c] >>> (G_linked[c], ikz_chains_h[c], kz_ghost_slabs, t,
+                                                                1./(grids_->Nz*nLinks[c]));
+    checkCuda( cufftExecC2C (plan(ChainFFT::dz_inverse, c), G_linked[c], G_linked[c], CUFFT_INVERSE) );
+  }
+  join_classes(main_stream);
+  if (t.damp && damp_amp) {
+    scatter_damp_linked <<< dG_all, dB_all, 0, main_stream >>> (G_linked_d, rhs, g, phi, apar, bpar, kperp2, sp, p_map,
+                                                                n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms,
+                                                                t.accumulate, t.damp_widthfrac, damp_amp);
+  } else if (t.damp) {
+    scatter_damp_linked <<< dG_all, dB_all, 0, main_stream >>> (G_linked_d, rhs, g, phi, apar, bpar, kperp2, sp, p_map,
+                                                                n_map, c_map, nLinks_map, nChains_map, grids_->Nmoms,
+                                                                t.accumulate, t.damp_widthfrac, t.damp_amp);
+  } else if (t.accumulate) {
+    linkedAccumulateBackAll <<< dG_all, dB_all, 0, main_stream >>> (G_linked_d, rhs, p_map, n_map, c_map, nLinks_map,
+                                                                    nChains_map, grids_->Nmoms, 1.0);
+  } else {
+    linkedCopyBackAll <<< dG_all, dB_all, 0, main_stream >>> (G_linked_d, rhs, p_map, n_map, c_map, nLinks_map,
+                                                              nChains_map, grids_->Nmoms);
+  }
+}
+
+// The producer of the chains ran on main_stream, where the dissipation tail that scatters them follows (stream
+// contract, grad_parallel.h)
+void GradParallelLinked::abs_dz_transform(cudaStream_t main_stream)
+{
+  if (abs_dz_range.count == 0) return;
+  fork_classes(main_stream);
+  for(int c=0; c<nClasses; c++) abs_dz_chain_transform(c);
+  join_classes(main_stream);
+}
+
+// The producer of the chains must run on a stream that synchronises with the class streams (grad_parallel.h)
+void GradParallelLinked::abs_dz_from_chains(MomentsG* res)
+{
+  if (abs_dz_range.count == 0) return;
+  abs_dz_transform();
+  linkedAccumulateBackAll <<< dG_abs_dz_all, dB_abs_dz_all >>> (G_linked_abs_dz_d, res->G(abs_dz_range.first), p_map, n_map, c_map, nLinks_map, nChains_map, abs_dz_range.count, 1.0);
 }
 
 // for a single moment m 
@@ -486,11 +676,11 @@ void GradParallelLinked::dz2(cuComplex* m, cuComplex* res)
     // these only use the G(0,0) part of G_linked
     linkedCopy GCHAINS (m, G_linked[c], nLinks[c], nChains[c], ikxLinked[c], ikyLinked[c], nMoms);
 
-    checkCuda( cufftExecC2C(dz2_plan_forward_singlemom[c], G_linked[c], G_linked[c], CUFFT_FORWARD) );
+    checkCuda( cufftExecC2C(plan(ChainFFT::dz2_forward_singlemom, c), G_linked[c], G_linked[c], CUFFT_FORWARD) );
     if(!pars_->use_fft_callbacks) {
       mkz2Linked_kernel GCHAINS (G_linked[c], kzLinked[c], nLinks[c], nChains[c], nMoms, 1./(grids_->Nz*nLinks[c]));
     }
-    checkCuda( cufftExecC2C(dz_plan_inverse_singlemom[c], G_linked[c], G_linked[c], CUFFT_INVERSE) );
+    checkCuda( cufftExecC2C(plan(ChainFFT::dz_inverse_singlemom, c), G_linked[c], G_linked[c], CUFFT_INVERSE) );
   }
   linkedCopyBackAll <<< dG_all, dB_all >>> (G_linked_d, res, p_map, n_map, c_map, nLinks_map, nChains_map, nMoms);
 }
@@ -504,225 +694,14 @@ void GradParallelLinked::abs_dz(cuComplex* m, cuComplex* res, bool accumulate)
     // these only use the G(0,0) part of G_linked
     linkedCopy GCHAINS (m, G_linked[c], nLinks[c], nChains[c], ikxLinked[c], ikyLinked[c], nMoms);
 
-    checkCuda( cufftExecC2C(abs_dz_plan_forward_singlemom[c], G_linked[c], G_linked[c], CUFFT_FORWARD) );
+    checkCuda( cufftExecC2C(plan(ChainFFT::abs_dz_forward_singlemom, c), G_linked[c], G_linked[c], CUFFT_FORWARD) );
     if(!pars_->use_fft_callbacks) {
       abskzLinked_kernel GCHAINS (G_linked[c], kzLinked[c], nLinks[c], nChains[c], nMoms, 1./(grids_->Nz*nLinks[c]));
     }
-    checkCuda( cufftExecC2C(    dz_plan_inverse_singlemom[c], G_linked[c], G_linked[c], CUFFT_INVERSE) );
+    checkCuda( cufftExecC2C(    plan(ChainFFT::dz_inverse_singlemom, c), G_linked[c], G_linked[c], CUFFT_INVERSE) );
   }
   linkedCopyBackAll <<< dG_all, dB_all >>> (G_linked_d, res, p_map, n_map, c_map, nLinks_map, nChains_map, nMoms);
 }
-
-int compare (const void * a, const void * b)
-{
-  return ( *(int*)a - *(int*)b );
-}
-
-int GradParallelLinked::get_nClasses(int *idxRight, int *idxLeft, int *linksR, int *linksL,
-				     int *n_k, int naky, int nakx, int jshift0)
-{  
-  int idx0, idxL, idxR;
-
-  
-  for(int idx=0; idx<nakx; idx++) {
-    for(int idy=0; idy<naky; idy++) {
-      
-      //map indices to kx indices
-      if(idx < (nakx+1)/2 ) {
-        idx0 = idx;     
-      } else {
-        idx0 = idx - nakx;
-      }       
-              
-      if(idy == 0) {                 
-        idxL = idx0;
-	idxR = idx0;
-      } else {
-        // signs here are correct according to Mike Beer's thesis
-        idxL = idx0 + idy*jshift0;
-	idxR = idx0 - idy*jshift0;
-      }
-      
-      //remap to usual indices
-      if(idxL >= 0 && idxL < (nakx+1)/2) {
-        idxLeft[idy + naky*idx] = idxL;
-      } else if( idxL+nakx >= (nakx+1)/2 && idxL+nakx < nakx ) {
-        idxLeft[idy + naky*idx] = idxL + nakx;                   //nshift
-      } else {
-        idxLeft[idy + naky*idx] = -1;
-      }
-      
-      if(idxR >= 0 && idxR < (nakx+1)/2) {
-        idxRight[idy + naky*idx] = idxR;
-      } else if( idxR+nakx >= (nakx+1)/2 && idxR+nakx <nakx ) {
-        idxRight[idy + naky*idx] = idxR + nakx;
-      } else {
-        idxRight[idy + naky*idx] = -1;
-      }
-    }
-  }
-
-  
-  for(int idx=0; idx<nakx; idx++) {
-    for(int idy=0; idy<naky; idy++) {
-      
-      
-      //count the links for each region
-      //linksL = number of links to the left of current position
-      
-      linksL[idy + naky*idx] = 0;     
-      
-      int idx_star = idx;
-      
-      while(idx_star != idxLeft[idy + naky*idx_star] && idxLeft[idy + naky*(idx_star)] >= 0) {
-        //increment left links counter, and move to next link to left
-	//until idx of link to left is negative or same as current idx
-	linksL[idy + naky*idx]++;
-	idx_star = idxLeft[idy + naky*(idx_star)];
-      }	  
-     
-      //linksR = number of links to the right
-      linksR[idy + naky*idx] = 0;     
-      idx_star = idx;
-      while(idx_star != idxRight[idy + naky*idx_star] && idxRight[idy + naky*idx_star] >= 0) {
-        linksR[idy + naky*idx]++;
-        idx_star = idxRight[idy + naky*idx_star];
-      }	       
-    }
-  }
-
-  
-  //now we set up class array
-  //nClasses = # of classes  
-  
-  //first count number of links for each (kx,ky)
-  int k = 0;
-  
-  for(int idx=0; idx<nakx; idx++) {
-    for(int idy=0; idy<naky; idy++) {
-      n_k[k] = 1 + linksL[idy + naky*idx] + linksR[idy + naky*idx];
-      k++;
-    }
-  }
-
-  
-  //count how many unique values of n_k there are, which is the number of classes
-  
-  //sort...
-  qsort(n_k, naky*nakx, sizeof(int), compare);   
-  
-  //then count
-  int nClasses = 1;
-  for(int k=0; k<naky*nakx-1; k++) {
-    if(n_k[k] != n_k[k+1])
-      nClasses= nClasses + 1;
-  }
-  return nClasses;  
-}
-
-void GradParallelLinked::get_nLinks_nChains(int *nLinks, int *nChains, int *n_k, int nClasses, int naky, int nakx)
-{
-  for(int c=0; c<nClasses; c++) {
-    nChains[c] = 1;
-    nLinks[c] = 0;
-  }
-  
-  //fill the nChains and nLinks arrays
-  int c = 0;
-  for(int k=1; k<naky*nakx; k++) {
-    if(n_k[k] == n_k[k-1])
-      nChains[c]++;
-    else {
-      nLinks[c] = n_k[k-1];
-      nChains[c] = nChains[c]/nLinks[c];
-      c++;
-    }
-  }
-  c = nClasses-1;
-  nLinks[c] = n_k[naky*nakx-1];
-  nChains[c] = nChains[c]/nLinks[c];
-  
-}  
-
-
-void kt2ki(int idy, int idx, int *c, int *p, int* linksL, int* linksR, int nClasses, int* nLinks, int naky)
-{
-  //get nLinks in the current chain
-  int np_k = 1 + linksL[idy + naky*idx] + linksR[idy + naky*idx];
-  
-  //find which class corresponds to this nLinks
-  for(int i=0; i<nClasses; i++) {
-    if(nLinks[i] == np_k) {
-      *c= i;
-      break;
-    }
-  }
-  
-  *p = linksL[idy + naky*idx];
-} 
-
-
-// map (p, n) -> (iky, ikx) for class c
-// where p is the link index, and n is the chain index
-void fill(int *ky, int *kx, int idy, int idx, int *idxRight,
-	  int c, int p, int n, int naky, int nakx, int nshift, int nLinks) {
-  int idx0;
-  if(idx < (nakx+1)/2)
-    idx0=idx;
-  else  
-    idx0=idx+nshift;
-    
-  ky[p+nLinks*n] = idy;
-  kx[p+nLinks*n] = idx0;
-  int idxR=idx;
-  
-  for(p=1; p<nLinks; p++) {
-    idxR = idxRight[idy + naky*idxR];
-    
-    ky[p + nLinks*n] = idy;
-    if(idxR < (nakx+1)/2) {      
-      kx[p + nLinks*n] = idxR;
-    } else {
-      kx[p + nLinks*n] = idxR+nshift;
-    }   
-  }
-}
-  
-void GradParallelLinked::kFill(int nClasses, int *nChains, int *nLinks,
-			       int **ky, int **kx, int *linksL, int *linksR, int *idxRight, int *nLinks_map, int *nChains_map, int *n_map, int *c_map, int naky, int nakx) 
-{
-  int nshift = grids_->Nx-nakx;
-  //fill the kx and ky arrays
-  for(int ic=0; ic<nClasses; ic++) {
-    int n = 0;
-    int  p, c;
-    for(int idy=0; idy<naky; idy++) {
-      for(int idx=0; idx<nakx; idx++) {
-        kt2ki(idy, idx, &c, &p, linksL, linksR, nClasses, nLinks, naky);
-     	if(c==ic) {	  
-	  if(p==0) {	 
-	    fill(ky[c], kx[c], idy, idx, idxRight, c, p, n, naky, nakx, nshift, nLinks[c]);
-	    n++;
-	  }
-	}
-      }
-    }
-  }
-
-  for (int c=0; c<nClasses; c++) {
-    for(int n=0; n<nChains[c]; n++) {
-      for(int p=0; p<nLinks[c]; p++) {
-        int iky = ky[c][p+nLinks[c]*n];
-        int ikx = kx[c][p+nLinks[c]*n];
-        if(ikx >= (nakx+1)/2) ikx -= nshift;
-        c_map[iky + ikx*naky] = c;
-        n_map[iky + ikx*naky] = n;
-        nLinks_map[iky + ikx*naky] = nLinks[c];
-        nChains_map[iky + ikx*naky] = nChains[c];
-      }
-    }
-  }
-}      	
 
 void GradParallelLinked::linkPrint() {
   printf("Printing links...\n");
@@ -749,7 +728,7 @@ void GradParallelLinked::linkPrint() {
 
 void GradParallelLinked::set_callbacks()
 {
-  cudaDeviceSynchronize();
+  checkCuda(cudaDeviceSynchronize());
   cufftCallbackStoreC  zfts_Linked_callbackPtr_h;
   cufftCallbackStoreC   i_kzLinked_callbackPtr_h;
   cufftCallbackStoreC  mkz2_Linked_callbackPtr_h;
@@ -771,53 +750,59 @@ void GradParallelLinked::set_callbacks()
                      GPU_SYMBOL(abs_kzLinked_callbackPtr), 
                      sizeof(abs_kzLinked_callbackPtr_h)));
 
-  int *hyperdata_h, *hyperdata_d;
-  hyperdata_h = (int*) malloc(sizeof(int)*2);
-  cudaMalloc((void**) &hyperdata_d, sizeof(int)*2);
+  // the hyperz callback reads its class's {nLinks, p_hyper_z} at run time, so every class needs its own pair
+  std::vector<int> hyperz_cb_data_h(2*nClasses);
   for(int c=0; c<nClasses; c++) {
-    // set up callback functions
-
-    checkCuda(cufftXtSetCallback(    dz_plan_forward[c],
-		       (void**)   &i_kzLinked_callbackPtr_h, CUFFT_CB_ST_COMPLEX, (void**)&kzLinked[c]));
-
-    checkCuda(cufftXtSetCallback(    dz_plan_forward_singlemom[c],
-		       (void**)   &i_kzLinked_callbackPtr_h, CUFFT_CB_ST_COMPLEX, (void**)&kzLinked[c]));
-
-    hyperdata_h[0] = nLinks[c];
-    hyperdata_h[1] = pars_->p_hyper_z;
-    CP_TO_GPU(hyperdata_d, hyperdata_h, sizeof(int)*2);
-    checkCuda(cufftXtSetCallback(    hyperz_plan_forward[c],
-		       (void**)   &hyperkzLinked_callbackPtr_h, CUFFT_CB_ST_COMPLEX, (void**)&hyperdata_d));
-
-    checkCuda(cufftXtSetCallback(abs_dz_plan_forward[c],
-		       (void**) &abs_kzLinked_callbackPtr_h, CUFFT_CB_ST_COMPLEX, (void**)&kzLinked[c]));
-    checkCuda(cufftXtSetCallback(    dz2_plan_forward[c],
-		       (void**)   &mkz2_Linked_callbackPtr_h, CUFFT_CB_ST_COMPLEX, (void**)&kzLinked[c]));
-
-    checkCuda(cufftXtSetCallback(    dz2_plan_forward_singlemom[c],
-		       (void**)   &mkz2_Linked_callbackPtr_h, CUFFT_CB_ST_COMPLEX, (void**)&kzLinked[c]));
-
-    checkCuda(cufftXtSetCallback(abs_dz_plan_forward_singlemom[c],
-		       (void**) &abs_kzLinked_callbackPtr_h, CUFFT_CB_ST_COMPLEX, (void**)&kzLinked[c]));
-
+    hyperz_cb_data_h[2*c]   = nLinks[c];
+    hyperz_cb_data_h[2*c+1] = pars_->p_hyper_z;
   }
-  cudaDeviceSynchronize();
+  checkCuda(cudaMalloc((void**) &hyperz_cb_data, sizeof(int)*2*nClasses));
+  CP_TO_GPU(hyperz_cb_data, hyperz_cb_data_h.data(), sizeof(int)*2*nClasses);
+
+  // the store callback of each transform in linked_callback_roles, and the data it reads
+  struct StoreCallback { cufftCallbackStoreC routine; void* info; };
+  auto store_callback = [&](ChainFFT role, int c) -> StoreCallback {
+    switch (role) {
+    case ChainFFT::dz_forward:
+    case ChainFFT::dz_forward_singlemom:     return {i_kzLinked_callbackPtr_h, ikz_chains + c};
+    case ChainFFT::hyperz_forward:           return {hyperkzLinked_callbackPtr_h, hyperz_cb_data + 2*c};
+    case ChainFFT::abs_dz_forward:
+    case ChainFFT::abs_dz_forward_singlemom: return {abs_kzLinked_callbackPtr_h, kzLinked[c]};
+    case ChainFFT::dz2_forward:
+    case ChainFFT::dz2_forward_singlemom:    return {mkz2_Linked_callbackPtr_h, kzLinked[c]};
+    case ChainFFT::zft_forward:
+    case ChainFFT::zft_inverse:
+    case ChainFFT::zft_forward_singlemom:
+    case ChainFFT::dz_inverse:
+    case ChainFFT::dz_inverse_singlemom:
+    case ChainFFT::hyperz_inverse:
+    case ChainFFT::abs_dz_inverse:
+    case ChainFFT::kz_operator_forward:
+    case ChainFFT::count:
+      break;
+    }
+    printf("Error: linked_callback_roles lists chain transform %d, which has no store callback.\n", static_cast<int>(role));
+    exit(1);
+  };
+
+  for(int c=0; c<nClasses; c++) {
+    for(ChainFFT role : linked_callback_roles) {
+      if (!fft_map.has_plan(role)) continue; // abs_dz on a rank holding no moment m >= abs_dz_m_min
+      StoreCallback cb = store_callback(role, c);
+      checkCuda(cufftXtSetCallback(plan(role, c), (void**) &cb.routine, CUFFT_CB_ST_COMPLEX, &cb.info));
+    }
+  }
+  checkCuda(cudaDeviceSynchronize());
   checkCuda(cudaGetLastError());
 }
 
 void GradParallelLinked::clear_callbacks()
 {
   for(int c=0; c<nClasses; c++) {
-    // set up callback functions
     cudaDeviceSynchronize();
-    cufftXtClearCallback(    zft_plan_inverse[c],           CUFFT_CB_ST_COMPLEX);
-    cufftXtClearCallback(    dz_plan_forward[c],            CUFFT_CB_ST_COMPLEX);
-    cufftXtClearCallback(    dz_plan_forward_singlemom[c],  CUFFT_CB_ST_COMPLEX);
-    cufftXtClearCallback(hyperz_plan_forward[c],            CUFFT_CB_ST_COMPLEX);
-    cufftXtClearCallback(abs_dz_plan_forward[c],  CUFFT_CB_ST_COMPLEX);
-    cufftXtClearCallback(abs_dz_plan_forward_singlemom[c],  CUFFT_CB_ST_COMPLEX);
-    cufftXtClearCallback(    dz2_plan_forward[c],            CUFFT_CB_ST_COMPLEX);
-    cufftXtClearCallback(    dz2_plan_forward_singlemom[c],  CUFFT_CB_ST_COMPLEX);
+    for(ChainFFT role : linked_callback_roles) {
+      if (fft_map.has_plan(role)) cufftXtClearCallback(plan(role, c), CUFFT_CB_ST_COMPLEX);
+    }
     cudaDeviceSynchronize();
     checkCuda(cudaGetLastError());
   }
