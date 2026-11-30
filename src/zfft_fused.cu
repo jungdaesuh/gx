@@ -1558,117 +1558,77 @@ __device__ __forceinline__ void chain_op_gen_body(
   }
 }
 
-// ---- Generic tier __global__ wrappers ----
+// ---- Generic tier descriptors and templated __global__ wrappers ----
 
-__global__ void __launch_bounds__(32 * ZFFT_TIER0_WARPS_PER_BLOCK, 8)
-zfft_gen_fwd_h_gather_t0(const ZfftClassDesc* __restrict__ classes, const ZfftChainItem* __restrict__ items, int n_items,
-                         int buf_stride, ZfftGridDims dims, FastDivU32 nz_div, const cuComplex* __restrict__ g,
-                         const cuComplex* __restrict__ phi, const cuComplex* __restrict__ apar,
-                         const cuComplex* __restrict__ bpar, const float* __restrict__ kperp2, specie sp)
+template <int T_, bool WARP_SYNC_, int LB_THREADS_, int LB_MIN_BLOCKS_>
+struct TierCfg {
+  static constexpr int T = T_;
+  static constexpr bool WARP_SYNC = WARP_SYNC_;
+  static constexpr int LB_THREADS = LB_THREADS_;
+  static constexpr int LB_MIN_BLOCKS = LB_MIN_BLOCKS_;
+
+  static dim3 grid_for(int total_teams)
+  {
+    return WARP_SYNC ? dim3((total_teams + ZFFT_TIER0_WARPS_PER_BLOCK - 1) / ZFFT_TIER0_WARPS_PER_BLOCK, 1, 1)
+                     : dim3(total_teams, 1, 1);
+  }
+
+  static dim3 block_dims()
+  {
+    return WARP_SYNC ? dim3(32, ZFFT_TIER0_WARPS_PER_BLOCK, 1) : dim3(T, 1, 1);
+  }
+};
+
+template <class F>
+void dispatch_tier(int tier, F&& fn)
 {
-  gen_fwd_h_gather_body<32, true>(classes, items, n_items, buf_stride, dims, nz_div, g, phi, apar, bpar, kperp2, sp);
+  switch (tier) {
+    case 0:  fn(TierCfg<32, true, 32 * ZFFT_TIER0_WARPS_PER_BLOCK, 8>{}); break;
+    case 1:  fn(TierCfg<128, false, 128, 8>{}); break;
+    default: fn(TierCfg<256, false, 256, 4>{}); break;
+  }
 }
 
-__global__ void __launch_bounds__(128, 8)
-zfft_gen_fwd_h_gather_t1(const ZfftClassDesc* __restrict__ classes, const ZfftChainItem* __restrict__ items, int n_items,
-                         int buf_stride, ZfftGridDims dims, FastDivU32 nz_div, const cuComplex* __restrict__ g,
-                         const cuComplex* __restrict__ phi, const cuComplex* __restrict__ apar,
-                         const cuComplex* __restrict__ bpar, const float* __restrict__ kperp2, specie sp)
+template <class Tier>
+__global__ void __launch_bounds__(Tier::LB_THREADS, Tier::LB_MIN_BLOCKS)
+zfft_gen_fwd_h_gather(const ZfftClassDesc* __restrict__ classes, const ZfftChainItem* __restrict__ items, int n_items,
+                      int buf_stride, ZfftGridDims dims, FastDivU32 nz_div, const cuComplex* __restrict__ g,
+                      const cuComplex* __restrict__ phi, const cuComplex* __restrict__ apar,
+                      const cuComplex* __restrict__ bpar, const float* __restrict__ kperp2, specie sp)
 {
-  gen_fwd_h_gather_body<128, false>(classes, items, n_items, buf_stride, dims, nz_div, g, phi, apar, bpar, kperp2, sp);
+  gen_fwd_h_gather_body<Tier::T, Tier::WARP_SYNC>(classes, items, n_items, buf_stride, dims, nz_div, g, phi, apar,
+                                                  bpar, kperp2, sp);
 }
 
-__global__ void __launch_bounds__(256, 4)
-zfft_gen_fwd_h_gather_t2(const ZfftClassDesc* __restrict__ classes, const ZfftChainItem* __restrict__ items, int n_items,
-                         int buf_stride, ZfftGridDims dims, FastDivU32 nz_div, const cuComplex* __restrict__ g,
-                         const cuComplex* __restrict__ phi, const cuComplex* __restrict__ apar,
-                         const cuComplex* __restrict__ bpar, const float* __restrict__ kperp2, specie sp)
+template <class Tier>
+__global__ void __launch_bounds__(Tier::LB_THREADS, Tier::LB_MIN_BLOCKS)
+zfft_gen_kz_combine_inv_scatter(const ZfftClassDesc* __restrict__ classes, const ZfftChainItem* __restrict__ items,
+                                int n_items, int buf_stride, ZfftGridDims dims, FastDivU32 nz_div,
+                                const cuComplex* __restrict__ g, const cuComplex* __restrict__ phi,
+                                const cuComplex* __restrict__ apar, const cuComplex* __restrict__ bpar,
+                                const float* __restrict__ kperp2, specie sp, KzParallelTerms t,
+                                cuComplex* __restrict__ rhs, const float* __restrict__ damp_amp_ptr)
 {
-  gen_fwd_h_gather_body<256, false>(classes, items, n_items, buf_stride, dims, nz_div, g, phi, apar, bpar, kperp2, sp);
+  gen_kz_combine_inv_scatter_body<Tier::T, Tier::WARP_SYNC>(classes, items, n_items, buf_stride, dims, nz_div, g, phi,
+                                                            apar, bpar, kperp2, sp, t, rhs, damp_amp_ptr);
 }
 
-__global__ void __launch_bounds__(32 * ZFFT_TIER0_WARPS_PER_BLOCK, 8)
-zfft_gen_kz_combine_inv_scatter_t0(const ZfftClassDesc* __restrict__ classes, const ZfftChainItem* __restrict__ items,
-                                   int n_items, int buf_stride, ZfftGridDims dims, FastDivU32 nz_div,
-                                   const cuComplex* __restrict__ g, const cuComplex* __restrict__ phi,
-                                   const cuComplex* __restrict__ apar, const cuComplex* __restrict__ bpar,
-                                   const float* __restrict__ kperp2, specie sp, KzParallelTerms t,
-                                   cuComplex* __restrict__ rhs, const float* __restrict__ damp_amp_ptr)
+template <class Tier, bool INV>
+__global__ void __launch_bounds__(Tier::LB_THREADS, Tier::LB_MIN_BLOCKS)
+zfft_gen_fft_1d(const ZfftClassDesc* __restrict__ classes, const ZfftChainItem* __restrict__ items, int n_items,
+                int n_moms, int buf_stride)
 {
-  gen_kz_combine_inv_scatter_body<32, true>(classes, items, n_items, buf_stride, dims, nz_div, g, phi, apar, bpar,
-                                            kperp2, sp, t, rhs, damp_amp_ptr);
+  gen_fft_1d_body<Tier::T, Tier::WARP_SYNC, INV>(classes, items, n_items, n_moms, buf_stride);
 }
 
-__global__ void __launch_bounds__(128, 8)
-zfft_gen_kz_combine_inv_scatter_t1(const ZfftClassDesc* __restrict__ classes, const ZfftChainItem* __restrict__ items,
-                                   int n_items, int buf_stride, ZfftGridDims dims, FastDivU32 nz_div,
-                                   const cuComplex* __restrict__ g, const cuComplex* __restrict__ phi,
-                                   const cuComplex* __restrict__ apar, const cuComplex* __restrict__ bpar,
-                                   const float* __restrict__ kperp2, specie sp, KzParallelTerms t,
-                                   cuComplex* __restrict__ rhs, const float* __restrict__ damp_amp_ptr)
+template <class Tier>
+__global__ void __launch_bounds__(Tier::LB_THREADS, Tier::LB_MIN_BLOCKS)
+zfft_chain_op(const ZfftClassDesc* __restrict__ classes, const ZfftChainItem* __restrict__ items, int n_items,
+              int n_moms, int buf_stride, ZfftGridDims dims, FastDivU32 nz_div, cuComplex* __restrict__ res,
+              bool accumulate, int op_mode)
 {
-  gen_kz_combine_inv_scatter_body<128, false>(classes, items, n_items, buf_stride, dims, nz_div, g, phi, apar, bpar,
-                                              kperp2, sp, t, rhs, damp_amp_ptr);
-}
-
-__global__ void __launch_bounds__(256, 4)
-zfft_gen_kz_combine_inv_scatter_t2(const ZfftClassDesc* __restrict__ classes, const ZfftChainItem* __restrict__ items,
-                                   int n_items, int buf_stride, ZfftGridDims dims, FastDivU32 nz_div,
-                                   const cuComplex* __restrict__ g, const cuComplex* __restrict__ phi,
-                                   const cuComplex* __restrict__ apar, const cuComplex* __restrict__ bpar,
-                                   const float* __restrict__ kperp2, specie sp, KzParallelTerms t,
-                                   cuComplex* __restrict__ rhs, const float* __restrict__ damp_amp_ptr)
-{
-  gen_kz_combine_inv_scatter_body<256, false>(classes, items, n_items, buf_stride, dims, nz_div, g, phi, apar, bpar,
-                                              kperp2, sp, t, rhs, damp_amp_ptr);
-}
-
-template <bool INV>
-__global__ void __launch_bounds__(32 * ZFFT_TIER0_WARPS_PER_BLOCK, 8)
-zfft_gen_fft_1d_t0(const ZfftClassDesc* __restrict__ classes, const ZfftChainItem* __restrict__ items, int n_items,
-                   int n_moms, int buf_stride)
-{
-  gen_fft_1d_body<32, true, INV>(classes, items, n_items, n_moms, buf_stride);
-}
-
-template <bool INV>
-__global__ void __launch_bounds__(128, 8)
-zfft_gen_fft_1d_t1(const ZfftClassDesc* __restrict__ classes, const ZfftChainItem* __restrict__ items, int n_items,
-                   int n_moms, int buf_stride)
-{
-  gen_fft_1d_body<128, false, INV>(classes, items, n_items, n_moms, buf_stride);
-}
-
-template <bool INV>
-__global__ void __launch_bounds__(256, 4)
-zfft_gen_fft_1d_t2(const ZfftClassDesc* __restrict__ classes, const ZfftChainItem* __restrict__ items, int n_items,
-                   int n_moms, int buf_stride)
-{
-  gen_fft_1d_body<256, false, INV>(classes, items, n_items, n_moms, buf_stride);
-}
-
-__global__ void __launch_bounds__(32 * ZFFT_TIER0_WARPS_PER_BLOCK, 8)
-zfft_chain_op_t0(const ZfftClassDesc* __restrict__ classes, const ZfftChainItem* __restrict__ items, int n_items,
-                 int n_moms, int buf_stride, ZfftGridDims dims, FastDivU32 nz_div, cuComplex* __restrict__ res,
-                 bool accumulate, int op_mode)
-{
-  chain_op_gen_body<32, true>(classes, items, n_items, n_moms, buf_stride, dims, nz_div, res, accumulate, op_mode);
-}
-
-__global__ void __launch_bounds__(128, 8)
-zfft_chain_op_t1(const ZfftClassDesc* __restrict__ classes, const ZfftChainItem* __restrict__ items, int n_items,
-                 int n_moms, int buf_stride, ZfftGridDims dims, FastDivU32 nz_div, cuComplex* __restrict__ res,
-                 bool accumulate, int op_mode)
-{
-  chain_op_gen_body<128, false>(classes, items, n_items, n_moms, buf_stride, dims, nz_div, res, accumulate, op_mode);
-}
-
-__global__ void __launch_bounds__(256, 4)
-zfft_chain_op_t2(const ZfftClassDesc* __restrict__ classes, const ZfftChainItem* __restrict__ items, int n_items,
-                 int n_moms, int buf_stride, ZfftGridDims dims, FastDivU32 nz_div, cuComplex* __restrict__ res,
-                 bool accumulate, int op_mode)
-{
-  chain_op_gen_body<256, false>(classes, items, n_items, n_moms, buf_stride, dims, nz_div, res, accumulate, op_mode);
+  chain_op_gen_body<Tier::T, Tier::WARP_SYNC>(classes, items, n_items, n_moms, buf_stride, dims, nz_div, res,
+                                              accumulate, op_mode);
 }
 
 template <class F>
@@ -2005,28 +1965,15 @@ void ZfftFused::parallel_terms_direct(const cuComplex* g, const cuComplex* phi, 
     const TierData& td = tiers_[tier];
     if (td.n_unmasked <= 0) continue;
     const cudaStream_t st = next_stream();
-    if (tier == 0) {
-      const dim3 g1((td.n_unmasked * kz_moms + ZFFT_TIER0_WARPS_PER_BLOCK - 1) / ZFFT_TIER0_WARPS_PER_BLOCK, 1, 1);
-      const dim3 g2((td.n_unmasked * nmoms + ZFFT_TIER0_WARPS_PER_BLOCK - 1) / ZFFT_TIER0_WARPS_PER_BLOCK, 1, 1);
-      const dim3 blk(32, ZFFT_TIER0_WARPS_PER_BLOCK, 1);
-      zfft_gen_fwd_h_gather_t0<<<g1, blk, td.smem_bytes, st>>>(
+    dispatch_tier(tier, [&](auto tcfg) {
+      using Tier = decltype(tcfg);
+      const dim3 blk = Tier::block_dims();
+      zfft_gen_fwd_h_gather<Tier><<<Tier::grid_for(td.n_unmasked * kz_moms), blk, td.smem_bytes, st>>>(
           classes_d_, td.unmasked_items_d, td.n_unmasked, td.buf_stride, dims_, nz_div_, g, phi, apar, bpar, kperp2, sp);
-      zfft_gen_kz_combine_inv_scatter_t0<<<g2, blk, td.smem_bytes, st>>>(
+      zfft_gen_kz_combine_inv_scatter<Tier><<<Tier::grid_for(td.n_unmasked * nmoms), blk, td.smem_bytes, st>>>(
           classes_d_, td.unmasked_items_d, td.n_unmasked, td.buf_stride, dims_, nz_div_, g, phi, apar, bpar, kperp2, sp,
           t, rhs, damp_amp);
-    } else if (tier == 1) {
-      zfft_gen_fwd_h_gather_t1<<<dim3(td.n_unmasked * kz_moms, 1, 1), dim3(128, 1, 1), td.smem_bytes, st>>>(
-          classes_d_, td.unmasked_items_d, td.n_unmasked, td.buf_stride, dims_, nz_div_, g, phi, apar, bpar, kperp2, sp);
-      zfft_gen_kz_combine_inv_scatter_t1<<<dim3(td.n_unmasked * nmoms, 1, 1), dim3(128, 1, 1), td.smem_bytes, st>>>(
-          classes_d_, td.unmasked_items_d, td.n_unmasked, td.buf_stride, dims_, nz_div_, g, phi, apar, bpar, kperp2, sp,
-          t, rhs, damp_amp);
-    } else {
-      zfft_gen_fwd_h_gather_t2<<<dim3(td.n_unmasked * kz_moms, 1, 1), dim3(256, 1, 1), td.smem_bytes, st>>>(
-          classes_d_, td.unmasked_items_d, td.n_unmasked, td.buf_stride, dims_, nz_div_, g, phi, apar, bpar, kperp2, sp);
-      zfft_gen_kz_combine_inv_scatter_t2<<<dim3(td.n_unmasked * nmoms, 1, 1), dim3(256, 1, 1), td.smem_bytes, st>>>(
-          classes_d_, td.unmasked_items_d, td.n_unmasked, td.buf_stride, dims_, nz_div_, g, phi, apar, bpar, kperp2, sp,
-          t, rhs, damp_amp);
-    }
+    });
   }
 
   for (int si = ZFFT_NUM_SPECS - 1; si >= 0; --si) {
@@ -2080,40 +2027,19 @@ int ZfftFused::kz_fused_chains(const KzParallelTerms& t, cudaStream_t main_strea
     const TierData& td = kz_tiers_[tier];
     if (td.n_all <= 0) continue;
     const cudaStream_t st = next_stream();
-    if (tier == 0) {
-      const dim3 g1((td.n_all * kz_moms + ZFFT_TIER0_WARPS_PER_BLOCK - 1) / ZFFT_TIER0_WARPS_PER_BLOCK, 1, 1);
-      const dim3 g2((td.n_all * nmoms + ZFFT_TIER0_WARPS_PER_BLOCK - 1) / ZFFT_TIER0_WARPS_PER_BLOCK, 1, 1);
-      const dim3 blk(32, ZFFT_TIER0_WARPS_PER_BLOCK, 1);
-      zfft_gen_fft_1d_t0<false><<<g1, blk, td.smem_bytes, st>>>(classes_d_, td.all_items_d, td.n_all, kz_moms,
-                                                                td.buf_stride);
-      if (td.total_pos > 0u) {
-        const dim3 gc((td.total_pos + 63u) / 64u, static_cast<unsigned int>(dims_.nl), 1u);
-        zfft_kz_combine_all_kernel<<<gc, dim3(64, 1, 1), 0, st>>>(
-            classes_d_, td.class_ids_d, td.pos_prefix_d, td.n_classes, td.total_pos, dims_, t);
-      }
-      zfft_gen_fft_1d_t0<true><<<g2, blk, td.smem_bytes, st>>>(classes_d_, td.all_items_d, td.n_all, nmoms,
-                                                               td.buf_stride);
-    } else if (tier == 1) {
-      zfft_gen_fft_1d_t1<false><<<dim3(td.n_all * kz_moms, 1, 1), dim3(128, 1, 1), td.smem_bytes, st>>>(
+    dispatch_tier(tier, [&](auto tcfg) {
+      using Tier = decltype(tcfg);
+      const dim3 blk = Tier::block_dims();
+      zfft_gen_fft_1d<Tier, false><<<Tier::grid_for(td.n_all * kz_moms), blk, td.smem_bytes, st>>>(
           classes_d_, td.all_items_d, td.n_all, kz_moms, td.buf_stride);
       if (td.total_pos > 0u) {
         const dim3 gc((td.total_pos + 63u) / 64u, static_cast<unsigned int>(dims_.nl), 1u);
         zfft_kz_combine_all_kernel<<<gc, dim3(64, 1, 1), 0, st>>>(
             classes_d_, td.class_ids_d, td.pos_prefix_d, td.n_classes, td.total_pos, dims_, t);
       }
-      zfft_gen_fft_1d_t1<true><<<dim3(td.n_all * nmoms, 1, 1), dim3(128, 1, 1), td.smem_bytes, st>>>(
+      zfft_gen_fft_1d<Tier, true><<<Tier::grid_for(td.n_all * nmoms), blk, td.smem_bytes, st>>>(
           classes_d_, td.all_items_d, td.n_all, nmoms, td.buf_stride);
-    } else {
-      zfft_gen_fft_1d_t2<false><<<dim3(td.n_all * kz_moms, 1, 1), dim3(256, 1, 1), td.smem_bytes, st>>>(
-          classes_d_, td.all_items_d, td.n_all, kz_moms, td.buf_stride);
-      if (td.total_pos > 0u) {
-        const dim3 gc((td.total_pos + 63u) / 64u, static_cast<unsigned int>(dims_.nl), 1u);
-        zfft_kz_combine_all_kernel<<<gc, dim3(64, 1, 1), 0, st>>>(
-            classes_d_, td.class_ids_d, td.pos_prefix_d, td.n_classes, td.total_pos, dims_, t);
-      }
-      zfft_gen_fft_1d_t2<true><<<dim3(td.n_all * nmoms, 1, 1), dim3(256, 1, 1), td.smem_bytes, st>>>(
-          classes_d_, td.all_items_d, td.n_all, nmoms, td.buf_stride);
-    }
+    });
   }
 
   for (int si = ZFFT_NUM_SPECS - 1; si >= 0; --si) {
@@ -2166,18 +2092,11 @@ int ZfftFused::launch_chain_op(cuComplex* res, bool accumulate, int n_moms, int 
     const ZfftChainItem* items_d = unmasked ? td.unmasked_items_d : td.all_items_d;
     if (n_items <= 0) continue;
     const cudaStream_t st = next_stream();
-    if (tier == 0) {
-      const int total_teams = n_items * n_moms;
-      const dim3 grid((total_teams + ZFFT_TIER0_WARPS_PER_BLOCK - 1) / ZFFT_TIER0_WARPS_PER_BLOCK, 1, 1);
-      zfft_chain_op_t0<<<grid, dim3(32, ZFFT_TIER0_WARPS_PER_BLOCK, 1), td.smem_bytes, st>>>(
+    dispatch_tier(tier, [&](auto tcfg) {
+      using Tier = decltype(tcfg);
+      zfft_chain_op<Tier><<<Tier::grid_for(n_items * n_moms), Tier::block_dims(), td.smem_bytes, st>>>(
           classes_d_, items_d, n_items, n_moms, td.buf_stride, dims_, nz_div_, res, accumulate, op_mode);
-    } else if (tier == 1) {
-      zfft_chain_op_t1<<<dim3(n_items * n_moms, 1, 1), dim3(128, 1, 1), td.smem_bytes, st>>>(
-          classes_d_, items_d, n_items, n_moms, td.buf_stride, dims_, nz_div_, res, accumulate, op_mode);
-    } else {
-      zfft_chain_op_t2<<<dim3(n_items * n_moms, 1, 1), dim3(256, 1, 1), td.smem_bytes, st>>>(
-          classes_d_, items_d, n_items, n_moms, td.buf_stride, dims_, nz_div_, res, accumulate, op_mode);
-    }
+    });
   }
 
   for (int si = ZFFT_NUM_SPECS - 1; si >= 0; --si) {
