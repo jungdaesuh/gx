@@ -52,6 +52,66 @@ class TempDeck {
   std::string stem_;
 };
 
+std::string read_binary_file(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+void write_binary_file(const std::string& path, const std::string& data) {
+  std::ofstream out(path, std::ios::binary);
+  out << data;
+}
+
+gx_eig::RayleighValidation eval_rayleigh_host_pair(const std::vector<cuComplex>& g_h,
+                                                   const std::vector<cuComplex>& Lg_h) {
+  EXPECT_EQ(g_h.size(), Lg_h.size());
+  const std::size_t bytes = g_h.size() * sizeof(cuComplex);
+  cuComplex *g_d = nullptr, *Lg_d = nullptr;
+  checkCuda(cudaMalloc(&g_d, bytes));
+  checkCuda(cudaMalloc(&Lg_d, bytes));
+  CP_TO_GPU(g_d, g_h.data(), bytes);
+  CP_TO_GPU(Lg_d, Lg_h.data(), bytes);
+  const gx_eig::RayleighValidation rv = LinearEigensolver::evaluate_rayleigh_gpu(g_d, Lg_d, g_h.size());
+  cudaFree(g_d);
+  cudaFree(Lg_d);
+  return rv;
+}
+
+std::string make_incomplete_salpha_deck(bool allow_partial_restart, bool with_fluxes) {
+  std::string s =
+      "[Dimensions]\n"
+      " ntheta = 16\n nperiod = 1\n nky = 2\n nkx = 1\n nhermite = 16\n nlaguerre = 6\n nspecies = 1\n"
+      "[Domain]\n y0 = 5.0\n boundary = \"linked\"\n"
+      "[Physics]\n beta = 0.0\n nonlinear_mode = false\n"
+      "[Time]\n t_max = 100.0\n scheme = \"eigensolver\"\n"
+      "[Eigensolver]\n tol = 1.0e-7\n krylov_dim = 2\n keep_dim = 1\n max_restarts = 1\n";
+  if (allow_partial_restart) s += " allow_partial_restart = true\n";
+  s += "[Restart]\n save_for_restart = true\n";
+  if (with_fluxes) s += "[Diagnostics]\n fluxes = true\n";
+  s +=
+      "[Initialization]\n gaussian_init = true\n init_field = \"density\"\n init_amp = 1.0e-6\n"
+      "[Geometry]\n geo_option = \"s-alpha\"\n eps = 0.18\n Rmaj = 2.77778\n qinp = 1.4\n shat = 0.8\n shift = 0.0\n"
+      "[species]\n z = [1.0]\n mass = [1.0]\n dens = [1.0]\n temp = [1.0]\n"
+      " tprim = [2.49]\n fprim = [0.8]\n vnewk = [0.0]\n type = [\"ion\"]\n"
+      "[Boltzmann]\n add_Boltzmann_species = true\n Boltzmann_type = \"electrons\"\n tau_fac = 1.0\n"
+      "[Dissipation]\n closure_model = \"none\"\n hypercollisions = true\n";
+  return s;
+}
+
+std::string make_scalar008_deck() {
+  return "[Dimensions]\n"
+         " ntheta = 1\n nperiod = 1\n nky = 2\n nkx = 1\n nhermite = 2\n nlaguerre = 1\n nspecies = 1\n"
+         "[Domain]\n y0 = 10.0\n boundary = \"periodic\"\n"
+         "[Physics]\n beta = 0.0\n nonlinear_mode = false\n"
+         "[Time]\n dt = 1.0e-7\n fixed_dt = true\n scheme = \"eigensolver\"\n"
+         "[Eigensolver]\n tol = 1.0e-10\n krylov_dim = 2\n max_restarts = 1\n tau = 1.0e-7\n"
+         "[Initialization]\n init_field = \"all\"\n init_amp = 1.0\n"
+         "[Geometry]\n geo_option = \"slab\"\n shat = 0.0\n"
+         "[species]\n z = [1.0]\n mass = [1.0]\n dens = [1.0]\n temp = [1.0]\n"
+         " tprim = [0.0]\n fprim = [0.0]\n vnewk = [0.0]\n type = [\"ion\"]\n"
+         "[Boltzmann]\n add_Boltzmann_species = true\n Boltzmann_type = \"electrons\"\n tau_fac = 1.0\n";
+}
+
 // GPU kernel applying a distinct 3x3 uniform electrostatic slab matrix A(alpha_ky, D_ky, nu_ky)
 // independently to each ky slice (Nm = 3, Nl = 1, Nz = 1, Nakx = 1):
 //   A01 = -i*alpha, A10 = -i*alpha*(1 + 1/D), A12 = A21 = -i*alpha*sqrt(2), A20 = i*nu.
@@ -486,233 +546,129 @@ TEST(EigensolverGPU, RoundoffLimitedStatusSeparatedInStructAndNetCDF) {
   nc_close(ncid);
 }
 
-TEST(EigensolverGPU, RunGxExitCodesAndRestartPreservation) {
-  // 1. Incomplete solve with save_for_restart = true must return exit code 2,
-  //    retain partial NetCDF diagnostics, and NOT overwrite an existing restart file.
-  {
-    const std::string deck_str =
-        "[Dimensions]\n"
-        " ntheta = 16\n nperiod = 1\n nky = 2\n nkx = 1\n nhermite = 16\n nlaguerre = 6\n nspecies = 1\n"
-        "[Domain]\n y0 = 5.0\n boundary = \"linked\"\n"
-        "[Physics]\n beta = 0.0\n nonlinear_mode = false\n"
-        "[Time]\n t_max = 100.0\n scheme = \"eigensolver\"\n"
-        "[Eigensolver]\n tol = 1.0e-7\n krylov_dim = 2\n keep_dim = 1\n max_restarts = 1\n"
-        "[Restart]\n save_for_restart = true\n"
-        "[Diagnostics]\n fluxes = true\n"
-        "[Initialization]\n gaussian_init = true\n init_field = \"density\"\n init_amp = 1.0e-6\n"
-        "[Geometry]\n geo_option = \"s-alpha\"\n eps = 0.18\n Rmaj = 2.77778\n qinp = 1.4\n shat = 0.8\n shift = 0.0\n"
-        "[species]\n z = [1.0]\n mass = [1.0]\n dens = [1.0]\n temp = [1.0]\n"
-        " tprim = [2.49]\n fprim = [0.8]\n vnewk = [0.0]\n type = [\"ion\"]\n"
-        "[Boltzmann]\n add_Boltzmann_species = true\n Boltzmann_type = \"electrons\"\n tau_fac = 1.0\n"
-        "[Dissipation]\n closure_model = \"none\"\n hypercollisions = true\n";
+TEST(EigensolverGPU, RunGxIncompletePreservesSentinelAndDiagnostics) {
+  // Incomplete solve with save_for_restart = true must return exit code 2,
+  // retain partial NetCDF diagnostics, and NOT overwrite an existing restart file.
+  TempDeck deck(make_incomplete_salpha_deck(/*allow_partial_restart=*/false, /*with_fluxes=*/true));
+  const std::string rst_path = std::string(deck.stem()) + ".restart.nc";
+  const std::string sentinel = "SENTINEL_PRIOR_CHECKPOINT_DO_NOT_OVERWRITE";
+  write_binary_file(rst_path, sentinel);
 
-    TempDeck deck(deck_str);
-    const std::string rst_path = std::string(deck.stem()) + ".restart.nc";
-    const std::string sentinel = "SENTINEL_PRIOR_CHECKPOINT_DO_NOT_OVERWRITE";
-    {
-      std::ofstream out(rst_path, std::ios::binary);
-      out << sentinel;
-    }
+  Parameters pars(0, 1, MPI_COMM_WORLD);
+  pars.parallel_io = false;
+  pars.get_nml_vars(deck.stem());
+  Grids grids(&pars);
+  Geometry* geo = init_geo(&pars, &grids);
+  const int rc = run_gx(&pars, &grids, geo);
+  delete geo;
 
-    Parameters pars(0, 1, MPI_COMM_WORLD);
-    pars.parallel_io = false;
-    pars.get_nml_vars(deck.stem());
-    Grids grids(&pars);
-    Geometry* geo = init_geo(&pars, &grids);
-    const int rc = run_gx(&pars, &grids, geo);
+  EXPECT_EQ(rc, 2);
+  EXPECT_EQ(read_binary_file(rst_path), sentinel);
+
+  // Partial NetCDF diagnostics must still be present, and TurbulentHeating must be absent.
+  const std::string nc_path = std::string(deck.stem()) + ".out.nc";
+  int ncid = -1, diag_grp = -1, vid = -1;
+  ASSERT_EQ(nc_open(nc_path.c_str(), NC_NOWRITE, &ncid), NC_NOERR);
+  ASSERT_EQ(nc_inq_ncid(ncid, "Diagnostics", &diag_grp), NC_NOERR);
+  EXPECT_EQ(nc_inq_varid(diag_grp, "eig_status", &vid), NC_NOERR);
+  EXPECT_EQ(nc_inq_varid(diag_grp, "TurbulentHeating_st", &vid), NC_ENOTVAR);
+  nc_close(ncid);
+}
+
+TEST(EigensolverGPU, RunGxPartialRestartWritesSeparateFileAndRefusesAliases) {
+  // Incomplete solve with save_for_restart = true AND allow_partial_restart = true must keep the
+  // ordinary checkpoint sentinel intact, write <stem>.partial.restart.nc, and reject unsafe aliases/symlinks.
+  TempDeck deck(make_incomplete_salpha_deck(/*allow_partial_restart=*/true, /*with_fluxes=*/false));
+  const std::string ord_rst = std::string(deck.stem()) + ".restart.nc";
+  const std::string part_rst = std::string(deck.stem()) + ".partial.restart.nc";
+  const std::string sentinel = "ORDINARY_CHECKPOINT_SENTINEL_UNTOUCHED";
+  write_binary_file(ord_rst, sentinel);
+
+  auto run_once = [&](auto&& configure) {
+    Parameters p(0, 1, MPI_COMM_WORLD);
+    p.parallel_io = false;
+    p.get_nml_vars(deck.stem());
+    configure(p);
+    Grids g(&p);
+    Geometry* geo = init_geo(&p, &g);
+    const int rc = run_gx(&p, &g, geo);
     delete geo;
+    return rc;
+  };
 
-    EXPECT_EQ(rc, 2);
-    // Sentinel restart file must remain byte-for-byte intact.
-    std::ifstream in(rst_path, std::ios::binary);
-    const std::string after((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    EXPECT_EQ(after, sentinel);
+  EXPECT_EQ(run_once([](Parameters&) {}), 2);
+  EXPECT_EQ(read_binary_file(ord_rst), sentinel);
 
-    // Partial NetCDF diagnostics must still be present, and TurbulentHeating must be absent.
-    const std::string nc_path = std::string(deck.stem()) + ".out.nc";
-    int ncid = -1, diag_grp = -1, vid = -1;
-    ASSERT_EQ(nc_open(nc_path.c_str(), NC_NOWRITE, &ncid), NC_NOERR);
-    ASSERT_EQ(nc_inq_ncid(ncid, "Diagnostics", &diag_grp), NC_NOERR);
-    EXPECT_EQ(nc_inq_varid(diag_grp, "eig_status", &vid), NC_NOERR);
-    EXPECT_EQ(nc_inq_varid(diag_grp, "TurbulentHeating_st", &vid), NC_ENOTVAR);
-    nc_close(ncid);
-  }
+  ASSERT_TRUE(std::filesystem::exists(part_rst));
+  int ncid = -1, gid = -1, tid = -1;
+  ASSERT_EQ(nc_open(part_rst.c_str(), NC_NOWRITE, &ncid), NC_NOERR);
+  EXPECT_EQ(nc_inq_varid(ncid, "G", &gid), NC_NOERR);
+  EXPECT_EQ(nc_inq_varid(ncid, "time", &tid), NC_NOERR);
+  nc_close(ncid);
 
-  // 2. Incomplete solve with save_for_restart = true AND allow_partial_restart = true must:
-  //    (a) keep ordinary checkpoint sentinel byte-for-byte untouched,
-  //    (b) write a separate <stem>.partial.restart.nc checkpoint,
-  //    (c) refuse if restart_to_file aliases <stem>.partial.restart.nc!
-  {
-    const std::string deck_str =
-        "[Dimensions]\n"
-        " ntheta = 16\n nperiod = 1\n nky = 2\n nkx = 1\n nhermite = 16\n nlaguerre = 6\n nspecies = 1\n"
-        "[Domain]\n y0 = 5.0\n boundary = \"linked\"\n"
-        "[Physics]\n beta = 0.0\n nonlinear_mode = false\n"
-        "[Time]\n t_max = 100.0\n scheme = \"eigensolver\"\n"
-        "[Eigensolver]\n tol = 1.0e-7\n krylov_dim = 2\n keep_dim = 1\n max_restarts = 1\n allow_partial_restart = true\n"
-        "[Restart]\n save_for_restart = true\n"
-        "[Initialization]\n gaussian_init = true\n init_field = \"density\"\n init_amp = 1.0e-6\n"
-        "[Geometry]\n geo_option = \"s-alpha\"\n eps = 0.18\n Rmaj = 2.77778\n qinp = 1.4\n shat = 0.8\n shift = 0.0\n"
-        "[species]\n z = [1.0]\n mass = [1.0]\n dens = [1.0]\n temp = [1.0]\n"
-        " tprim = [2.49]\n fprim = [0.8]\n vnewk = [0.0]\n type = [\"ion\"]\n"
-        "[Boltzmann]\n add_Boltzmann_species = true\n Boltzmann_type = \"electrons\"\n tau_fac = 1.0\n"
-        "[Dissipation]\n closure_model = \"none\"\n hypercollisions = true\n";
+  // Alias refusal 1: if restart_to_file points to <stem>.partial.restart.nc, must refuse without overwriting!
+  const std::string alias_sentinel = "ALIAS_CHECKPOINT_DO_NOT_OVERWRITE";
+  write_binary_file(part_rst, alias_sentinel);
+  EXPECT_EQ(run_once([&](Parameters& p) { p.restart_to_file = part_rst; }), 1);
+  ASSERT_TRUE(std::filesystem::exists(part_rst));
+  EXPECT_EQ(read_binary_file(part_rst), alias_sentinel);
 
-    TempDeck deck(deck_str);
-    const std::string ord_rst = std::string(deck.stem()) + ".restart.nc";
-    const std::string part_rst = std::string(deck.stem()) + ".partial.restart.nc";
-    const std::string sentinel = "ORDINARY_CHECKPOINT_SENTINEL_UNTOUCHED";
-    {
-      std::ofstream out(ord_rst, std::ios::binary);
-      out << sentinel;
-    }
+  // Temp-name safety: restart_to_file == <stem>.partial.restart.nc.partial
+  // must NOT be truncated or removed by partial restart temp creation (exclusive mkstemp used).
+  const std::string old_tmp_path = part_rst + ".partial";
+  const std::string tmp_sentinel = "ORDINARY_AT_PFILE_DOT_PARTIAL_MUST_SURVIVE";
+  write_binary_file(old_tmp_path, tmp_sentinel);
+  std::filesystem::remove(part_rst);
+  EXPECT_EQ(run_once([&](Parameters& p) { p.restart_to_file = old_tmp_path; }), 2);
+  ASSERT_TRUE(std::filesystem::exists(old_tmp_path));
+  EXPECT_EQ(read_binary_file(old_tmp_path), tmp_sentinel);
+  ASSERT_TRUE(std::filesystem::exists(part_rst));
 
-    Parameters pars(0, 1, MPI_COMM_WORLD);
-    pars.parallel_io = false;
-    pars.get_nml_vars(deck.stem());
-    Grids grids(&pars);
-    Geometry* geo = init_geo(&pars, &grids);
-    const int rc = run_gx(&pars, &grids, geo);
-    delete geo;
+  // Active restart input alias refusal: resuming from restart_from_file == part_rst
+  // with distinct restart_to_file == ord_rst must refuse without modifying part_rst or ord_rst.
+  const std::string valid_part_bytes = read_binary_file(part_rst);
+  ASSERT_FALSE(valid_part_bytes.empty());
+  EXPECT_EQ(run_once([&](Parameters& p) {
+    p.restart = true;
+    p.restart_from_file = part_rst;
+    p.restart_to_file = ord_rst;
+  }), 1);
+  ASSERT_TRUE(std::filesystem::exists(part_rst));
+  ASSERT_TRUE(std::filesystem::exists(ord_rst));
+  EXPECT_EQ(read_binary_file(part_rst), valid_part_bytes);
+  EXPECT_EQ(read_binary_file(ord_rst), sentinel);
 
-    EXPECT_EQ(rc, 2);
-    // Ordinary checkpoint must remain byte-for-byte untouched.
-    {
-      std::ifstream in(ord_rst, std::ios::binary);
-      const std::string after((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-      EXPECT_EQ(after, sentinel);
-    }
-    // Separate partial restart file must exist and be a valid NetCDF checkpoint with G and time.
-    ASSERT_TRUE(std::filesystem::exists(part_rst));
-    int ncid = -1, gid = -1, tid = -1;
-    ASSERT_EQ(nc_open(part_rst.c_str(), NC_NOWRITE, &ncid), NC_NOERR);
-    EXPECT_EQ(nc_inq_varid(ncid, "G", &gid), NC_NOERR);
-    EXPECT_EQ(nc_inq_varid(ncid, "time", &tid), NC_NOERR);
-    nc_close(ncid);
+  // Pre-existing symlink at part_rst -> ord_rst must be refused, preserving both ord_rst bytes and symlink.
+  std::filesystem::remove(part_rst);
+  std::filesystem::create_symlink(ord_rst, part_rst);
+  EXPECT_EQ(run_once([](Parameters&) {}), 1);
+  ASSERT_TRUE(std::filesystem::is_symlink(part_rst));
+  ASSERT_TRUE(std::filesystem::exists(ord_rst));
+  EXPECT_EQ(read_binary_file(ord_rst), sentinel);
+}
 
-    // Alias refusal 1: if restart_to_file points to <stem>.partial.restart.nc, must refuse without overwriting!
-    const std::string alias_sentinel = "ALIAS_CHECKPOINT_DO_NOT_OVERWRITE";
-    {
-      std::ofstream out(part_rst, std::ios::binary);
-      out << alias_sentinel;
-    }
-    Parameters pars_alias(0, 1, MPI_COMM_WORLD);
-    pars_alias.parallel_io = false;
-    pars_alias.get_nml_vars(deck.stem());
-    pars_alias.restart_to_file = part_rst;
-    Grids grids_alias(&pars_alias);
-    Geometry* geo_alias = init_geo(&pars_alias, &grids_alias);
-    const int rc_alias = run_gx(&pars_alias, &grids_alias, geo_alias);
-    delete geo_alias;
-    EXPECT_EQ(rc_alias, 1);
-    ASSERT_TRUE(std::filesystem::exists(part_rst));
-    {
-      std::ifstream in(part_rst, std::ios::binary);
-      const std::string after((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-      EXPECT_EQ(after, alias_sentinel);
-    }
+TEST(EigensolverGPU, RunGxEmptyActiveKyReturnsExitCode3) {
+  const std::string deck_str =
+      "[Dimensions]\n"
+      " ntheta = 8\n nperiod = 1\n nky = 1\n nkx = 1\n nhermite = 4\n nlaguerre = 2\n nspecies = 1\n"
+      "[Domain]\n y0 = 10.0\n boundary = \"periodic\"\n"
+      "[Physics]\n beta = 0.0\n nonlinear_mode = false\n"
+      "[Time]\n dt = 0.02\n fixed_dt = true\n scheme = \"eigensolver\"\n"
+      "[Initialization]\n init_field = \"density\"\n init_amp = 1.0e-5\n"
+      "[Geometry]\n geo_option = \"slab\"\n shat = 0.0\n"
+      "[species]\n z = [1.0]\n mass = [1.0]\n dens = [1.0]\n temp = [1.0]\n"
+      " tprim = [0.0]\n fprim = [0.0]\n vnewk = [0.0]\n type = [\"ion\"]\n"
+      "[Boltzmann]\n add_Boltzmann_species = true\n Boltzmann_type = \"electrons\"\n tau_fac = 1.0\n";
 
-    // Temp-name safety: restart_to_file == <stem>.partial.restart.nc.partial
-    // must NOT be truncated or removed by partial restart temp creation (exclusive mkstemp used).
-    const std::string old_tmp_path = part_rst + ".partial";
-    const std::string tmp_sentinel = "ORDINARY_AT_PFILE_DOT_PARTIAL_MUST_SURVIVE";
-    {
-      std::ofstream out(old_tmp_path, std::ios::binary);
-      out << tmp_sentinel;
-    }
-    std::filesystem::remove(part_rst);
-    Parameters pars_tmpsafe(0, 1, MPI_COMM_WORLD);
-    pars_tmpsafe.parallel_io = false;
-    pars_tmpsafe.get_nml_vars(deck.stem());
-    pars_tmpsafe.restart_to_file = old_tmp_path;
-    Grids grids_tmpsafe(&pars_tmpsafe);
-    Geometry* geo_tmpsafe = init_geo(&pars_tmpsafe, &grids_tmpsafe);
-    const int rc_tmpsafe = run_gx(&pars_tmpsafe, &grids_tmpsafe, geo_tmpsafe);
-    delete geo_tmpsafe;
-    EXPECT_EQ(rc_tmpsafe, 2);
-    ASSERT_TRUE(std::filesystem::exists(old_tmp_path));
-    {
-      std::ifstream in(old_tmp_path, std::ios::binary);
-      const std::string after((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-      EXPECT_EQ(after, tmp_sentinel);
-    }
-    ASSERT_TRUE(std::filesystem::exists(part_rst));
-
-    // Active restart input alias refusal: resuming from restart_from_file == part_rst
-    // with distinct restart_to_file == ord_rst must refuse without modifying part_rst or ord_rst.
-    const std::string valid_part_bytes = [&]() {
-      std::ifstream in(part_rst, std::ios::binary);
-      return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    }();
-    ASSERT_FALSE(valid_part_bytes.empty());
-    Parameters pars_in_alias(0, 1, MPI_COMM_WORLD);
-    pars_in_alias.parallel_io = false;
-    pars_in_alias.get_nml_vars(deck.stem());
-    pars_in_alias.restart = true;
-    pars_in_alias.restart_from_file = part_rst;
-    pars_in_alias.restart_to_file = ord_rst;
-    Grids grids_in_alias(&pars_in_alias);
-    Geometry* geo_in_alias = init_geo(&pars_in_alias, &grids_in_alias);
-    const int rc_in_alias = run_gx(&pars_in_alias, &grids_in_alias, geo_in_alias);
-    delete geo_in_alias;
-    EXPECT_EQ(rc_in_alias, 1);
-    ASSERT_TRUE(std::filesystem::exists(part_rst));
-    ASSERT_TRUE(std::filesystem::exists(ord_rst));
-    {
-      std::ifstream in(part_rst, std::ios::binary);
-      const std::string after((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-      EXPECT_EQ(after, valid_part_bytes);
-    }
-    {
-      std::ifstream in(ord_rst, std::ios::binary);
-      const std::string after((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-      EXPECT_EQ(after, sentinel);
-    }
-
-    // Pre-existing symlink at part_rst -> ord_rst must be refused, preserving both ord_rst bytes and symlink.
-    std::filesystem::remove(part_rst);
-    std::filesystem::create_symlink(ord_rst, part_rst);
-    Parameters pars_sym(0, 1, MPI_COMM_WORLD);
-    pars_sym.parallel_io = false;
-    pars_sym.get_nml_vars(deck.stem());
-    Grids grids_sym(&pars_sym);
-    Geometry* geo_sym = init_geo(&pars_sym, &grids_sym);
-    const int rc_sym = run_gx(&pars_sym, &grids_sym, geo_sym);
-    delete geo_sym;
-    EXPECT_EQ(rc_sym, 1);
-    ASSERT_TRUE(std::filesystem::is_symlink(part_rst));
-    ASSERT_TRUE(std::filesystem::exists(ord_rst));
-    {
-      std::ifstream in(ord_rst, std::ios::binary);
-      const std::string after((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-      EXPECT_EQ(after, sentinel);
-    }
-  }
-
-  // 3. Empty active ky set (nky = 1, nkx = 1) must return exit code 3.
-  {
-    const std::string deck_str =
-        "[Dimensions]\n"
-        " ntheta = 8\n nperiod = 1\n nky = 1\n nkx = 1\n nhermite = 4\n nlaguerre = 2\n nspecies = 1\n"
-        "[Domain]\n y0 = 10.0\n boundary = \"periodic\"\n"
-        "[Physics]\n beta = 0.0\n nonlinear_mode = false\n"
-        "[Time]\n dt = 0.02\n fixed_dt = true\n scheme = \"eigensolver\"\n"
-        "[Initialization]\n init_field = \"density\"\n init_amp = 1.0e-5\n"
-        "[Geometry]\n geo_option = \"slab\"\n shat = 0.0\n"
-        "[species]\n z = [1.0]\n mass = [1.0]\n dens = [1.0]\n temp = [1.0]\n"
-        " tprim = [0.0]\n fprim = [0.0]\n vnewk = [0.0]\n type = [\"ion\"]\n"
-        "[Boltzmann]\n add_Boltzmann_species = true\n Boltzmann_type = \"electrons\"\n tau_fac = 1.0\n";
-
-    TempDeck deck(deck_str);
-    Parameters pars(0, 1, MPI_COMM_WORLD);
-    pars.parallel_io = false;
-    pars.get_nml_vars(deck.stem());
-    Grids grids(&pars);
-    Geometry* geo = init_geo(&pars, &grids);
-    const int rc = run_gx(&pars, &grids, geo);
-    delete geo;
-    EXPECT_EQ(rc, 3);
-  }
+  TempDeck deck(deck_str);
+  Parameters pars(0, 1, MPI_COMM_WORLD);
+  pars.parallel_io = false;
+  pars.get_nml_vars(deck.stem());
+  Grids grids(&pars);
+  Geometry* geo = init_geo(&pars, &grids);
+  const int rc = run_gx(&pars, &grids, geo);
+  delete geo;
+  EXPECT_EQ(rc, 3);
 }
 
 // GPU kernel for 9-mode RK4-damped counterexample (Nm = 9) that exercises the
@@ -845,56 +801,15 @@ class Scalar008Linear : public Linear {
   int naky_ = 0;
 };
 
-TEST(EigensolverGPU, TightTolDoubleFloatResidualRejectsFalseZero) {
-  // Choose dt = tau = 1e-7 so RK4(dt) leaves unit FP32 vector V[0] = (0.6f, 0.8f) invariant,
-  // driving direct verification on the FP32 vector g = (0.6f, 0.8f), Lg = f32(0.08f * g).
-  const std::string deck_str =
-      "[Dimensions]\n"
-      " ntheta = 1\n nperiod = 1\n nky = 2\n nkx = 1\n nhermite = 2\n nlaguerre = 1\n nspecies = 1\n"
-      "[Domain]\n y0 = 10.0\n boundary = \"periodic\"\n"
-      "[Physics]\n beta = 0.0\n nonlinear_mode = false\n"
-      "[Time]\n dt = 1.0e-7\n fixed_dt = true\n scheme = \"eigensolver\"\n"
-      "[Eigensolver]\n tol = 1.0e-10\n krylov_dim = 2\n max_restarts = 1\n tau = 1.0e-7\n"
-      "[Initialization]\n init_field = \"all\"\n init_amp = 1.0\n"
-      "[Geometry]\n geo_option = \"slab\"\n shat = 0.0\n"
-      "[species]\n z = [1.0]\n mass = [1.0]\n dens = [1.0]\n temp = [1.0]\n"
-      " tprim = [0.0]\n fprim = [0.0]\n vnewk = [0.0]\n type = [\"ion\"]\n"
-      "[Boltzmann]\n add_Boltzmann_species = true\n Boltzmann_type = \"electrons\"\n tau_fac = 1.0\n";
-
-  TempDeck deck(deck_str);
-  Parameters pars(0, 1, MPI_COMM_WORLD);
-  pars.parallel_io = false;
-  pars.get_nml_vars(deck.stem());
-  Grids grids(&pars);
-  grids.init_ks_and_coords();
-
-  Scalar008Linear linear(grids.Naky);
-  NoopSolver solver;
-  MomentsG G_sp(&pars, &grids, 0);
-  MomentsG* G_arr[1] = {&G_sp};
-  Fields fields(&pars, &grids);
-
-  // Exact stored FP32 vector g = (0.6f, 0.8f) (unit norm: 0.6^2 + 0.8^2 = 1.0).
-  std::vector<cuComplex> init_h(static_cast<std::size_t>(grids.Naky * 2), make_cuComplex(0.0f, 0.0f));
-  init_h[1 + 0 * grids.Naky] = make_cuComplex(0.6f, 0.0f);
-  init_h[1 + 1 * grids.Naky] = make_cuComplex(0.8f, 0.0f);
-  CP_TO_GPU(G_sp.G(), init_h.data(), init_h.size() * sizeof(cuComplex));
-
+TEST(EigensolverGPU, DirectRayleighKernelHandlesScalingAndFTZWitnesses) {
   // 1. Direct GPU kernel check on FP32 vector g = (0.6f, 0.8f), Lg = float32(0.08f * g):
   //    must match exact FP64 Rayleigh quotient 0.08000000077486033 and residuals
   //    abs_res = 2.44379039e-9, rel_res = 1.52736898e-8 (rejecting tol = 1e-10).
   {
     const float c = 0.08f;
-    const cuComplex g_h[2] = {make_cuComplex(0.6f, 0.0f), make_cuComplex(0.8f, 0.0f)};
-    const cuComplex Lg_h[2] = {make_cuComplex(c * g_h[0].x, 0.0f), make_cuComplex(c * g_h[1].x, 0.0f)};
-    cuComplex *g_d = nullptr, *Lg_d = nullptr;
-    checkCuda(cudaMalloc(&g_d, sizeof(g_h)));
-    checkCuda(cudaMalloc(&Lg_d, sizeof(Lg_h)));
-    CP_TO_GPU(g_d, g_h, sizeof(g_h));
-    CP_TO_GPU(Lg_d, Lg_h, sizeof(Lg_h));
-    const gx_eig::RayleighValidation rv = LinearEigensolver::evaluate_rayleigh_gpu(g_d, Lg_d, 2);
-    cudaFree(g_d);
-    cudaFree(Lg_d);
+    const std::vector<cuComplex> g_h = {make_cuComplex(0.6f, 0.0f), make_cuComplex(0.8f, 0.0f)};
+    const std::vector<cuComplex> Lg_h = {make_cuComplex(c * g_h[0].x, 0.0f), make_cuComplex(c * g_h[1].x, 0.0f)};
+    const gx_eig::RayleighValidation rv = eval_rayleigh_host_pair(g_h, Lg_h);
     ASSERT_TRUE(rv.valid);
     EXPECT_NEAR(rv.lambda.real(), 0.08000000077486033, 1.0e-15);
     EXPECT_NEAR(rv.abs_residual, 2.44379039e-9, 1.0e-13);
@@ -908,16 +823,9 @@ TEST(EigensolverGPU, TightTolDoubleFloatResidualRejectsFalseZero) {
   //     and falsely passes tol = 1e-23. Scaled GPU kernel must recover abs_res = 2^-70, rel_res = 1.0.
   {
     const float tiny = std::ldexp(1.0f, -70);
-    const cuComplex g_h[2] = {make_cuComplex(1.0f, 0.0f), make_cuComplex(0.0f, 0.0f)};
-    const cuComplex Lg_h[2] = {make_cuComplex(0.0f, 0.0f), make_cuComplex(tiny, 0.0f)};
-    cuComplex *g_d = nullptr, *Lg_d = nullptr;
-    checkCuda(cudaMalloc(&g_d, sizeof(g_h)));
-    checkCuda(cudaMalloc(&Lg_d, sizeof(Lg_h)));
-    CP_TO_GPU(g_d, g_h, sizeof(g_h));
-    CP_TO_GPU(Lg_d, Lg_h, sizeof(Lg_h));
-    const gx_eig::RayleighValidation rv = LinearEigensolver::evaluate_rayleigh_gpu(g_d, Lg_d, 2);
-    cudaFree(g_d);
-    cudaFree(Lg_d);
+    const std::vector<cuComplex> g_h = {make_cuComplex(1.0f, 0.0f), make_cuComplex(0.0f, 0.0f)};
+    const std::vector<cuComplex> Lg_h = {make_cuComplex(0.0f, 0.0f), make_cuComplex(tiny, 0.0f)};
+    const gx_eig::RayleighValidation rv = eval_rayleigh_host_pair(g_h, Lg_h);
     ASSERT_TRUE(rv.valid);
     EXPECT_NEAR(rv.lambda.real(), 0.0, 1.0e-30);
     EXPECT_NEAR(rv.lambda.imag(), 0.0, 1.0e-30);
@@ -933,16 +841,9 @@ TEST(EigensolverGPU, TightTolDoubleFloatResidualRejectsFalseZero) {
   //     Scaled GPU kernel must remain finite and recover abs_res = 2^70, rel_res = 1.0.
   {
     const float huge = std::ldexp(1.0f, 70);
-    const cuComplex g_h[2] = {make_cuComplex(1.0f, 0.0f), make_cuComplex(0.0f, 0.0f)};
-    const cuComplex Lg_h[2] = {make_cuComplex(0.0f, 0.0f), make_cuComplex(huge, 0.0f)};
-    cuComplex *g_d = nullptr, *Lg_d = nullptr;
-    checkCuda(cudaMalloc(&g_d, sizeof(g_h)));
-    checkCuda(cudaMalloc(&Lg_d, sizeof(Lg_h)));
-    CP_TO_GPU(g_d, g_h, sizeof(g_h));
-    CP_TO_GPU(Lg_d, Lg_h, sizeof(Lg_h));
-    const gx_eig::RayleighValidation rv = LinearEigensolver::evaluate_rayleigh_gpu(g_d, Lg_d, 2);
-    cudaFree(g_d);
-    cudaFree(Lg_d);
+    const std::vector<cuComplex> g_h = {make_cuComplex(1.0f, 0.0f), make_cuComplex(0.0f, 0.0f)};
+    const std::vector<cuComplex> Lg_h = {make_cuComplex(0.0f, 0.0f), make_cuComplex(huge, 0.0f)};
+    const gx_eig::RayleighValidation rv = eval_rayleigh_host_pair(g_h, Lg_h);
     ASSERT_TRUE(rv.valid);
     const double expected_abs = std::ldexp(1.0, 70);
     EXPECT_NEAR(rv.abs_residual, expected_abs, expected_abs * 1.0e-6);
@@ -956,19 +857,12 @@ TEST(EigensolverGPU, TightTolDoubleFloatResidualRejectsFalseZero) {
   //     (~0.16227766), and reject strict convergence at tol = m.
   {
     const float m = std::ldexp(1.0f, -126);
-    cuComplex g_h[16], Lg_h[16];
+    std::vector<cuComplex> g_h(16), Lg_h(16);
     for (int i = 0; i < 16; ++i) {
       g_h[i] = make_cuComplex(0.25f, 0.0f);
       Lg_h[i] = make_cuComplex((i < 8) ? m : (2.0f * m), 0.0f);
     }
-    cuComplex *g_d = nullptr, *Lg_d = nullptr;
-    checkCuda(cudaMalloc(&g_d, sizeof(g_h)));
-    checkCuda(cudaMalloc(&Lg_d, sizeof(Lg_h)));
-    CP_TO_GPU(g_d, g_h, sizeof(g_h));
-    CP_TO_GPU(Lg_d, Lg_h, sizeof(Lg_h));
-    const gx_eig::RayleighValidation rv = LinearEigensolver::evaluate_rayleigh_gpu(g_d, Lg_d, 16);
-    cudaFree(g_d);
-    cudaFree(Lg_d);
+    const gx_eig::RayleighValidation rv = eval_rayleigh_host_pair(g_h, Lg_h);
     ASSERT_TRUE(rv.valid);
     const double md = std::ldexp(1.0, -126);
     const double expected_lam = 6.0 * md;
@@ -982,28 +876,23 @@ TEST(EigensolverGPU, TightTolDoubleFloatResidualRejectsFalseZero) {
     EXPECT_GT(rv.rel_residual, md) << "tol = 2^-126 must NOT falsely pass";
     EXPECT_FALSE(rv.certifies_tolerance(md));
   }
+}
 
+TEST(EigensolverGPU, DirectRayleighKernelDeclinesUncertifiableTightTolerances) {
   // 1e. 17-component mixed-scale witness at tol = m = 2^-126:
   //     g = (1, 16 * 2^-103), Lg = (1, 16 * (2^-103 + m)), op_scale = 1 =>
   //     err_bound = sqrt(17) * 1e-12 * 1.0 >> m => strict certification MUST be declined!
   {
     const float m = std::ldexp(1.0f, -126);
     const float s = std::ldexp(1.0f, -103);
-    cuComplex g_h[17], Lg_h[17];
+    std::vector<cuComplex> g_h(17), Lg_h(17);
     g_h[0] = make_cuComplex(1.0f, 0.0f);
     Lg_h[0] = make_cuComplex(1.0f, 0.0f);
     for (int i = 1; i < 17; ++i) {
       g_h[i] = make_cuComplex(s, 0.0f);
       Lg_h[i] = make_cuComplex(s + m, 0.0f);
     }
-    cuComplex *g_d = nullptr, *Lg_d = nullptr;
-    checkCuda(cudaMalloc(&g_d, sizeof(g_h)));
-    checkCuda(cudaMalloc(&Lg_d, sizeof(Lg_h)));
-    CP_TO_GPU(g_d, g_h, sizeof(g_h));
-    CP_TO_GPU(Lg_d, Lg_h, sizeof(Lg_h));
-    const gx_eig::RayleighValidation rv = LinearEigensolver::evaluate_rayleigh_gpu(g_d, Lg_d, 17);
-    cudaFree(g_d);
-    cudaFree(Lg_d);
+    const gx_eig::RayleighValidation rv = eval_rayleigh_host_pair(g_h, Lg_h);
     ASSERT_TRUE(rv.valid);
     const double md = std::ldexp(1.0, -126);
     EXPECT_GT(rv.abs_err_bound, md);
@@ -1015,16 +904,9 @@ TEST(EigensolverGPU, TightTolDoubleFloatResidualRejectsFalseZero) {
   //     g = 0x1.6a09e6p-1f, Lg = 0x1.000002p-5f => DF/FTZ uncertainty ~1e-13 >> 1e-20 =>
   //     strict certification at tol = 1e-20 MUST be declined (while tol = 1e-6 certifies cleanly).
   {
-    const cuComplex g_h[1] = {make_cuComplex(0x1.6a09e6p-1f, 0.0f)};
-    const cuComplex Lg_h[1] = {make_cuComplex(0x1.000002p-5f, 0.0f)};
-    cuComplex *g_d = nullptr, *Lg_d = nullptr;
-    checkCuda(cudaMalloc(&g_d, sizeof(g_h)));
-    checkCuda(cudaMalloc(&Lg_d, sizeof(Lg_h)));
-    CP_TO_GPU(g_d, g_h, sizeof(g_h));
-    CP_TO_GPU(Lg_d, Lg_h, sizeof(Lg_h));
-    const gx_eig::RayleighValidation rv = LinearEigensolver::evaluate_rayleigh_gpu(g_d, Lg_d, 1);
-    cudaFree(g_d);
-    cudaFree(Lg_d);
+    const std::vector<cuComplex> g_h = {make_cuComplex(0x1.6a09e6p-1f, 0.0f)};
+    const std::vector<cuComplex> Lg_h = {make_cuComplex(0x1.000002p-5f, 0.0f)};
+    const gx_eig::RayleighValidation rv = eval_rayleigh_host_pair(g_h, Lg_h);
     ASSERT_TRUE(rv.valid);
     EXPECT_GT(rv.abs_err_bound, 1.0e-20);
     EXPECT_GT(rv.rel_err_bound, 1.0e-20);
@@ -1039,19 +921,14 @@ TEST(EigensolverGPU, TightTolDoubleFloatResidualRejectsFalseZero) {
   {
     const float m = std::ldexp(1.0f, -126);
     const float half_m = std::ldexp(1.0f, -127);
-    cuComplex g_h[17], Lg_h[17];
+    std::vector<cuComplex> g_h(17), Lg_h(17);
     g_h[0] = make_cuComplex(1.0f, 0.0f);
     Lg_h[0] = make_cuComplex(m, 0.0f);
     for (int i = 1; i < 17; ++i) {
       g_h[i] = make_cuComplex(0.0f, 0.0f);
       Lg_h[i] = make_cuComplex(half_m, 0.0f);
     }
-    cuComplex *g_d = nullptr, *Lg_d = nullptr;
-    checkCuda(cudaMalloc(&g_d, sizeof(g_h)));
-    checkCuda(cudaMalloc(&Lg_d, sizeof(Lg_h)));
-    CP_TO_GPU(g_d, g_h, sizeof(g_h));
-    CP_TO_GPU(Lg_d, Lg_h, sizeof(Lg_h));
-    const gx_eig::RayleighValidation rv = LinearEigensolver::evaluate_rayleigh_gpu(g_d, Lg_d, 17);
+    const gx_eig::RayleighValidation rv = eval_rayleigh_host_pair(g_h, Lg_h);
     ASSERT_TRUE(rv.valid);
     const double md = std::ldexp(1.0, -126);
     EXPECT_GT(rv.abs_err_bound, 4.0 * md);
@@ -1060,14 +937,17 @@ TEST(EigensolverGPU, TightTolDoubleFloatResidualRejectsFalseZero) {
 
     // Also test all-subnormal Lg = (0, 16 * m/2) where FTZ flushes max|Lg| to 0.
     Lg_h[0] = make_cuComplex(0.0f, 0.0f);
-    CP_TO_GPU(Lg_d, Lg_h, sizeof(Lg_h));
-    const gx_eig::RayleighValidation rv0 = LinearEigensolver::evaluate_rayleigh_gpu(g_d, Lg_d, 17);
-    cudaFree(g_d);
-    cudaFree(Lg_d);
+    const gx_eig::RayleighValidation rv0 = eval_rayleigh_host_pair(g_h, Lg_h);
     ASSERT_TRUE(rv0.valid);
     EXPECT_GT(rv0.abs_err_bound, 4.0 * md);
     EXPECT_FALSE(rv0.certifies_tolerance(md)) << "all-subnormal Lg witness must NOT certify tol = 2^-126";
   }
+}
+
+TEST(EigensolverGPU, EndToEndTightTolClassifiesRoundoffLimitedAndMatchesExactFP64) {
+  // Choose dt = tau = 1e-7 so RK4(dt) leaves unit FP32 vector V[0] = (0.6f, 0.8f) invariant,
+  // driving direct verification on the FP32 vector g = (0.6f, 0.8f), Lg = f32(0.08f * g).
+  TempDeck deck(make_scalar008_deck());
 
   // 1g. End-to-end LinearEigensolver::solve at ultra-tight tol = 1e-20 on exact unit eigenvector (1, 0):
   //     even with raw residual == 0 and ritz_res == 0, DF/FTZ uncertainty exceeds tol = 1e-20 so the
@@ -1101,6 +981,24 @@ TEST(EigensolverGPU, TightTolDoubleFloatResidualRejectsFalseZero) {
   // 2. End-to-end LinearEigensolver at tol = 1e-10 on Scalar008Linear:
   //    must NOT falsely report CONVERGED, and reported residuals must match exact FP64 residuals
   //    of the stored FP32 output eigenvector G_sp.
+  Parameters pars(0, 1, MPI_COMM_WORLD);
+  pars.parallel_io = false;
+  pars.get_nml_vars(deck.stem());
+  Grids grids(&pars);
+  grids.init_ks_and_coords();
+
+  Scalar008Linear linear(grids.Naky);
+  NoopSolver solver;
+  MomentsG G_sp(&pars, &grids, 0);
+  MomentsG* G_arr[1] = {&G_sp};
+  Fields fields(&pars, &grids);
+
+  // Exact stored FP32 vector g = (0.6f, 0.8f) (unit norm: 0.6^2 + 0.8^2 = 1.0).
+  std::vector<cuComplex> init_h(static_cast<std::size_t>(grids.Naky * 2), make_cuComplex(0.0f, 0.0f));
+  init_h[1 + 0 * grids.Naky] = make_cuComplex(0.6f, 0.0f);
+  init_h[1 + 1 * grids.Naky] = make_cuComplex(0.8f, 0.0f);
+  CP_TO_GPU(G_sp.G(), init_h.data(), init_h.size() * sizeof(cuComplex));
+
   LinearEigensolver eig(&linear, &solver, &pars, &grids);
   const EigensolverReport report = eig.solve(G_arr, &fields);
 

@@ -762,6 +762,1231 @@ struct DevBuf {
   DevBuf& operator=(const DevBuf&) = delete;
 };
 
+struct EigensolverConfig {
+  int nev = 1;
+  int krylov_dim = 0;
+  int keep_dim = 0;
+  int max_restarts = 1;
+  int n_sub = 4;
+  double dt_op = 0.0;
+  double tau = 0.0;
+  double tol = 0.0;
+  double fp32_op_floor = 0.0;
+};
+
+// Validate parameters and choose Krylov dimensions and substeps for Phi_tau = RK4_steps(tau).
+EigensolverConfig resolve_eigensolver_config(const Parameters* pars, std::size_t n_slice_global, double dt_op) {
+  if (!std::isfinite(dt_op) || !(dt_op > 0.0)) {
+    if (pars->iproc == 0) {
+      printf("Error: Linear Eigensolver requires finite positive dt_op (got %g).\n", dt_op);
+    }
+    exit(1);
+  }
+  if (pars->eig_nev != 1) {
+    if (pars->iproc == 0) {
+      printf("Error: [Eigensolver] nev = %d is not supported; only nev = 1 per ky is implemented.\n", pars->eig_nev);
+    }
+    exit(1);
+  }
+  if (n_slice_global < 2) {
+    if (pars->iproc == 0) {
+      printf("Error: Linear Eigensolver requires per-ky state dimension >= 2 (got %zu).\n", n_slice_global);
+    }
+    exit(1);
+  }
+
+  EigensolverConfig cfg;
+  cfg.nev = 1;
+  cfg.dt_op = dt_op;
+  const int max_dim_cap = static_cast<int>(std::min<std::size_t>(n_slice_global, 128));
+  if (pars->eig_krylov_dim > 0) {
+    if (pars->eig_krylov_dim < 2 || static_cast<std::size_t>(pars->eig_krylov_dim) > n_slice_global ||
+        pars->eig_krylov_dim > 128) {
+      if (pars->iproc == 0) {
+        printf("Error: [Eigensolver] krylov_dim = %d is out of valid range [2, %d] for state dimension %zu.\n",
+               pars->eig_krylov_dim, max_dim_cap, n_slice_global);
+      }
+      exit(1);
+    }
+  }
+  cfg.krylov_dim = (pars->eig_krylov_dim > 0) ? pars->eig_krylov_dim : std::min(32, max_dim_cap);
+  if (pars->eig_keep_dim > 0 && (pars->eig_keep_dim < cfg.nev || pars->eig_keep_dim >= cfg.krylov_dim)) {
+    if (pars->iproc == 0) {
+      printf("Error: [Eigensolver] keep_dim = %d is invalid for effective krylov_dim = %d (must satisfy 1 <= keep_dim < krylov_dim).\n",
+             pars->eig_keep_dim, cfg.krylov_dim);
+    }
+    exit(1);
+  }
+  cfg.keep_dim =
+      (pars->eig_keep_dim > 0) ? pars->eig_keep_dim : std::max(cfg.nev, std::min(cfg.krylov_dim / 2, cfg.nev + 10));
+  cfg.keep_dim = std::max(cfg.nev, std::min(cfg.keep_dim, cfg.krylov_dim - 1));
+  cfg.max_restarts = std::max(1, pars->eig_max_restarts);
+  cfg.tol = static_cast<double>(pars->eig_tol);
+
+  // Select exponential propagation window tau = n_sub * dt_op with strict overflow checking before int narrowing.
+  if (pars->eig_tau > 0.0f) {
+    const double ratio = static_cast<double>(pars->eig_tau) / dt_op;
+    const double max_int_d = static_cast<double>(std::numeric_limits<int>::max());
+    if (!std::isfinite(ratio) || ratio < 0.0 || ratio > max_int_d) {
+      if (pars->iproc == 0) {
+        printf("Error: [Eigensolver] tau / dt_op = %.6e exceeds valid 32-bit substep range [1, %d] (tau=%g, dt_op=%g).\n",
+               ratio, std::numeric_limits<int>::max(), pars->eig_tau, dt_op);
+      }
+      exit(1);
+    }
+    const long long raw_sub = std::llround(ratio);
+    if (raw_sub < 1LL || raw_sub > static_cast<long long>(std::numeric_limits<int>::max())) {
+      if (pars->iproc == 0) {
+        printf("Error: [Eigensolver] rounded substep count %lld is out of valid range [1, %d] (tau=%g, dt_op=%g).\n",
+               raw_sub, std::numeric_limits<int>::max(), pars->eig_tau, dt_op);
+      }
+      exit(1);
+    }
+    cfg.n_sub = static_cast<int>(raw_sub);
+  } else if (n_slice_global <= 16) {
+    cfg.n_sub = 4;
+  } else {
+    const double tau_target = (pars->vtmax > 5.0f) ? 0.25 : 1.00;
+    const double ratio = tau_target / dt_op;
+    if (!std::isfinite(ratio) || ratio > 1.0e9) {
+      cfg.n_sub = 420;
+    } else {
+      const long long raw_sub = std::llround(ratio);
+      cfg.n_sub = static_cast<int>(std::max(8LL, std::min(raw_sub, 420LL)));
+    }
+  }
+  cfg.tau = static_cast<double>(cfg.n_sub) * dt_op;
+
+  // Estimate FP32 linear operator roundoff floor: ||L||_op * eps_fp32 where ||L||_op ~= 2.785 / dt_op.
+  // Only engaged on large stiff grids where this floor exceeds the requested tolerance tol.
+  const double op_norm_est = 2.785 / std::max(1e-12, dt_op);
+  cfg.fp32_op_floor = op_norm_est * 1.1920929e-7;
+  return cfg;
+}
+
+class KrylovSchurWorkspace {
+ public:
+  using c64 = gx_eig::c64;
+  using ComplexMatrix = gx_eig::ComplexMatrix;
+
+  KrylovSchurWorkspace(Linear* linear, Solver* solver, Parameters* pars, Grids* grids, RungeKutta4& rk4,
+                       const EigensolverConfig& cfg, std::size_t p_elems, std::size_t n_slice_local,
+                       std::size_t n_slice_global, std::vector<unsigned char>& active_ky_h, EigensolverReport& report)
+      : linear_(linear),
+        solver_(solver),
+        pars_(pars),
+        grids_(grids),
+        rk4_(rk4),
+        cfg_(cfg),
+        naky_(grids->Naky),
+        nakx_(grids->Nakx),
+        nspecies_(grids->Nspecies),
+        p_elems_(p_elems),
+        n_slice_local_(n_slice_local),
+        n_slice_global_(n_slice_global),
+        basis_stride_(cfg.krylov_dim + 1),
+        n_chunks_(choose_n_chunks(n_slice_local)),
+        all_slices_elems_(static_cast<std::size_t>(naky_) * n_slice_local),
+        grid_p_(capped_grid_x(p_elems)),
+        grid_slice_(capped_grid_x(n_slice_local)),
+        G_work_owned_(static_cast<std::size_t>(nspecies_)),
+        LG_work_owned_(static_cast<std::size_t>(nspecies_)),
+        G_work_(static_cast<std::size_t>(nspecies_)),
+        LG_work_(static_cast<std::size_t>(nspecies_)),
+        fields_work_(pars, grids),
+        active_ky_h_(active_ky_h),
+        report_(report),
+        n_active_(report.active_modes),
+        gl_scales_h_(static_cast<std::size_t>(naky_), make_float2(1.0f, 1.0f)),
+        lambdas_df_h_(static_cast<std::size_t>(naky_)),
+        scales_h_(static_cast<std::size_t>(naky_), 0.0f),
+        r_scales_h_(static_cast<std::size_t>(naky_), 1.0f),
+        B_ky_(static_cast<std::size_t>(naky_), ComplexMatrix(cfg.krylov_dim, cfg.krylov_dim)),
+        beta_last_(static_cast<std::size_t>(naky_), 0.0),
+        best_res_ky_(static_cast<std::size_t>(naky_), std::numeric_limits<double>::infinity()),
+        has_saved_best_(static_cast<std::size_t>(naky_), 0),
+        saved_well_approx_(static_cast<std::size_t>(naky_), 0),
+        prev_lam_ky_(static_cast<std::size_t>(naky_), c64(std::numeric_limits<double>::quiet_NaN(), 0.0)),
+        mode_dim_(static_cast<std::size_t>(naky_), cfg.krylov_dim),
+        breakdown_ky_(static_cast<std::size_t>(naky_), 0),
+        T_ky_(static_cast<std::size_t>(naky_)),
+        Z_ky_(static_cast<std::size_t>(naky_)),
+        cand_y_B_(static_cast<std::size_t>(naky_)),
+        cand_ritz_res_(static_cast<std::size_t>(naky_)),
+        min_ritz_res_ky_(static_cast<std::size_t>(naky_), std::numeric_limits<double>::infinity()) {
+    for (int is = 0; is < nspecies_; ++is) {
+      const int is_glob = is + grids_->is_lo;
+      G_work_owned_[is] = std::make_unique<MomentsG>(pars_, grids_, is_glob);
+      LG_work_owned_[is] = std::make_unique<MomentsG>(pars_, grids_, is_glob);
+      G_work_[is] = G_work_owned_[is].get();
+      LG_work_[is] = LG_work_owned_[is].get();
+    }
+
+    V_basis_.allocate(static_cast<std::size_t>(naky_) * static_cast<std::size_t>(basis_stride_) * n_slice_local_);
+    V_tmp_.allocate(static_cast<std::size_t>(naky_) * static_cast<std::size_t>(std::max(cfg_.keep_dim, 1)) *
+                    n_slice_local_);
+    w_slices_.allocate(all_slices_elems_);
+    g_cand_slices_.allocate(all_slices_elems_);
+    Lg_slices_.allocate(all_slices_elems_);
+    g_win_slices_.allocate(all_slices_elems_);
+    g_best_slices_.allocate(all_slices_elems_);
+    checkCuda(cudaMemset(V_basis_.ptr, 0, V_basis_.count * sizeof(cuComplex)));
+    checkCuda(cudaMemset(V_tmp_.ptr, 0, V_tmp_.count * sizeof(cuComplex)));
+    checkCuda(cudaMemset(g_win_slices_.ptr, 0, all_slices_elems_ * sizeof(cuComplex)));
+    checkCuda(cudaMemset(g_best_slices_.ptr, 0, all_slices_elems_ * sizeof(cuComplex)));
+
+    active_ky_d_.allocate(static_cast<std::size_t>(naky_));
+    select_ky_d_.allocate(static_cast<std::size_t>(naky_));
+
+    dot_partials_d_.allocate(static_cast<std::size_t>(naky_) * static_cast<std::size_t>(cfg_.krylov_dim) *
+                             static_cast<std::size_t>(n_chunks_));
+    norm_partials_d_.allocate(static_cast<std::size_t>(naky_) * static_cast<std::size_t>(n_chunks_));
+    norm_partials2_d_.allocate(static_cast<std::size_t>(naky_) * static_cast<std::size_t>(n_chunks_));
+    gl_scales_d_.allocate(static_cast<std::size_t>(naky_));
+    coeffs_d_.allocate(static_cast<std::size_t>(naky_) * static_cast<std::size_t>(cfg_.krylov_dim));
+    z_mat_d_.allocate(static_cast<std::size_t>(naky_) * static_cast<std::size_t>(cfg_.krylov_dim) *
+                      static_cast<std::size_t>(std::max(cfg_.keep_dim, 1)));
+    lambdas_df_d_.allocate(static_cast<std::size_t>(naky_));
+    scales_d_.allocate(static_cast<std::size_t>(naky_));
+    r_max_partials_d_.allocate(static_cast<std::size_t>(naky_) * static_cast<std::size_t>(n_chunks_));
+    r_scales_d_.allocate(static_cast<std::size_t>(naky_));
+
+    dot_partials_h_.resize(dot_partials_d_.count);
+    norm_partials_h_.resize(norm_partials_d_.count);
+    norm_partials2_h_.resize(norm_partials2_d_.count);
+    coeffs_h_.resize(coeffs_d_.count);
+    z_mat_h_.resize(z_mat_d_.count);
+    r_max_partials_h_.assign(r_max_partials_d_.count, 0.0f);
+  }
+
+  KrylovSchurWorkspace(const KrylovSchurWorkspace&) = delete;
+  KrylovSchurWorkspace& operator=(const KrylovSchurWorkspace&) = delete;
+
+  int n_active() const { return n_active_; }
+
+  void begin_restart_cycle() {
+    std::fill(breakdown_ky_.begin(), breakdown_ky_.end(), 0);
+    std::fill(mode_dim_.begin(), mode_dim_.end(), cfg_.krylov_dim);
+  }
+
+  void initialize_basis(MomentsG** G);
+  bool expand_krylov_step(int j, int restart_idx);
+  bool select_schur_candidates(int cur_dim, int restart_idx, bool end_of_cycle,
+                               std::vector<unsigned char>& verify_mask_out);
+  void verify_candidates_direct(int cur_dim, int restart_idx, const std::vector<unsigned char>& verify_mask_h);
+  int compress_restart_basis(int restart_idx);
+  void finalize_and_report(MomentsG** G, Fields* fields);
+
+ private:
+  void upload_mask(const std::vector<unsigned char>& mask_h, DevBuf<unsigned char>& mask_d) {
+    CP_TO_GPU(mask_d.ptr, mask_h.data(), static_cast<std::size_t>(naky_));
+  }
+
+  void pack_state(MomentsG** src_G, cuComplex* dst_slices, const DevBuf<unsigned char>& mask_d) {
+    for (int is = 0; is < nspecies_; ++is) {
+      eig_kernels::pack_species_to_ky_slices<<<dim3(grid_p_, naky_), eig_kernels::kBlockThreads>>>(
+          src_G[is]->G(), dst_slices, mask_d.ptr, is, p_elems_, n_slice_local_, naky_, nakx_);
+    }
+  }
+
+  void unpack_state(const cuComplex* src_slices, MomentsG** dst_G, const DevBuf<unsigned char>& mask_d) {
+    for (int is = 0; is < nspecies_; ++is) {
+      eig_kernels::unpack_ky_slices_to_species<<<dim3(grid_p_, naky_), eig_kernels::kBlockThreads>>>(
+          src_slices, dst_G[is]->G(), mask_d.ptr, is, p_elems_, n_slice_local_, naky_, nakx_);
+    }
+  }
+
+  void compute_norms(const cuComplex* slices, const DevBuf<unsigned char>& mask_d, std::vector<double>& norms_out);
+  void compute_multi_dots(const cuComplex* basis_ptr, int vec_stride, const cuComplex* w_ptr, int k_vecs,
+                          const DevBuf<unsigned char>& mask_d, std::vector<c64>& dots_out);
+
+  void sync_counters() {
+    report_.total_matvecs = eval_counters_.total_matvecs;
+    report_.total_rk4_steps = eval_counters_.total_rk4_steps;
+    report_.total_rhs_evals = eval_counters_.total_rhs_evals;
+  }
+
+  void apply_L(MomentsG** in_G, MomentsG** out_G);
+  void apply_Phi_tau(const cuComplex* src_slices, cuComplex* dst_slices, const DevBuf<unsigned char>& mask_d, int steps);
+  void mark_mode_failed(int iky, int restart_idx);
+  void evaluate_rayleigh_batch(const std::vector<unsigned char>& eval_mask,
+                               std::vector<gx_eig::RayleighValidation>& rv_out,
+                               std::vector<unsigned char>& rv_mask_out);
+
+  Linear* linear_;
+  Solver* solver_;
+  Parameters* pars_;
+  Grids* grids_;
+  RungeKutta4& rk4_;
+  const EigensolverConfig& cfg_;
+  int naky_;
+  int nakx_;
+  int nspecies_;
+  std::size_t p_elems_;
+  std::size_t n_slice_local_;
+  std::size_t n_slice_global_;
+  int basis_stride_;
+  int n_chunks_;
+  std::size_t all_slices_elems_;
+  int grid_p_;
+  int grid_slice_;
+  std::vector<std::unique_ptr<MomentsG>> G_work_owned_;
+  std::vector<std::unique_ptr<MomentsG>> LG_work_owned_;
+  std::vector<MomentsG*> G_work_;
+  std::vector<MomentsG*> LG_work_;
+  Fields fields_work_;
+  std::vector<unsigned char>& active_ky_h_;
+  EigensolverReport& report_;
+  gx_eig::EvalCounterState eval_counters_;
+  int n_active_ = 0;
+
+  DevBuf<cuComplex> V_basis_, V_tmp_, w_slices_, g_cand_slices_, Lg_slices_, g_win_slices_, g_best_slices_;
+  DevBuf<unsigned char> active_ky_d_, select_ky_d_;
+  DevBuf<float4> dot_partials_d_, lambdas_df_d_;
+  DevBuf<float2> norm_partials_d_, norm_partials2_d_, gl_scales_d_;
+  DevBuf<cuComplex> coeffs_d_, z_mat_d_;
+  DevBuf<float> scales_d_, r_max_partials_d_, r_scales_d_;
+
+  std::vector<float4> dot_partials_h_;
+  std::vector<float2> norm_partials_h_;
+  std::vector<float2> norm_partials2_h_;
+  std::vector<float2> gl_scales_h_;
+  std::vector<cuComplex> coeffs_h_;
+  std::vector<cuComplex> z_mat_h_;
+  std::vector<float4> lambdas_df_h_;
+  std::vector<float> scales_h_;
+  std::vector<float> r_max_partials_h_;
+  std::vector<float> r_scales_h_;
+
+  std::vector<ComplexMatrix> B_ky_;
+  std::vector<double> beta_last_;
+  std::vector<double> best_res_ky_;
+  std::vector<unsigned char> has_saved_best_;
+  std::vector<unsigned char> saved_well_approx_;
+  std::vector<c64> prev_lam_ky_;
+  std::vector<int> mode_dim_;
+  std::vector<unsigned char> breakdown_ky_;
+  std::vector<ComplexMatrix> T_ky_;
+  std::vector<ComplexMatrix> Z_ky_;
+  std::vector<std::vector<std::vector<c64>>> cand_y_B_;
+  std::vector<std::vector<double>> cand_ritz_res_;
+  std::vector<double> min_ritz_res_ky_;
+  std::vector<c64> dots_h_;
+  std::vector<double> w_norms_h_;
+};
+
+void KrylovSchurWorkspace::compute_norms(const cuComplex* slices, const DevBuf<unsigned char>& mask_d,
+                                         std::vector<double>& norms_out) {
+  eig_kernels::batched_norm2_dd<<<dim3(n_chunks_, naky_), eig_kernels::kBlockThreads>>>(
+      slices, mask_d.ptr, norm_partials_d_.ptr, n_slice_local_, n_chunks_);
+  CP_TO_CPU(norm_partials_h_.data(), norm_partials_d_.ptr, norm_partials_d_.count * sizeof(float2));
+  norms_out.assign(static_cast<std::size_t>(naky_), 0.0);
+  for (int iky = 0; iky < naky_; ++iky) {
+    double s = 0.0;
+    const std::size_t base = static_cast<std::size_t>(iky) * static_cast<std::size_t>(n_chunks_);
+    for (int c = 0; c < n_chunks_; ++c) {
+      s += static_cast<double>(norm_partials_h_[base + c].x) + static_cast<double>(norm_partials_h_[base + c].y);
+    }
+    norms_out[iky] = s;
+  }
+  if (grids_->nprocs > 1) {
+    MPI_Allreduce(MPI_IN_PLACE, norms_out.data(), naky_, MPI_DOUBLE, MPI_SUM, pars_->mpcom);
+  }
+  for (int iky = 0; iky < naky_; ++iky) {
+    const double s = norms_out[iky];
+    if (!std::isfinite(s) || s < 0.0) {
+      norms_out[iky] = std::numeric_limits<double>::quiet_NaN();
+    } else {
+      norms_out[iky] = std::sqrt(s);
+    }
+  }
+}
+
+void KrylovSchurWorkspace::compute_multi_dots(const cuComplex* basis_ptr, int vec_stride, const cuComplex* w_ptr,
+                                              int k_vecs, const DevBuf<unsigned char>& mask_d,
+                                              std::vector<c64>& dots_out) {
+  eig_kernels::batched_multi_dot_dd<<<dim3(n_chunks_, k_vecs, naky_), eig_kernels::kBlockThreads>>>(
+      basis_ptr, w_ptr, mask_d.ptr, dot_partials_d_.ptr, k_vecs, vec_stride, n_slice_local_, n_chunks_);
+  const std::size_t n_partials =
+      static_cast<std::size_t>(naky_) * static_cast<std::size_t>(k_vecs) * static_cast<std::size_t>(n_chunks_);
+  CP_TO_CPU(dot_partials_h_.data(), dot_partials_d_.ptr, n_partials * sizeof(float4));
+
+  std::vector<double> flat_ri(static_cast<std::size_t>(naky_) * static_cast<std::size_t>(k_vecs) * 2, 0.0);
+  for (int iky = 0; iky < naky_; ++iky) {
+    for (int iv = 0; iv < k_vecs; ++iv) {
+      double re = 0.0, im = 0.0;
+      const std::size_t base =
+          (static_cast<std::size_t>(iky) * static_cast<std::size_t>(k_vecs) + static_cast<std::size_t>(iv)) *
+          static_cast<std::size_t>(n_chunks_);
+      for (int c = 0; c < n_chunks_; ++c) {
+        const float4 p = dot_partials_h_[base + c];
+        re += static_cast<double>(p.x) + static_cast<double>(p.y);
+        im += static_cast<double>(p.z) + static_cast<double>(p.w);
+      }
+      const std::size_t idx =
+          static_cast<std::size_t>(iky) * static_cast<std::size_t>(k_vecs) + static_cast<std::size_t>(iv);
+      flat_ri[2 * idx] = re;
+      flat_ri[2 * idx + 1] = im;
+    }
+  }
+  if (grids_->nprocs > 1) {
+    MPI_Allreduce(MPI_IN_PLACE, flat_ri.data(), naky_ * k_vecs * 2, MPI_DOUBLE, MPI_SUM, pars_->mpcom);
+  }
+  dots_out.resize(static_cast<std::size_t>(naky_) * static_cast<std::size_t>(k_vecs));
+  for (std::size_t idx = 0; idx < dots_out.size(); ++idx) {
+    dots_out[idx] = c64(flat_ri[2 * idx], flat_ri[2 * idx + 1]);
+  }
+}
+
+void KrylovSchurWorkspace::apply_L(MomentsG** in_G, MomentsG** out_G) {
+  solver_->fieldSolve(in_G, &fields_work_);
+  for (int is = 0; is < nspecies_; ++is) {
+    in_G[is]->sync();
+    out_G[is]->set_zero();
+    in_G[is]->wait_sync();
+    linear_->rhs(in_G[is], &fields_work_, out_G[is], StepArg<double>(cfg_.dt_op));
+  }
+  if (!gx_eig::record_direct_rhs(eval_counters_, 1)) {
+    if (pars_->iproc == 0) printf("Error: Linear Eigensolver RHS evaluation counter overflowed int64.\n");
+    exit(1);
+  }
+  sync_counters();
+}
+
+void KrylovSchurWorkspace::apply_Phi_tau(const cuComplex* src_slices, cuComplex* dst_slices,
+                                         const DevBuf<unsigned char>& mask_d, int steps) {
+  unpack_state(src_slices, G_work_.data(), mask_d);
+  solver_->fieldSolve(G_work_.data(), &fields_work_);
+  double t_dummy = 0.0;
+  for (int s = 0; s < steps; ++s) {
+    rk4_.advance(&t_dummy, G_work_.data(), &fields_work_);
+  }
+  pack_state(G_work_.data(), dst_slices, mask_d);
+  if (!gx_eig::record_rk4_propagation(eval_counters_, static_cast<std::int64_t>(steps))) {
+    if (pars_->iproc == 0) printf("Error: Linear Eigensolver evaluation counter overflowed int64.\n");
+    exit(1);
+  }
+  sync_counters();
+}
+
+void KrylovSchurWorkspace::mark_mode_failed(int iky, int restart_idx) {
+  auto& mode = report_.modes[iky];
+  mode.status = gx_eig::EigenModeStatus::FAILED;
+  mode.converged = false;
+  mode.roundoff_limited = false;
+  mode.prop_converged = false;
+  mode.failed = true;
+  mode.rhs_evals = report_.total_rhs_evals;
+  mode.restarts = restart_idx;
+  if (active_ky_h_[iky]) {
+    active_ky_h_[iky] = 0;
+    --n_active_;
+  }
+}
+
+void KrylovSchurWorkspace::initialize_basis(MomentsG** G) {
+  // Pack initial condition G, seed any zero active ky slice, and normalize.
+  upload_mask(active_ky_h_, active_ky_d_);
+  pack_state(G, w_slices_.ptr, active_ky_d_);
+  std::vector<double> init_norms;
+  compute_norms(w_slices_.ptr, active_ky_d_, init_norms);
+
+  std::vector<unsigned char> seed_mask_h(static_cast<std::size_t>(naky_), 0);
+  bool any_seed = false;
+  for (int iky = 0; iky < naky_; ++iky) {
+    if (!active_ky_h_[iky]) continue;
+    if (!std::isfinite(init_norms[iky])) {
+      mark_mode_failed(iky, 0);
+    } else if (init_norms[iky] <= 1.0e-30) {
+      seed_mask_h[iky] = 1;
+      any_seed = true;
+    }
+  }
+  upload_mask(active_ky_h_, active_ky_d_);
+  if (any_seed) {
+    upload_mask(seed_mask_h, select_ky_d_);
+    eig_kernels::batched_seed_slices<<<dim3(grid_slice_, naky_), eig_kernels::kBlockThreads>>>(
+        w_slices_.ptr, select_ky_d_.ptr, p_elems_, n_slice_local_, nakx_, pars_->random_seed + 1337u);
+    compute_norms(w_slices_.ptr, active_ky_d_, init_norms);
+  }
+  for (int iky = 0; iky < naky_; ++iky) {
+    if (active_ky_h_[iky] && (!std::isfinite(init_norms[iky]) || !(init_norms[iky] > 1.0e-30))) {
+      mark_mode_failed(iky, 0);
+    }
+    scales_h_[iky] = (active_ky_h_[iky] && std::isfinite(init_norms[iky]) && init_norms[iky] > 1.0e-30)
+                         ? static_cast<float>(1.0 / init_norms[iky])
+                         : 0.0f;
+  }
+  upload_mask(active_ky_h_, active_ky_d_);
+  CP_TO_GPU(scales_d_.ptr, scales_h_.data(), static_cast<std::size_t>(naky_) * sizeof(float));
+  eig_kernels::batched_scale_slices_inplace<<<dim3(grid_slice_, naky_), eig_kernels::kBlockThreads>>>(
+      w_slices_.ptr, scales_d_.ptr, active_ky_d_.ptr, n_slice_local_);
+
+  // One smoothing application of Phi_tau on extended grids to filter high-m initial transients before building V_0.
+  if (n_slice_global_ > 16 && n_active_ > 0) {
+    apply_Phi_tau(w_slices_.ptr, g_cand_slices_.ptr, active_ky_d_, cfg_.n_sub);
+    std::vector<double> smooth_norms;
+    compute_norms(g_cand_slices_.ptr, active_ky_d_, smooth_norms);
+    for (int iky = 0; iky < naky_; ++iky) {
+      if (active_ky_h_[iky] && (!std::isfinite(smooth_norms[iky]) || !(smooth_norms[iky] > 1.0e-30))) {
+        mark_mode_failed(iky, 0);
+      }
+      scales_h_[iky] = (active_ky_h_[iky] && std::isfinite(smooth_norms[iky]) && smooth_norms[iky] > 1.0e-30)
+                           ? static_cast<float>(1.0 / smooth_norms[iky])
+                           : 0.0f;
+    }
+    upload_mask(active_ky_h_, active_ky_d_);
+    CP_TO_GPU(scales_d_.ptr, scales_h_.data(), static_cast<std::size_t>(naky_) * sizeof(float));
+    eig_kernels::batched_scale_to_basis<<<dim3(grid_slice_, naky_), eig_kernels::kBlockThreads>>>(
+        g_cand_slices_.ptr, V_basis_.ptr, scales_d_.ptr, active_ky_d_.ptr, 0, basis_stride_, n_slice_local_);
+  } else if (n_active_ > 0) {
+    for (int iky = 0; iky < naky_; ++iky) scales_h_[iky] = active_ky_h_[iky] ? 1.0f : 0.0f;
+    CP_TO_GPU(scales_d_.ptr, scales_h_.data(), static_cast<std::size_t>(naky_) * sizeof(float));
+    eig_kernels::batched_scale_to_basis<<<dim3(grid_slice_, naky_), eig_kernels::kBlockThreads>>>(
+        w_slices_.ptr, V_basis_.ptr, scales_d_.ptr, active_ky_d_.ptr, 0, basis_stride_, n_slice_local_);
+  }
+}
+
+void KrylovSchurWorkspace::evaluate_rayleigh_batch(const std::vector<unsigned char>& eval_mask,
+                                                   std::vector<gx_eig::RayleighValidation>& rv_out,
+                                                   std::vector<unsigned char>& rv_mask_out) {
+  rv_out.assign(static_cast<std::size_t>(naky_), gx_eig::RayleighValidation{});
+  rv_mask_out.assign(static_cast<std::size_t>(naky_), 0);
+
+  const std::size_t n_part = static_cast<std::size_t>(naky_) * static_cast<std::size_t>(n_chunks_);
+  // Pass 1: scale-invariant max-abs of g and Lg across ranks (prevents FTZ flush or FP32 overflow on squaring).
+  eig_kernels::batched_rayleigh_maxabs<<<dim3(n_chunks_, naky_), eig_kernels::kBlockThreads>>>(
+      g_cand_slices_.ptr, Lg_slices_.ptr, select_ky_d_.ptr, norm_partials_d_.ptr, n_slice_local_, n_chunks_);
+  CP_TO_CPU(norm_partials_h_.data(), norm_partials_d_.ptr, n_part * sizeof(float2));
+
+  std::vector<double> max_gl_buf(static_cast<std::size_t>(naky_) * 2, 0.0);
+  std::vector<int> nonfinite_gl(static_cast<std::size_t>(naky_), 0);
+  for (int iky = 0; iky < naky_; ++iky) {
+    if (!eval_mask[iky]) continue;
+    const std::size_t base = static_cast<std::size_t>(iky) * static_cast<std::size_t>(n_chunks_);
+    double mg = 0.0, ml = 0.0;
+    for (int c = 0; c < n_chunks_; ++c) {
+      mg = host_max_propagate_nonfinite(mg, static_cast<double>(norm_partials_h_[base + c].x));
+      ml = host_max_propagate_nonfinite(ml, static_cast<double>(norm_partials_h_[base + c].y));
+    }
+    if (!std::isfinite(mg) || !std::isfinite(ml)) {
+      nonfinite_gl[iky] = 1;
+      max_gl_buf[2 * iky + 0] = 0.0;
+      max_gl_buf[2 * iky + 1] = 0.0;
+    } else {
+      max_gl_buf[2 * iky + 0] = mg;
+      max_gl_buf[2 * iky + 1] = ml;
+    }
+  }
+  if (grids_->nprocs > 1) {
+    MPI_Allreduce(MPI_IN_PLACE, max_gl_buf.data(), naky_ * 2, MPI_DOUBLE, MPI_MAX, pars_->mpcom);
+    MPI_Allreduce(MPI_IN_PLACE, nonfinite_gl.data(), naky_, MPI_INT, MPI_MAX, pars_->mpcom);
+  }
+
+  std::vector<int> shift_g_vec(static_cast<std::size_t>(naky_), 0);
+  std::vector<int> shift_l_vec(static_cast<std::size_t>(naky_), 0);
+  for (int iky = 0; iky < naky_; ++iky) {
+    if (!eval_mask[iky] || nonfinite_gl[iky] != 0) {
+      gl_scales_h_[iky] = make_float2(1.0f, 1.0f);
+      continue;
+    }
+    float sg = 1.0f, sl = 1.0f;
+    choose_pow2_scale(max_gl_buf[2 * iky + 0], shift_g_vec[iky], sg);
+    choose_pow2_scale(max_gl_buf[2 * iky + 1], shift_l_vec[iky], sl);
+    gl_scales_h_[iky] = make_float2(sg, sl);
+  }
+  CP_TO_GPU(gl_scales_d_.ptr, gl_scales_h_.data(), static_cast<std::size_t>(naky_) * sizeof(float2));
+
+  // Pass 2: power-of-two-scaled double-float Rayleigh reductions.
+  eig_kernels::batched_rayleigh_dd<<<dim3(n_chunks_, naky_), eig_kernels::kBlockThreads>>>(
+      g_cand_slices_.ptr, Lg_slices_.ptr, gl_scales_d_.ptr, select_ky_d_.ptr, dot_partials_d_.ptr,
+      norm_partials_d_.ptr, norm_partials2_d_.ptr, n_slice_local_, n_chunks_);
+  CP_TO_CPU(dot_partials_h_.data(), dot_partials_d_.ptr, n_part * sizeof(float4));
+  CP_TO_CPU(norm_partials_h_.data(), norm_partials_d_.ptr, n_part * sizeof(float2));
+  CP_TO_CPU(norm_partials2_h_.data(), norm_partials2_d_.ptr, n_part * sizeof(float2));
+
+  std::vector<double> ray_buf(static_cast<std::size_t>(naky_) * 4, 0.0);
+  for (int iky = 0; iky < naky_; ++iky) {
+    if (!eval_mask[iky]) continue;
+    const std::size_t base = static_cast<std::size_t>(iky) * static_cast<std::size_t>(n_chunks_);
+    double re = 0.0, im = 0.0, gg = 0.0, ll = 0.0;
+    for (int c = 0; c < n_chunks_; ++c) {
+      re += static_cast<double>(dot_partials_h_[base + c].x) + static_cast<double>(dot_partials_h_[base + c].y);
+      im += static_cast<double>(dot_partials_h_[base + c].z) + static_cast<double>(dot_partials_h_[base + c].w);
+      gg += static_cast<double>(norm_partials_h_[base + c].x) + static_cast<double>(norm_partials_h_[base + c].y);
+      ll += static_cast<double>(norm_partials2_h_[base + c].x) + static_cast<double>(norm_partials2_h_[base + c].y);
+    }
+    ray_buf[4 * iky + 0] = re;
+    ray_buf[4 * iky + 1] = im;
+    ray_buf[4 * iky + 2] = gg;
+    ray_buf[4 * iky + 3] = ll;
+  }
+  if (grids_->nprocs > 1) {
+    MPI_Allreduce(MPI_IN_PLACE, ray_buf.data(), naky_ * 4, MPI_DOUBLE, MPI_SUM, pars_->mpcom);
+  }
+
+  std::vector<unsigned char> res_mask(static_cast<std::size_t>(naky_), 0);
+  std::vector<int> shift_pre_vec(static_cast<std::size_t>(naky_), 0);
+  std::vector<double> max_term_vec(static_cast<std::size_t>(naky_), 0.0);
+  bool any_res = false;
+  for (int iky = 0; iky < naky_; ++iky) {
+    lambdas_df_h_[iky] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (!eval_mask[iky] || nonfinite_gl[iky] != 0) continue;
+    ray_buf[4 * iky + 0] = std::ldexp(ray_buf[4 * iky + 0], -(shift_g_vec[iky] + shift_l_vec[iky]));
+    ray_buf[4 * iky + 1] = std::ldexp(ray_buf[4 * iky + 1], -(shift_g_vec[iky] + shift_l_vec[iky]));
+    ray_buf[4 * iky + 2] = std::ldexp(ray_buf[4 * iky + 2], -2 * shift_g_vec[iky]);
+    ray_buf[4 * iky + 3] = std::ldexp(ray_buf[4 * iky + 3], -2 * shift_l_vec[iky]);
+    const double re = ray_buf[4 * iky + 0];
+    const double im = ray_buf[4 * iky + 1];
+    const double gg = ray_buf[4 * iky + 2];
+    const double ll = ray_buf[4 * iky + 3];
+    if (!std::isfinite(re) || !std::isfinite(im) || !std::isfinite(gg) || !(gg > 0.0) ||
+        !(std::sqrt(gg) > 1.0e-30) || !std::isfinite(ll) || ll < 0.0) {
+      continue;
+    }
+    const double lam_re = re / gg;
+    const double lam_im = im / gg;
+    if (!std::isfinite(lam_re) || !std::isfinite(lam_im)) continue;
+    const double max_term = std::max(max_gl_buf[2 * iky + 1], std::hypot(lam_re, lam_im) * max_gl_buf[2 * iky + 0]);
+    max_term_vec[iky] = max_term;
+    float sp = 1.0f;
+    choose_pow2_scale(max_term, shift_pre_vec[iky], sp);
+    gl_scales_h_[iky] = make_float2(gl_scales_h_[iky].x, sp);
+
+    const double lam_re_s = std::ldexp(lam_re, shift_pre_vec[iky] - shift_g_vec[iky]);
+    const double lam_im_s = std::ldexp(lam_im, shift_pre_vec[iky] - shift_g_vec[iky]);
+    const float re_hi = static_cast<float>(lam_re_s);
+    const float re_lo = static_cast<float>(lam_re_s - static_cast<double>(re_hi));
+    const float im_hi = static_cast<float>(lam_im_s);
+    const float im_lo = static_cast<float>(lam_im_s - static_cast<double>(im_hi));
+    if (!std::isfinite(re_hi) || !std::isfinite(re_lo) || !std::isfinite(im_hi) || !std::isfinite(im_lo)) {
+      continue;
+    }
+    lambdas_df_h_[iky] = make_float4(re_hi, re_lo, im_hi, im_lo);
+    res_mask[iky] = 1;
+    any_res = true;
+  }
+  if (!any_res) return;
+
+  upload_mask(res_mask, select_ky_d_);
+  CP_TO_GPU(gl_scales_d_.ptr, gl_scales_h_.data(), static_cast<std::size_t>(naky_) * sizeof(float2));
+  CP_TO_GPU(lambdas_df_d_.ptr, lambdas_df_h_.data(), static_cast<std::size_t>(naky_) * sizeof(float4));
+
+  // Residual Pass 1: max-abs of pre-scaled double-float (s_pre*Lg - lam_s*(s_g*g)) across ranks.
+  eig_kernels::batched_residual_maxabs_dd<<<dim3(n_chunks_, naky_), eig_kernels::kBlockThreads>>>(
+      g_cand_slices_.ptr, Lg_slices_.ptr, lambdas_df_d_.ptr, gl_scales_d_.ptr, select_ky_d_.ptr, r_max_partials_d_.ptr,
+      n_slice_local_, n_chunks_);
+  CP_TO_CPU(r_max_partials_h_.data(), r_max_partials_d_.ptr, n_part * sizeof(float));
+
+  std::vector<double> max_r_vec(static_cast<std::size_t>(naky_), 0.0);
+  std::vector<int> nonfinite_r(static_cast<std::size_t>(naky_), 0);
+  for (int iky = 0; iky < naky_; ++iky) {
+    if (!res_mask[iky]) continue;
+    const std::size_t base = static_cast<std::size_t>(iky) * static_cast<std::size_t>(n_chunks_);
+    double mr = 0.0;
+    for (int c = 0; c < n_chunks_; ++c) {
+      mr = host_max_propagate_nonfinite(mr, static_cast<double>(r_max_partials_h_[base + c]));
+    }
+    if (!std::isfinite(mr)) {
+      nonfinite_r[iky] = 1;
+      max_r_vec[iky] = 0.0;
+    } else {
+      max_r_vec[iky] = mr;
+    }
+  }
+  if (grids_->nprocs > 1) {
+    MPI_Allreduce(MPI_IN_PLACE, max_r_vec.data(), naky_, MPI_DOUBLE, MPI_MAX, pars_->mpcom);
+    MPI_Allreduce(MPI_IN_PLACE, nonfinite_r.data(), naky_, MPI_INT, MPI_MAX, pars_->mpcom);
+  }
+
+  std::vector<int> shift_r_vec(static_cast<std::size_t>(naky_), 0);
+  std::vector<unsigned char> res_sq_mask(static_cast<std::size_t>(naky_), 0);
+  bool any_res_sq = false;
+  for (int iky = 0; iky < naky_; ++iky) {
+    r_scales_h_[iky] = 1.0f;
+    if (!res_mask[iky] || nonfinite_r[iky] != 0) continue;
+    if (max_r_vec[iky] > 0.0) {
+      choose_pow2_scale(max_r_vec[iky], shift_r_vec[iky], r_scales_h_[iky]);
+      res_sq_mask[iky] = 1;
+      any_res_sq = true;
+    }
+  }
+
+  std::vector<double> res2_vec(static_cast<std::size_t>(naky_), 0.0);
+  if (any_res_sq) {
+    upload_mask(res_sq_mask, select_ky_d_);
+    CP_TO_GPU(r_scales_d_.ptr, r_scales_h_.data(), static_cast<std::size_t>(naky_) * sizeof(float));
+    eig_kernels::batched_residual_norm2_dd<<<dim3(n_chunks_, naky_), eig_kernels::kBlockThreads>>>(
+        g_cand_slices_.ptr, Lg_slices_.ptr, lambdas_df_d_.ptr, gl_scales_d_.ptr, r_scales_d_.ptr, select_ky_d_.ptr,
+        norm_partials_d_.ptr, n_slice_local_, n_chunks_);
+    CP_TO_CPU(norm_partials_h_.data(), norm_partials_d_.ptr, n_part * sizeof(float2));
+
+    for (int iky = 0; iky < naky_; ++iky) {
+      if (!res_sq_mask[iky]) continue;
+      const std::size_t base = static_cast<std::size_t>(iky) * static_cast<std::size_t>(n_chunks_);
+      double s = 0.0;
+      for (int c = 0; c < n_chunks_; ++c) {
+        s += static_cast<double>(norm_partials_h_[base + c].x) + static_cast<double>(norm_partials_h_[base + c].y);
+      }
+      res2_vec[iky] = s;
+    }
+    if (grids_->nprocs > 1) {
+      MPI_Allreduce(MPI_IN_PLACE, res2_vec.data(), naky_, MPI_DOUBLE, MPI_SUM, pars_->mpcom);
+    }
+    for (int iky = 0; iky < naky_; ++iky) {
+      if (res_sq_mask[iky]) {
+        res2_vec[iky] = std::ldexp(res2_vec[iky], -2 * (shift_pre_vec[iky] + shift_r_vec[iky]));
+      }
+    }
+  }
+  for (int iky = 0; iky < naky_; ++iky) {
+    if (res_mask[iky] && nonfinite_r[iky] != 0) {
+      res2_vec[iky] = std::numeric_limits<double>::quiet_NaN();
+    }
+    if (!res_mask[iky]) continue;
+    rv_out[iky] = gx_eig::validate_rayleigh_reductions(
+        ray_buf[4 * iky + 0], ray_buf[4 * iky + 1], ray_buf[4 * iky + 2], ray_buf[4 * iky + 3], res2_vec[iky],
+        1.0e-30, max_term_vec[iky], n_slice_global_, grids_->nprocs);
+    if (rv_out[iky].valid) rv_mask_out[iky] = 1;
+  }
+}
+
+// Verify candidate Schur Ritz modes directly against L for all ky in verify_mask_h,
+// ranking well-approximated Ritz candidates by physical growth rate Re(<g, L g>/<g, g>).
+void KrylovSchurWorkspace::verify_candidates_direct(int cur_dim, int restart_idx,
+                                                    const std::vector<unsigned char>& verify_mask_h) {
+  int max_cands = 0;
+  for (int iky = 0; iky < naky_; ++iky) {
+    if (verify_mask_h[iky]) {
+      max_cands = std::max(max_cands, static_cast<int>(cand_y_B_[iky].size()));
+    }
+  }
+  if (max_cands == 0) return;
+
+  std::vector<unsigned char> has_winner(static_cast<std::size_t>(naky_), 0);
+  std::vector<unsigned char> winner_well_approx(static_cast<std::size_t>(naky_), 0);
+  std::vector<gx_eig::RayleighValidation> winner_eval(static_cast<std::size_t>(naky_));
+  std::vector<double> winner_ritz(static_cast<std::size_t>(naky_), std::numeric_limits<double>::infinity());
+
+  for (int cand = 0; cand < max_cands; ++cand) {
+    std::vector<unsigned char> cand_mask(static_cast<std::size_t>(naky_), 0);
+    bool any_cand = false;
+    for (int iky = 0; iky < naky_; ++iky) {
+      if (!verify_mask_h[iky] || cand >= static_cast<int>(cand_y_B_[iky].size())) continue;
+      cand_mask[iky] = 1;
+      any_cand = true;
+      const auto& y_vec = cand_y_B_[iky][cand];
+      const int d = static_cast<int>(y_vec.size());
+      for (int row = 0; row < cur_dim; ++row) {
+        const c64 z = (row < d) ? y_vec[row] : c64(0.0, 0.0);
+        z_mat_h_[static_cast<std::size_t>(iky) * static_cast<std::size_t>(cur_dim) + static_cast<std::size_t>(row)] =
+            make_cuComplex(static_cast<float>(z.real()), static_cast<float>(z.imag()));
+      }
+    }
+    if (!any_cand) continue;
+
+    upload_mask(cand_mask, select_ky_d_);
+    CP_TO_GPU(z_mat_d_.ptr, z_mat_h_.data(),
+              static_cast<std::size_t>(naky_) * static_cast<std::size_t>(cur_dim) * sizeof(cuComplex));
+
+    eig_kernels::batched_basis_combine<<<dim3(grid_slice_, 1, naky_), eig_kernels::kBlockThreads>>>(
+        V_basis_.ptr, g_cand_slices_.ptr, z_mat_d_.ptr, select_ky_d_.ptr, cur_dim, 1, basis_stride_, 1, n_slice_local_);
+
+    std::vector<double> g_norms;
+    compute_norms(g_cand_slices_.ptr, select_ky_d_, g_norms);
+    std::vector<unsigned char> eval_mask(static_cast<std::size_t>(naky_), 0);
+    bool any_eval = false;
+    for (int iky = 0; iky < naky_; ++iky) {
+      if (cand_mask[iky] && std::isfinite(g_norms[iky]) && g_norms[iky] > 1.0e-30) {
+        scales_h_[iky] = static_cast<float>(1.0 / g_norms[iky]);
+        eval_mask[iky] = 1;
+        any_eval = true;
+      } else {
+        scales_h_[iky] = 0.0f;
+      }
+    }
+    if (!any_eval) continue;
+
+    upload_mask(eval_mask, select_ky_d_);
+    CP_TO_GPU(scales_d_.ptr, scales_h_.data(), static_cast<std::size_t>(naky_) * sizeof(float));
+    eig_kernels::batched_scale_slices_inplace<<<dim3(grid_slice_, naky_), eig_kernels::kBlockThreads>>>(
+        g_cand_slices_.ptr, scales_d_.ptr, select_ky_d_.ptr, n_slice_local_);
+
+    unpack_state(g_cand_slices_.ptr, G_work_.data(), select_ky_d_);
+    apply_L(G_work_.data(), LG_work_.data());
+    pack_state(LG_work_.data(), Lg_slices_.ptr, select_ky_d_);
+
+    std::vector<gx_eig::RayleighValidation> batch_rv;
+    std::vector<unsigned char> batch_valid_mask;
+    evaluate_rayleigh_batch(eval_mask, batch_rv, batch_valid_mask);
+
+    std::vector<unsigned char> copy_win_mask(static_cast<std::size_t>(naky_), 0);
+    bool any_win_copy = false;
+    for (int iky = 0; iky < naky_; ++iky) {
+      if (!batch_valid_mask[iky]) continue;
+      const gx_eig::RayleighValidation& rv = batch_rv[iky];
+      const double ritz_p = cand_ritz_res_[iky][cand];
+      const bool direct_conv_p = rv.certifies_tolerance(cfg_.tol);
+      const bool well_p = direct_conv_p || (ritz_p <= std::max(5.0e-2, 100.0 * cfg_.tol));
+
+      bool take = false;
+      if (!has_winner[iky]) {
+        take = true;
+      } else if (well_p != (winner_well_approx[iky] != 0)) {
+        take = well_p;
+      } else if (rv.lambda.real() > winner_eval[iky].lambda.real() + 1.0e-12) {
+        take = true;
+      } else if (std::abs(rv.lambda.real() - winner_eval[iky].lambda.real()) <= 1.0e-12 &&
+                 rv.metric < winner_eval[iky].metric) {
+        take = true;
+      }
+
+      if (take) {
+        has_winner[iky] = 1;
+        winner_well_approx[iky] = well_p ? 1 : 0;
+        winner_eval[iky] = rv;
+        winner_ritz[iky] = ritz_p;
+        copy_win_mask[iky] = 1;
+        any_win_copy = true;
+      }
+    }
+
+    if (any_win_copy) {
+      upload_mask(copy_win_mask, select_ky_d_);
+      eig_kernels::batched_copy_selected_slices<<<dim3(grid_slice_, naky_), eig_kernels::kBlockThreads>>>(
+          g_cand_slices_.ptr, g_win_slices_.ptr, select_ky_d_.ptr, n_slice_local_);
+    }
+  }
+
+  std::vector<unsigned char> save_best_mask(static_cast<std::size_t>(naky_), 0);
+  bool any_save = false;
+  for (int iky = 0; iky < naky_; ++iky) {
+    if (!verify_mask_h[iky]) continue;
+    if (!has_winner[iky]) {
+      // Every Ritz candidate failed finite/nonzero/non-negative residual validation.
+      mark_mode_failed(iky, restart_idx);
+      continue;
+    }
+
+    const gx_eig::RayleighValidation& rv = winner_eval[iky];
+    const double ritz_r = winner_ritz[iky];
+    const double lam_delta =
+        std::isfinite(prev_lam_ky_[iky].real())
+            ? (std::abs(rv.lambda - prev_lam_ky_[iky]) / std::max(1.0e-3, std::abs(rv.lambda)))
+            : 1.0;
+    prev_lam_ky_[iky] = rv.lambda;
+
+    // CONVERGED is strictly reserved for finite, nonzero candidates whose certified upper bound
+    // (measured residual + provable DF/FTZ uncertainty bound) satisfies <= tol.
+    // ROUNDOFF_LIMITED records propagator convergence locked at the FP32 operator roundoff floor
+    // or below the DF/FTZ certification bound without conflating it with direct operator convergence.
+    const bool direct_conv = rv.certifies_tolerance(cfg_.tol);
+    const bool cert_bound_limited =
+        !direct_conv && ((rv.rel_residual <= cfg_.tol) || (rv.abs_residual <= cfg_.tol)) && (ritz_r <= cfg_.tol);
+    const bool fp32_floor_locked =
+        !direct_conv &&
+        (cert_bound_limited ||
+         ((n_slice_global_ > 16) && (cfg_.fp32_op_floor > cfg_.tol) && (ritz_r <= cfg_.tol) &&
+          (lam_delta <= std::max(1.0e-5, 0.5 * cfg_.tol)) && (rv.metric <= 4.0 * cfg_.fp32_op_floor)));
+    const bool prop_conv = direct_conv || fp32_floor_locked || (ritz_r <= cfg_.tol);
+
+    const bool well_w = (winner_well_approx[iky] != 0);
+    const bool improved = !has_saved_best_[iky] || (well_w && !saved_well_approx_[iky]) ||
+                          (well_w == (saved_well_approx_[iky] != 0) && rv.metric < best_res_ky_[iky]);
+
+    if (pars_->debug && pars_->iproc == 0) {
+      const char* tag = direct_conv ? "CONVERGED" : (fp32_floor_locked ? "ROUNDOFF_LIMITED" : "");
+      printf("  [eig verify] r=%d dim=%2d iky=%2d (ky=%.3f): om=%+.6f gam=%+.6f rel=%.2e abs=%.2e ritz=%.2e dlam=%.2e %s\n",
+             restart_idx, cur_dim, iky, grids_->ky_h[iky], -rv.lambda.imag(), rv.lambda.real(), rv.rel_residual,
+             rv.abs_residual, ritz_r, lam_delta, tag);
+    }
+
+    if (direct_conv || fp32_floor_locked || improved) {
+      best_res_ky_[iky] = rv.metric;
+      has_saved_best_[iky] = 1;
+      saved_well_approx_[iky] = well_w ? 1 : 0;
+      save_best_mask[iky] = 1;
+      any_save = true;
+      auto& mode = report_.modes[iky];
+      mode.gamma = rv.lambda.real();
+      mode.omega = -rv.lambda.imag();
+      mode.abs_residual = rv.abs_residual;
+      mode.rel_residual = rv.rel_residual;
+      mode.ritz_residual = ritz_r;
+      mode.rhs_evals = report_.total_rhs_evals;
+      mode.restarts = restart_idx;
+      mode.eval_dim = mode_dim_[iky];
+      mode.eval_candidates = static_cast<int>(cand_y_B_[iky].size());
+      mode.converged = direct_conv;
+      mode.roundoff_limited = fp32_floor_locked;
+      mode.prop_converged = prop_conv;
+      mode.failed = false;
+      if (direct_conv) {
+        mode.status = gx_eig::EigenModeStatus::CONVERGED;
+      } else if (fp32_floor_locked) {
+        mode.status = gx_eig::EigenModeStatus::ROUNDOFF_LIMITED;
+      }
+    }
+
+    if ((direct_conv || fp32_floor_locked) && active_ky_h_[iky]) {
+      active_ky_h_[iky] = 0;
+      --n_active_;
+    }
+  }
+
+  if (any_save) {
+    upload_mask(save_best_mask, select_ky_d_);
+    eig_kernels::batched_copy_selected_slices<<<dim3(grid_slice_, naky_), eig_kernels::kBlockThreads>>>(
+        g_win_slices_.ptr, g_best_slices_.ptr, select_ky_d_.ptr, n_slice_local_);
+  }
+  upload_mask(active_ky_h_, active_ky_d_);
+}
+
+bool KrylovSchurWorkspace::expand_krylov_step(int j, int restart_idx) {
+  std::vector<unsigned char> step_mask = active_ky_h_;
+  for (int iky = 0; iky < naky_; ++iky) {
+    if (breakdown_ky_[iky]) step_mask[iky] = 0;
+  }
+  upload_mask(step_mask, select_ky_d_);
+
+  for (int iky = 0; iky < naky_; ++iky) z_mat_h_[iky] = make_cuComplex(1.0f, 0.0f);
+  CP_TO_GPU(z_mat_d_.ptr, z_mat_h_.data(), static_cast<std::size_t>(naky_) * sizeof(cuComplex));
+  eig_kernels::batched_basis_combine<<<dim3(grid_slice_, 1, naky_), eig_kernels::kBlockThreads>>>(
+      V_basis_.ptr + static_cast<std::size_t>(j) * n_slice_local_, g_cand_slices_.ptr, z_mat_d_.ptr, select_ky_d_.ptr,
+      1, 1, basis_stride_, 1, n_slice_local_);
+
+  apply_Phi_tau(g_cand_slices_.ptr, w_slices_.ptr, select_ky_d_, cfg_.n_sub);
+
+  // CGS2 orthogonalization against V[0..j].
+  const int k_vecs = j + 1;
+  for (int iky = 0; iky < naky_; ++iky) {
+    if (!step_mask[iky]) continue;
+    for (int i = 0; i <= j; ++i) B_ky_[iky](i, j) = c64(0.0, 0.0);
+  }
+
+  for (int pass = 0; pass < 2; ++pass) {
+    compute_multi_dots(V_basis_.ptr, basis_stride_, w_slices_.ptr, k_vecs, select_ky_d_, dots_h_);
+    bool any_dot_fail = false;
+    for (int iky = 0; iky < naky_; ++iky) {
+      if (!step_mask[iky]) continue;
+      bool bad_dot = false;
+      for (int i = 0; i < k_vecs; ++i) {
+        const c64 h_ij = dots_h_[static_cast<std::size_t>(iky) * static_cast<std::size_t>(k_vecs) + i];
+        if (!std::isfinite(h_ij.real()) || !std::isfinite(h_ij.imag())) {
+          bad_dot = true;
+          break;
+        }
+      }
+      if (bad_dot) {
+        mark_mode_failed(iky, restart_idx);
+        step_mask[iky] = 0;
+        any_dot_fail = true;
+        for (int i = 0; i < k_vecs; ++i) {
+          coeffs_h_[static_cast<std::size_t>(iky) * static_cast<std::size_t>(k_vecs) + i] =
+              make_cuComplex(0.0f, 0.0f);
+        }
+        continue;
+      }
+      for (int i = 0; i < k_vecs; ++i) {
+        const c64 h_ij = dots_h_[static_cast<std::size_t>(iky) * static_cast<std::size_t>(k_vecs) + i];
+        B_ky_[iky](i, j) += h_ij;
+        coeffs_h_[static_cast<std::size_t>(iky) * static_cast<std::size_t>(k_vecs) + i] =
+            make_cuComplex(static_cast<float>(h_ij.real()), static_cast<float>(h_ij.imag()));
+      }
+    }
+    if (any_dot_fail) {
+      upload_mask(step_mask, select_ky_d_);
+      upload_mask(active_ky_h_, active_ky_d_);
+    }
+    CP_TO_GPU(coeffs_d_.ptr, coeffs_h_.data(),
+              static_cast<std::size_t>(naky_) * static_cast<std::size_t>(k_vecs) * sizeof(cuComplex));
+    eig_kernels::batched_cgs_axpy<<<dim3(grid_slice_, naky_), eig_kernels::kBlockThreads>>>(
+        w_slices_.ptr, V_basis_.ptr, coeffs_d_.ptr, select_ky_d_.ptr, k_vecs, basis_stride_, n_slice_local_);
+  }
+
+  compute_norms(w_slices_.ptr, select_ky_d_, w_norms_h_);
+
+  bool any_breakdown = false;
+  bool any_norm_fail = false;
+  std::vector<unsigned char> norm_mask(static_cast<std::size_t>(naky_), 0);
+  for (int iky = 0; iky < naky_; ++iky) {
+    if (!step_mask[iky]) {
+      scales_h_[iky] = 0.0f;
+      continue;
+    }
+    const double h_next = w_norms_h_[iky];
+    if (!std::isfinite(h_next)) {
+      mark_mode_failed(iky, restart_idx);
+      scales_h_[iky] = 0.0f;
+      any_norm_fail = true;
+      continue;
+    }
+    if (j + 1 < cfg_.krylov_dim) {
+      if (h_next <= 1e-11) {
+        B_ky_[iky](j + 1, j) = c64(0.0, 0.0);
+        beta_last_[iky] = 0.0;
+        mode_dim_[iky] = j + 1;
+        breakdown_ky_[iky] = 1;
+        any_breakdown = true;
+        scales_h_[iky] = 0.0f;
+      } else {
+        B_ky_[iky](j + 1, j) = c64(h_next, 0.0);
+        beta_last_[iky] = h_next;
+        scales_h_[iky] = static_cast<float>(1.0 / h_next);
+        norm_mask[iky] = 1;
+      }
+    } else {
+      beta_last_[iky] = h_next;
+      mode_dim_[iky] = cfg_.krylov_dim;
+      if (h_next > 1e-12) {
+        scales_h_[iky] = static_cast<float>(1.0 / h_next);
+        norm_mask[iky] = 1;
+      } else {
+        scales_h_[iky] = 0.0f;
+      }
+    }
+  }
+  if (any_norm_fail) upload_mask(active_ky_h_, active_ky_d_);
+
+  upload_mask(norm_mask, select_ky_d_);
+  CP_TO_GPU(scales_d_.ptr, scales_h_.data(), static_cast<std::size_t>(naky_) * sizeof(float));
+  eig_kernels::batched_scale_to_basis<<<dim3(grid_slice_, naky_), eig_kernels::kBlockThreads>>>(
+      w_slices_.ptr, V_basis_.ptr, scales_d_.ptr, select_ky_d_.ptr, j + 1, basis_stride_, n_slice_local_);
+  return any_breakdown;
+}
+
+bool KrylovSchurWorkspace::select_schur_candidates(int cur_dim, int restart_idx, bool end_of_cycle,
+                                                   std::vector<unsigned char>& verify_mask_out) {
+  verify_mask_out.assign(static_cast<std::size_t>(naky_), 0);
+  const double ritz_trigger = std::max(5e-4, 50.0 * cfg_.tol);
+  bool any_mid_trigger = false;
+  bool any_schur_fail = false;
+
+  for (int iky = 0; iky < naky_; ++iky) {
+    if (!active_ky_h_[iky]) continue;
+    const int d = breakdown_ky_[iky] ? mode_dim_[iky] : cur_dim;
+    mode_dim_[iky] = d;
+    ComplexMatrix T(d, d, c64(0.0, 0.0));
+    for (int c = 0; c < d; ++c)
+      for (int r = 0; r < d; ++r) T(r, c) = B_ky_[iky](r, c);
+    ComplexMatrix Z;
+    if (!gx_eig::complex_schur(T, Z)) {
+      mark_mode_failed(iky, restart_idx);
+      any_schur_fail = true;
+      continue;
+    }
+    const int k_ord = std::min(cfg_.keep_dim, d);
+    gx_eig::reorder_schur(T, Z, std::max(k_ord, std::min(cfg_.nev, d)), true);
+
+    // Evaluate ALL d Schur Ritz vectors in the active Krylov basis (matching the host
+    // candidate policy identically) so physical Rayleigh-Ritz ranking never discards a
+    // higher-gamma mode already present in the basis due to RK4 frequency damping.
+    const int n_cand_ky = d;
+    std::vector<std::vector<c64>> y_cands;
+    std::vector<double> ritz_cands;
+    y_cands.reserve(static_cast<std::size_t>(n_cand_ky));
+    ritz_cands.reserve(static_cast<std::size_t>(n_cand_ky));
+
+    const double tail_b = (static_cast<std::size_t>(d) == n_slice_global_) ? 0.0 : beta_last_[iky];
+    double min_ritz_ky = std::numeric_limits<double>::infinity();
+    for (int p = 0; p < n_cand_ky; ++p) {
+      std::vector<c64> y_B(static_cast<std::size_t>(d), c64(0.0, 0.0));
+      if (p == 0) {
+        for (int r = 0; r < d; ++r) y_B[r] = Z(r, 0);
+      } else {
+        const std::vector<c64> y_T = gx_eig::upper_triangular_eigenvector(T, p);
+        for (int r = 0; r < d; ++r) {
+          c64 acc(0.0, 0.0);
+          for (int c = 0; c <= p; ++c) acc += Z(r, c) * y_T[c];
+          y_B[r] = acc;
+        }
+        double yn2 = 0.0;
+        for (int r = 0; r < d; ++r) yn2 += std::norm(y_B[r]);
+        if (!std::isfinite(yn2) || !(yn2 > 0.0)) continue;
+        const double yn = std::sqrt(yn2);
+        if (!(yn > 1.0e-30)) continue;
+        for (int r = 0; r < d; ++r) y_B[r] /= yn;
+      }
+      const double mu_abs = std::abs(T(p, p));
+      const double ritz_r =
+          (std::isfinite(mu_abs) && mu_abs > 1.0e-30)
+              ? (tail_b * std::abs(y_B[d - 1]) / mu_abs)
+              : std::numeric_limits<double>::infinity();
+      min_ritz_ky = std::min(min_ritz_ky, ritz_r);
+      y_cands.push_back(std::move(y_B));
+      ritz_cands.push_back(ritz_r);
+    }
+
+    if (y_cands.empty()) {
+      mark_mode_failed(iky, restart_idx);
+      any_schur_fail = true;
+      continue;
+    }
+
+    T_ky_[iky] = std::move(T);
+    Z_ky_[iky] = std::move(Z);
+    cand_y_B_[iky] = std::move(y_cands);
+    cand_ritz_res_[iky] = std::move(ritz_cands);
+    min_ritz_res_ky_[iky] = min_ritz_ky;
+
+    if (end_of_cycle || breakdown_ky_[iky] || min_ritz_ky <= ritz_trigger) {
+      verify_mask_out[iky] = 1;
+      any_mid_trigger = true;
+    }
+  }
+  if (any_schur_fail) upload_mask(active_ky_h_, active_ky_d_);
+
+  if (any_mid_trigger && !end_of_cycle) {
+    for (int iky = 0; iky < naky_; ++iky) {
+      if (active_ky_h_[iky] && min_ritz_res_ky_[iky] <= 5e-2) verify_mask_out[iky] = 1;
+    }
+  }
+  return any_mid_trigger;
+}
+
+int KrylovSchurWorkspace::compress_restart_basis(int restart_idx) {
+  // Krylov-Schur restart: compress active ky bases to keep_dim Schur vectors + tail residual vector.
+  const int k_ord = std::min(cfg_.keep_dim, cfg_.krylov_dim - 1);
+  std::vector<unsigned char> restart_mask(static_cast<std::size_t>(naky_), 0);
+  std::vector<unsigned char> reseed_tail_mask(static_cast<std::size_t>(naky_), 0);
+  bool any_reseed_tail = false;
+
+  for (int iky = 0; iky < naky_; ++iky) {
+    if (!active_ky_h_[iky]) continue;
+    restart_mask[iky] = 1;
+    const int d = mode_dim_[iky];
+    for (int col = 0; col < k_ord; ++col) {
+      for (int row = 0; row < cfg_.krylov_dim; ++row) {
+        const c64 z = (row < d && col < d) ? Z_ky_[iky](row, col) : c64(0.0, 0.0);
+        const std::size_t idx =
+            (static_cast<std::size_t>(iky) * static_cast<std::size_t>(k_ord) + static_cast<std::size_t>(col)) *
+                static_cast<std::size_t>(cfg_.krylov_dim) +
+            static_cast<std::size_t>(row);
+        z_mat_h_[idx] = make_cuComplex(static_cast<float>(z.real()), static_cast<float>(z.imag()));
+      }
+    }
+
+    B_ky_[iky] = ComplexMatrix(cfg_.krylov_dim, cfg_.krylov_dim, c64(0.0, 0.0));
+    for (int col = 0; col < std::min(k_ord, d); ++col) {
+      for (int row = 0; row <= col; ++row) B_ky_[iky](row, col) = T_ky_[iky](row, col);
+      B_ky_[iky](k_ord, col) = beta_last_[iky] * Z_ky_[iky](d - 1, col);
+    }
+    if (beta_last_[iky] <= 1e-12) {
+      reseed_tail_mask[iky] = 1;
+      any_reseed_tail = true;
+    }
+  }
+
+  upload_mask(restart_mask, active_ky_d_);
+  CP_TO_GPU(z_mat_d_.ptr, z_mat_h_.data(),
+            static_cast<std::size_t>(naky_) * static_cast<std::size_t>(k_ord) *
+                static_cast<std::size_t>(cfg_.krylov_dim) * sizeof(cuComplex));
+
+  eig_kernels::batched_basis_combine<<<dim3(grid_slice_, k_ord, naky_), eig_kernels::kBlockThreads>>>(
+      V_basis_.ptr, V_tmp_.ptr, z_mat_d_.ptr, active_ky_d_.ptr, cfg_.krylov_dim, k_ord, basis_stride_, cfg_.keep_dim,
+      n_slice_local_);
+
+  eig_kernels::batched_commit_restart_basis<<<dim3(grid_slice_, k_ord + 1, naky_), eig_kernels::kBlockThreads>>>(
+      V_tmp_.ptr, V_basis_.ptr, active_ky_d_.ptr, k_ord, cfg_.krylov_dim, cfg_.keep_dim, basis_stride_, n_slice_local_);
+
+  if (any_reseed_tail) {
+    upload_mask(reseed_tail_mask, select_ky_d_);
+    eig_kernels::batched_seed_slices<<<dim3(grid_slice_, naky_), eig_kernels::kBlockThreads>>>(
+        w_slices_.ptr, select_ky_d_.ptr, p_elems_, n_slice_local_, nakx_,
+        pars_->random_seed + 4099u + static_cast<unsigned int>(restart_idx * 97));
+    for (int pass = 0; pass < 2; ++pass) {
+      compute_multi_dots(V_basis_.ptr, basis_stride_, w_slices_.ptr, k_ord, select_ky_d_, dots_h_);
+      for (int iky = 0; iky < naky_; ++iky) {
+        if (!reseed_tail_mask[iky]) continue;
+        for (int i = 0; i < k_ord; ++i) {
+          const c64 h_i = dots_h_[static_cast<std::size_t>(iky) * static_cast<std::size_t>(k_ord) + i];
+          coeffs_h_[static_cast<std::size_t>(iky) * static_cast<std::size_t>(k_ord) + i] =
+              make_cuComplex(static_cast<float>(h_i.real()), static_cast<float>(h_i.imag()));
+        }
+      }
+      CP_TO_GPU(coeffs_d_.ptr, coeffs_h_.data(),
+                static_cast<std::size_t>(naky_) * static_cast<std::size_t>(k_ord) * sizeof(cuComplex));
+      eig_kernels::batched_cgs_axpy<<<dim3(grid_slice_, naky_), eig_kernels::kBlockThreads>>>(
+          w_slices_.ptr, V_basis_.ptr, coeffs_d_.ptr, select_ky_d_.ptr, k_ord, basis_stride_, n_slice_local_);
+    }
+    compute_norms(w_slices_.ptr, select_ky_d_, w_norms_h_);
+    for (int iky = 0; iky < naky_; ++iky) {
+      scales_h_[iky] = (reseed_tail_mask[iky] && w_norms_h_[iky] > 0.0) ? static_cast<float>(1.0 / w_norms_h_[iky]) : 0.0f;
+    }
+    CP_TO_GPU(scales_d_.ptr, scales_h_.data(), static_cast<std::size_t>(naky_) * sizeof(float));
+    eig_kernels::batched_scale_to_basis<<<dim3(grid_slice_, naky_), eig_kernels::kBlockThreads>>>(
+        w_slices_.ptr, V_basis_.ptr, scales_d_.ptr, select_ky_d_.ptr, k_ord, basis_stride_, n_slice_local_);
+  }
+  return k_ord;
+}
+
+void KrylovSchurWorkspace::finalize_and_report(MomentsG** G, Fields* fields) {
+  // Write final unit-normalized eigenmodes into G, sync Hermite ghosts, and solve fields.
+  std::vector<unsigned char> final_mask(static_cast<std::size_t>(naky_), 0);
+  report_.converged_modes = 0;
+  report_.roundoff_limited_modes = 0;
+  report_.max_restarts_modes = 0;
+  report_.failed_modes = 0;
+  for (int iky = 0; iky < naky_; ++iky) {
+    auto& mode = report_.modes[iky];
+    if (!mode.active) {
+      mode.status = gx_eig::EigenModeStatus::INACTIVE;
+      continue;
+    }
+    if (mode.status == gx_eig::EigenModeStatus::INACTIVE) {
+      mode.status = gx_eig::EigenModeStatus::MAX_RESTARTS;
+    }
+    switch (mode.status) {
+      case gx_eig::EigenModeStatus::CONVERGED:
+        ++report_.converged_modes;
+        break;
+      case gx_eig::EigenModeStatus::ROUNDOFF_LIMITED:
+        ++report_.roundoff_limited_modes;
+        break;
+      case gx_eig::EigenModeStatus::MAX_RESTARTS:
+        ++report_.max_restarts_modes;
+        break;
+      case gx_eig::EigenModeStatus::FAILED:
+        ++report_.failed_modes;
+        break;
+      case gx_eig::EigenModeStatus::INACTIVE:
+        break;
+    }
+    if (!mode.failed && has_saved_best_[iky]) {
+      final_mask[iky] = 1;
+    }
+  }
+  report_.all_converged = (report_.active_modes > 0) && (report_.converged_modes == report_.active_modes) &&
+                          (report_.failed_modes == 0);
+
+  upload_mask(final_mask, select_ky_d_);
+  unpack_state(g_best_slices_.ptr, G, select_ky_d_);
+  for (int is = 0; is < nspecies_; ++is) G[is]->sync(true);
+  solver_->fieldSolve(G, fields);
+  checkCuda(cudaDeviceSynchronize());
+
+  if (pars_->iproc == 0) {
+    printf("\n=== Linear Eigensolver Results ===\n");
+    printf("Converged: %d / %d active ky modes (roundoff_limited=%d, max_restarts=%d, failed=%d) | "
+           "matvecs=%lld, rk4_steps=%lld, rhs_evals=%lld, restarts=%d\n",
+           report_.converged_modes, report_.active_modes, report_.roundoff_limited_modes, report_.max_restarts_modes,
+           report_.failed_modes, static_cast<long long>(report_.total_matvecs),
+           static_cast<long long>(report_.total_rk4_steps), static_cast<long long>(report_.total_rhs_evals),
+           report_.total_restarts);
+    printf("%-8s  %12s  %12s  %11s  %11s  %11s  %9s  %s\n",
+           "ky", "omega", "gamma", "rel_res", "abs_res", "ritz_res", "rhs_evals", "status");
+    for (int iky = 0; iky < naky_; ++iky) {
+      const auto& m = report_.modes[iky];
+      if (!m.active) continue;
+      printf("%-8.4f  %+12.6f  %+12.6f  %11.3e  %11.3e  %11.3e  %9lld  %s\n",
+             m.ky, m.omega, m.gamma, m.rel_residual, m.abs_residual, m.ritz_residual,
+             static_cast<long long>(m.rhs_evals), gx_eig::eigen_mode_status_name(m.status));
+    }
+    printf("\n");
+    fflush(stdout);
+  }
+}
+
 }  // namespace
 
 LinearEigensolver::LinearEigensolver(Linear* linear, Solver* solver, Parameters* pars, Grids* grids, Geometry* geo)
@@ -884,15 +2109,11 @@ gx_eig::RayleighValidation LinearEigensolver::evaluate_rayleigh_gpu(const cuComp
 }
 
 EigensolverReport LinearEigensolver::solve(MomentsG** G, Fields* fields) {
-  using gx_eig::c64;
-  using gx_eig::ComplexMatrix;
-
   EigensolverReport report;
   const int Naky = grids_->Naky;
   const int Nakx = grids_->Nakx;
-  const int Nspecies = grids_->Nspecies;
   const std::size_t P = element_count(grids_->Nakx, grids_->Nz, grids_->Nl, grids_->Nm);
-  const std::size_t N_slice_local = static_cast<std::size_t>(Nspecies) * P;
+  const std::size_t N_slice_local = static_cast<std::size_t>(grids_->Nspecies) * P;
   const std::size_t N_slice_global =
       element_count(grids_->Nakx, grids_->Nz, grids_->Nl, grids_->Nm_glob, grids_->Nspecies_glob);
 
@@ -902,12 +2123,7 @@ EigensolverReport LinearEigensolver::solve(MomentsG** G, Fields* fields) {
   for (int iky = 0; iky < Naky; ++iky) {
     report.modes[iky].iky = iky;
     report.modes[iky].ky = grids_->ky_h[iky];
-    bool active = false;
-    if (pars_->init_single) {
-      active = (iky == pars_->iky_single) && !(iky == 0 && Nakx == 1);
-    } else {
-      active = (iky > 0);
-    }
+    const bool active = pars_->init_single ? ((iky == pars_->iky_single) && !(iky == 0 && Nakx == 1)) : (iky > 0);
     active_ky_h[iky] = active ? 1 : 0;
     report.modes[iky].active = active;
     if (active) ++report.active_modes;
@@ -926,1125 +2142,51 @@ EigensolverReport LinearEigensolver::solve(MomentsG** G, Fields* fields) {
   // Instantiate GX's linear RK4 timestepper for exact CFL dt_op and CUDA-graph-captured exponential propagation.
   RungeKutta4 rk4(linear_, nullptr, solver_, pars_, grids_, nullptr, nullptr, pars_->dt);
   if (!pars_->fixed_dt) rk4.set_timestep(fields);
-  const double dt_op = rk4.get_dt();
-  if (!std::isfinite(dt_op) || !(dt_op > 0.0)) {
-    if (pars_->iproc == 0) {
-      printf("Error: Linear Eigensolver requires finite positive dt_op (got %g).\n", dt_op);
-    }
-    exit(1);
-  }
+  const EigensolverConfig cfg = resolve_eigensolver_config(pars_, N_slice_global, rk4.get_dt());
 
-  if (pars_->eig_nev != 1) {
-    if (pars_->iproc == 0) {
-      printf("Error: [Eigensolver] nev = %d is not supported; only nev = 1 per ky is implemented.\n", pars_->eig_nev);
-    }
-    exit(1);
-  }
-  if (N_slice_global < 2) {
-    if (pars_->iproc == 0) {
-      printf("Error: Linear Eigensolver requires per-ky state dimension >= 2 (got %zu).\n", N_slice_global);
-    }
-    exit(1);
-  }
-
-  const int nev = 1;
-  const int max_dim_cap = static_cast<int>(std::min<std::size_t>(N_slice_global, 128));
-  if (pars_->eig_krylov_dim > 0) {
-    if (pars_->eig_krylov_dim < 2 || static_cast<std::size_t>(pars_->eig_krylov_dim) > N_slice_global ||
-        pars_->eig_krylov_dim > 128) {
-      if (pars_->iproc == 0) {
-        printf("Error: [Eigensolver] krylov_dim = %d is out of valid range [2, %d] for state dimension %zu.\n",
-               pars_->eig_krylov_dim, max_dim_cap, N_slice_global);
-      }
-      exit(1);
-    }
-  }
-  int krylov_dim = (pars_->eig_krylov_dim > 0) ? pars_->eig_krylov_dim : std::min(32, max_dim_cap);
-  if (pars_->eig_keep_dim > 0 && (pars_->eig_keep_dim < nev || pars_->eig_keep_dim >= krylov_dim)) {
-    if (pars_->iproc == 0) {
-      printf("Error: [Eigensolver] keep_dim = %d is invalid for effective krylov_dim = %d (must satisfy 1 <= keep_dim < krylov_dim).\n",
-             pars_->eig_keep_dim, krylov_dim);
-    }
-    exit(1);
-  }
-  int keep_dim =
-      (pars_->eig_keep_dim > 0) ? pars_->eig_keep_dim : std::max(nev, std::min(krylov_dim / 2, nev + 10));
-  keep_dim = std::max(nev, std::min(keep_dim, krylov_dim - 1));
-  const int max_restarts = std::max(1, pars_->eig_max_restarts);
-  const double tol = static_cast<double>(pars_->eig_tol);
-
-  // Select exponential propagation window tau = n_sub * dt_op with strict overflow checking before int narrowing.
-  int n_sub = 4;
-  if (pars_->eig_tau > 0.0f) {
-    const double ratio = static_cast<double>(pars_->eig_tau) / dt_op;
-    const double max_int_d = static_cast<double>(std::numeric_limits<int>::max());
-    if (!std::isfinite(ratio) || ratio < 0.0 || ratio > max_int_d) {
-      if (pars_->iproc == 0) {
-        printf("Error: [Eigensolver] tau / dt_op = %.6e exceeds valid 32-bit substep range [1, %d] (tau=%g, dt_op=%g).\n",
-               ratio, std::numeric_limits<int>::max(), pars_->eig_tau, dt_op);
-      }
-      exit(1);
-    }
-    const long long raw_sub = std::llround(ratio);
-    if (raw_sub < 1LL || raw_sub > static_cast<long long>(std::numeric_limits<int>::max())) {
-      if (pars_->iproc == 0) {
-        printf("Error: [Eigensolver] rounded substep count %lld is out of valid range [1, %d] (tau=%g, dt_op=%g).\n",
-               raw_sub, std::numeric_limits<int>::max(), pars_->eig_tau, dt_op);
-      }
-      exit(1);
-    }
-    n_sub = static_cast<int>(raw_sub);
-  } else if (N_slice_global <= 16) {
-    n_sub = 4;
-  } else {
-    const double tau_target = (pars_->vtmax > 5.0f) ? 0.25 : 1.00;
-    const double ratio = tau_target / dt_op;
-    if (!std::isfinite(ratio) || ratio > 1.0e9) {
-      n_sub = 420;
-    } else {
-      const long long raw_sub = std::llround(ratio);
-      n_sub = static_cast<int>(std::max(8LL, std::min(raw_sub, 420LL)));
-    }
-  }
-  const double tau = static_cast<double>(n_sub) * dt_op;
-
-  // Estimate FP32 linear operator roundoff floor: ||L||_op * eps_fp32 where ||L||_op ~= 2.785 / dt_op.
-  // Only engaged on large stiff grids where this floor exceeds the requested tolerance tol.
-  const double op_norm_est = 2.785 / std::max(1e-12, dt_op);
-  const double fp32_op_floor = op_norm_est * 1.1920929e-7;
-
-  report.dt_op = dt_op;
-  report.tau = tau;
-  report.n_sub = n_sub;
-  report.krylov_dim = krylov_dim;
-  report.keep_dim = keep_dim;
+  report.dt_op = cfg.dt_op;
+  report.tau = cfg.tau;
+  report.n_sub = cfg.n_sub;
+  report.krylov_dim = cfg.krylov_dim;
+  report.keep_dim = cfg.keep_dim;
 
   if (pars_->iproc == 0) {
     printf("Linear Eigensolver (Krylov-Schur / RK4 propagator): active_ky=%d, dt_op=%.6e, tau=%.4f (n_sub=%d), m=%d, k=%d, max_restarts=%d, tol=%.2e\n",
-           report.active_modes, dt_op, tau, n_sub, krylov_dim, keep_dim, max_restarts, tol);
+           report.active_modes, cfg.dt_op, cfg.tau, cfg.n_sub, cfg.krylov_dim, cfg.keep_dim, cfg.max_restarts, cfg.tol);
     fflush(stdout);
   }
 
-  // Allocate working MomentsG / Fields and GPU Krylov basis storage in [iky][vec][elem] layout.
-  std::vector<std::unique_ptr<MomentsG>> G_work_owned(static_cast<std::size_t>(Nspecies));
-  std::vector<std::unique_ptr<MomentsG>> LG_work_owned(static_cast<std::size_t>(Nspecies));
-  std::vector<MomentsG*> G_work(static_cast<std::size_t>(Nspecies));
-  std::vector<MomentsG*> LG_work(static_cast<std::size_t>(Nspecies));
-  for (int is = 0; is < Nspecies; ++is) {
-    const int is_glob = is + grids_->is_lo;
-    G_work_owned[is] = std::make_unique<MomentsG>(pars_, grids_, is_glob);
-    LG_work_owned[is] = std::make_unique<MomentsG>(pars_, grids_, is_glob);
-    G_work[is] = G_work_owned[is].get();
-    LG_work[is] = LG_work_owned[is].get();
-  }
-  Fields fields_work(pars_, grids_);
-
-  const int basis_stride = krylov_dim + 1;
-  const int n_chunks = choose_n_chunks(N_slice_local);
-  const std::size_t all_slices_elems = static_cast<std::size_t>(Naky) * N_slice_local;
-
-  DevBuf<cuComplex> V_basis, V_tmp, w_slices, g_cand_slices, Lg_slices, g_win_slices, g_best_slices;
-  V_basis.allocate(static_cast<std::size_t>(Naky) * static_cast<std::size_t>(basis_stride) * N_slice_local);
-  V_tmp.allocate(static_cast<std::size_t>(Naky) * static_cast<std::size_t>(std::max(keep_dim, 1)) * N_slice_local);
-  w_slices.allocate(all_slices_elems);
-  g_cand_slices.allocate(all_slices_elems);
-  Lg_slices.allocate(all_slices_elems);
-  g_win_slices.allocate(all_slices_elems);
-  g_best_slices.allocate(all_slices_elems);
-  checkCuda(cudaMemset(V_basis.ptr, 0, V_basis.count * sizeof(cuComplex)));
-  checkCuda(cudaMemset(V_tmp.ptr, 0, V_tmp.count * sizeof(cuComplex)));
-  checkCuda(cudaMemset(g_win_slices.ptr, 0, all_slices_elems * sizeof(cuComplex)));
-  checkCuda(cudaMemset(g_best_slices.ptr, 0, all_slices_elems * sizeof(cuComplex)));
-
-  DevBuf<unsigned char> active_ky_d, select_ky_d;
-  active_ky_d.allocate(static_cast<std::size_t>(Naky));
-  select_ky_d.allocate(static_cast<std::size_t>(Naky));
-
-  DevBuf<float4> dot_partials_d, lambdas_df_d;
-  DevBuf<float2> norm_partials_d, norm_partials2_d, gl_scales_d;
-  DevBuf<cuComplex> coeffs_d, z_mat_d;
-  DevBuf<float> scales_d, r_max_partials_d, r_scales_d;
-
-  dot_partials_d.allocate(static_cast<std::size_t>(Naky) * static_cast<std::size_t>(krylov_dim) *
-                          static_cast<std::size_t>(n_chunks));
-  norm_partials_d.allocate(static_cast<std::size_t>(Naky) * static_cast<std::size_t>(n_chunks));
-  norm_partials2_d.allocate(static_cast<std::size_t>(Naky) * static_cast<std::size_t>(n_chunks));
-  gl_scales_d.allocate(static_cast<std::size_t>(Naky));
-  coeffs_d.allocate(static_cast<std::size_t>(Naky) * static_cast<std::size_t>(krylov_dim));
-  z_mat_d.allocate(static_cast<std::size_t>(Naky) * static_cast<std::size_t>(krylov_dim) *
-                   static_cast<std::size_t>(std::max(keep_dim, 1)));
-  lambdas_df_d.allocate(static_cast<std::size_t>(Naky));
-  scales_d.allocate(static_cast<std::size_t>(Naky));
-  r_max_partials_d.allocate(static_cast<std::size_t>(Naky) * static_cast<std::size_t>(n_chunks));
-  r_scales_d.allocate(static_cast<std::size_t>(Naky));
-
-  std::vector<float4> dot_partials_h(dot_partials_d.count);
-  std::vector<float2> norm_partials_h(norm_partials_d.count);
-  std::vector<float2> norm_partials2_h(norm_partials2_d.count);
-  std::vector<float2> gl_scales_h(static_cast<std::size_t>(Naky), make_float2(1.0f, 1.0f));
-  std::vector<cuComplex> coeffs_h(coeffs_d.count);
-  std::vector<cuComplex> z_mat_h(z_mat_d.count);
-  std::vector<float4> lambdas_df_h(static_cast<std::size_t>(Naky));
-  std::vector<float> scales_h(static_cast<std::size_t>(Naky), 0.0f);
-  std::vector<float> r_max_partials_h(r_max_partials_d.count, 0.0f);
-  std::vector<float> r_scales_h(static_cast<std::size_t>(Naky), 1.0f);
-
-  const int grid_p = capped_grid_x(P);
-  const int grid_slice = capped_grid_x(N_slice_local);
-
-  auto upload_mask = [&](const std::vector<unsigned char>& mask_h, DevBuf<unsigned char>& mask_d) {
-    CP_TO_GPU(mask_d.ptr, mask_h.data(), static_cast<std::size_t>(Naky));
-  };
-
-  auto pack_state = [&](MomentsG** src_G, cuComplex* dst_slices, const DevBuf<unsigned char>& mask_d) {
-    for (int is = 0; is < Nspecies; ++is) {
-      eig_kernels::pack_species_to_ky_slices<<<dim3(grid_p, Naky), eig_kernels::kBlockThreads>>>(
-          src_G[is]->G(), dst_slices, mask_d.ptr, is, P, N_slice_local, Naky, Nakx);
-    }
-  };
-
-  auto unpack_state = [&](const cuComplex* src_slices, MomentsG** dst_G, const DevBuf<unsigned char>& mask_d) {
-    for (int is = 0; is < Nspecies; ++is) {
-      eig_kernels::unpack_ky_slices_to_species<<<dim3(grid_p, Naky), eig_kernels::kBlockThreads>>>(
-          src_slices, dst_G[is]->G(), mask_d.ptr, is, P, N_slice_local, Naky, Nakx);
-    }
-  };
-
-  auto compute_norms = [&](const cuComplex* slices, const DevBuf<unsigned char>& mask_d, std::vector<double>& norms_out) {
-    eig_kernels::batched_norm2_dd<<<dim3(n_chunks, Naky), eig_kernels::kBlockThreads>>>(
-        slices, mask_d.ptr, norm_partials_d.ptr, N_slice_local, n_chunks);
-    CP_TO_CPU(norm_partials_h.data(), norm_partials_d.ptr, norm_partials_d.count * sizeof(float2));
-    norms_out.assign(static_cast<std::size_t>(Naky), 0.0);
-    for (int iky = 0; iky < Naky; ++iky) {
-      double s = 0.0;
-      const std::size_t base = static_cast<std::size_t>(iky) * static_cast<std::size_t>(n_chunks);
-      for (int c = 0; c < n_chunks; ++c) {
-        s += static_cast<double>(norm_partials_h[base + c].x) + static_cast<double>(norm_partials_h[base + c].y);
-      }
-      norms_out[iky] = s;
-    }
-    if (grids_->nprocs > 1) {
-      MPI_Allreduce(MPI_IN_PLACE, norms_out.data(), Naky, MPI_DOUBLE, MPI_SUM, pars_->mpcom);
-    }
-    for (int iky = 0; iky < Naky; ++iky) {
-      const double s = norms_out[iky];
-      if (!std::isfinite(s) || s < 0.0) {
-        norms_out[iky] = std::numeric_limits<double>::quiet_NaN();
-      } else {
-        norms_out[iky] = std::sqrt(s);
-      }
-    }
-  };
-
-  auto compute_multi_dots = [&](const cuComplex* basis_ptr, int vec_stride, const cuComplex* w_ptr, int k_vecs,
-                                const DevBuf<unsigned char>& mask_d, std::vector<c64>& dots_out) {
-    eig_kernels::batched_multi_dot_dd<<<dim3(n_chunks, k_vecs, Naky), eig_kernels::kBlockThreads>>>(
-        basis_ptr, w_ptr, mask_d.ptr, dot_partials_d.ptr, k_vecs, vec_stride, N_slice_local, n_chunks);
-    const std::size_t n_partials =
-        static_cast<std::size_t>(Naky) * static_cast<std::size_t>(k_vecs) * static_cast<std::size_t>(n_chunks);
-    CP_TO_CPU(dot_partials_h.data(), dot_partials_d.ptr, n_partials * sizeof(float4));
-
-    std::vector<double> flat_ri(static_cast<std::size_t>(Naky) * static_cast<std::size_t>(k_vecs) * 2, 0.0);
-    for (int iky = 0; iky < Naky; ++iky) {
-      for (int iv = 0; iv < k_vecs; ++iv) {
-        double re = 0.0, im = 0.0;
-        const std::size_t base =
-            (static_cast<std::size_t>(iky) * static_cast<std::size_t>(k_vecs) + static_cast<std::size_t>(iv)) *
-            static_cast<std::size_t>(n_chunks);
-        for (int c = 0; c < n_chunks; ++c) {
-          const float4 p = dot_partials_h[base + c];
-          re += static_cast<double>(p.x) + static_cast<double>(p.y);
-          im += static_cast<double>(p.z) + static_cast<double>(p.w);
-        }
-        const std::size_t idx =
-            static_cast<std::size_t>(iky) * static_cast<std::size_t>(k_vecs) + static_cast<std::size_t>(iv);
-        flat_ri[2 * idx] = re;
-        flat_ri[2 * idx + 1] = im;
-      }
-    }
-    if (grids_->nprocs > 1) {
-      MPI_Allreduce(MPI_IN_PLACE, flat_ri.data(), Naky * k_vecs * 2, MPI_DOUBLE, MPI_SUM, pars_->mpcom);
-    }
-    dots_out.resize(static_cast<std::size_t>(Naky) * static_cast<std::size_t>(k_vecs));
-    for (std::size_t idx = 0; idx < dots_out.size(); ++idx) {
-      dots_out[idx] = c64(flat_ri[2 * idx], flat_ri[2 * idx + 1]);
-    }
-  };
-
-  gx_eig::EvalCounterState eval_counters;
-  auto sync_counters = [&]() {
-    report.total_matvecs = eval_counters.total_matvecs;
-    report.total_rk4_steps = eval_counters.total_rk4_steps;
-    report.total_rhs_evals = eval_counters.total_rhs_evals;
-  };
-
-  auto apply_L = [&](MomentsG** in_G, MomentsG** out_G) {
-    solver_->fieldSolve(in_G, &fields_work);
-    for (int is = 0; is < Nspecies; ++is) {
-      in_G[is]->sync();
-      out_G[is]->set_zero();
-      in_G[is]->wait_sync();
-      linear_->rhs(in_G[is], &fields_work, out_G[is], StepArg<double>(dt_op));
-    }
-    if (!gx_eig::record_direct_rhs(eval_counters, 1)) {
-      if (pars_->iproc == 0) printf("Error: Linear Eigensolver RHS evaluation counter overflowed int64.\n");
-      exit(1);
-    }
-    sync_counters();
-  };
-
-  auto apply_Phi_tau = [&](const cuComplex* src_slices, cuComplex* dst_slices, const DevBuf<unsigned char>& mask_d,
-                           int steps) {
-    unpack_state(src_slices, G_work.data(), mask_d);
-    solver_->fieldSolve(G_work.data(), &fields_work);
-    double t_dummy = 0.0;
-    for (int s = 0; s < steps; ++s) {
-      rk4.advance(&t_dummy, G_work.data(), &fields_work);
-    }
-    pack_state(G_work.data(), dst_slices, mask_d);
-    if (!gx_eig::record_rk4_propagation(eval_counters, static_cast<std::int64_t>(steps))) {
-      if (pars_->iproc == 0) printf("Error: Linear Eigensolver evaluation counter overflowed int64.\n");
-      exit(1);
-    }
-    sync_counters();
-  };
-
-  int n_active = report.active_modes;
-  auto mark_mode_failed = [&](int iky, int restart_idx) {
-    auto& mode = report.modes[iky];
-    mode.status = gx_eig::EigenModeStatus::FAILED;
-    mode.converged = false;
-    mode.roundoff_limited = false;
-    mode.prop_converged = false;
-    mode.failed = true;
-    mode.rhs_evals = report.total_rhs_evals;
-    mode.restarts = restart_idx;
-    if (active_ky_h[iky]) {
-      active_ky_h[iky] = 0;
-      --n_active;
-    }
-  };
-
-  // Pack initial condition G, seed any zero active ky slice, and normalize.
-  upload_mask(active_ky_h, active_ky_d);
-  pack_state(G, w_slices.ptr, active_ky_d);
-  std::vector<double> init_norms;
-  compute_norms(w_slices.ptr, active_ky_d, init_norms);
-
-  std::vector<unsigned char> seed_mask_h(static_cast<std::size_t>(Naky), 0);
-  bool any_seed = false;
-  for (int iky = 0; iky < Naky; ++iky) {
-    if (!active_ky_h[iky]) continue;
-    if (!std::isfinite(init_norms[iky])) {
-      mark_mode_failed(iky, 0);
-    } else if (init_norms[iky] <= 1.0e-30) {
-      seed_mask_h[iky] = 1;
-      any_seed = true;
-    }
-  }
-  upload_mask(active_ky_h, active_ky_d);
-  if (any_seed) {
-    upload_mask(seed_mask_h, select_ky_d);
-    eig_kernels::batched_seed_slices<<<dim3(grid_slice, Naky), eig_kernels::kBlockThreads>>>(
-        w_slices.ptr, select_ky_d.ptr, P, N_slice_local, Nakx, pars_->random_seed + 1337u);
-    compute_norms(w_slices.ptr, active_ky_d, init_norms);
-  }
-  for (int iky = 0; iky < Naky; ++iky) {
-    if (active_ky_h[iky] && (!std::isfinite(init_norms[iky]) || !(init_norms[iky] > 1.0e-30))) {
-      mark_mode_failed(iky, 0);
-    }
-    scales_h[iky] = (active_ky_h[iky] && std::isfinite(init_norms[iky]) && init_norms[iky] > 1.0e-30)
-                        ? static_cast<float>(1.0 / init_norms[iky])
-                        : 0.0f;
-  }
-  upload_mask(active_ky_h, active_ky_d);
-  CP_TO_GPU(scales_d.ptr, scales_h.data(), static_cast<std::size_t>(Naky) * sizeof(float));
-  eig_kernels::batched_scale_slices_inplace<<<dim3(grid_slice, Naky), eig_kernels::kBlockThreads>>>(
-      w_slices.ptr, scales_d.ptr, active_ky_d.ptr, N_slice_local);
-
-  // One smoothing application of Phi_tau on extended grids to filter high-m initial transients before building V_0.
-  if (N_slice_global > 16 && n_active > 0) {
-    apply_Phi_tau(w_slices.ptr, g_cand_slices.ptr, active_ky_d, n_sub);
-    std::vector<double> smooth_norms;
-    compute_norms(g_cand_slices.ptr, active_ky_d, smooth_norms);
-    for (int iky = 0; iky < Naky; ++iky) {
-      if (active_ky_h[iky] && (!std::isfinite(smooth_norms[iky]) || !(smooth_norms[iky] > 1.0e-30))) {
-        mark_mode_failed(iky, 0);
-      }
-      scales_h[iky] = (active_ky_h[iky] && std::isfinite(smooth_norms[iky]) && smooth_norms[iky] > 1.0e-30)
-                          ? static_cast<float>(1.0 / smooth_norms[iky])
-                          : 0.0f;
-    }
-    upload_mask(active_ky_h, active_ky_d);
-    CP_TO_GPU(scales_d.ptr, scales_h.data(), static_cast<std::size_t>(Naky) * sizeof(float));
-    eig_kernels::batched_scale_to_basis<<<dim3(grid_slice, Naky), eig_kernels::kBlockThreads>>>(
-        g_cand_slices.ptr, V_basis.ptr, scales_d.ptr, active_ky_d.ptr, 0, basis_stride, N_slice_local);
-  } else if (n_active > 0) {
-    for (int iky = 0; iky < Naky; ++iky) scales_h[iky] = active_ky_h[iky] ? 1.0f : 0.0f;
-    CP_TO_GPU(scales_d.ptr, scales_h.data(), static_cast<std::size_t>(Naky) * sizeof(float));
-    eig_kernels::batched_scale_to_basis<<<dim3(grid_slice, Naky), eig_kernels::kBlockThreads>>>(
-        w_slices.ptr, V_basis.ptr, scales_d.ptr, active_ky_d.ptr, 0, basis_stride, N_slice_local);
-  }
-
-  // Per-ky Krylov-Schur state.
-  std::vector<ComplexMatrix> B_ky(static_cast<std::size_t>(Naky), ComplexMatrix(krylov_dim, krylov_dim));
-  std::vector<double> beta_last(static_cast<std::size_t>(Naky), 0.0);
-  std::vector<double> best_res_ky(static_cast<std::size_t>(Naky), std::numeric_limits<double>::infinity());
-  std::vector<unsigned char> has_saved_best(static_cast<std::size_t>(Naky), 0);
-  std::vector<unsigned char> saved_well_approx(static_cast<std::size_t>(Naky), 0);
-  std::vector<c64> prev_lam_ky(static_cast<std::size_t>(Naky), c64(std::numeric_limits<double>::quiet_NaN(), 0.0));
-  std::vector<int> mode_dim(static_cast<std::size_t>(Naky), krylov_dim);
-  std::vector<unsigned char> breakdown_ky(static_cast<std::size_t>(Naky), 0);
-  std::vector<ComplexMatrix> T_ky(static_cast<std::size_t>(Naky));
-  std::vector<ComplexMatrix> Z_ky(static_cast<std::size_t>(Naky));
-  std::vector<std::vector<std::vector<c64>>> cand_y_B(static_cast<std::size_t>(Naky));
-  std::vector<std::vector<double>> cand_ritz_res(static_cast<std::size_t>(Naky));
-  std::vector<double> min_ritz_res_ky(static_cast<std::size_t>(Naky), std::numeric_limits<double>::infinity());
+  KrylovSchurWorkspace ws(linear_, solver_, pars_, grids_, rk4, cfg, P, N_slice_local, N_slice_global, active_ky_h,
+                          report);
+  ws.initialize_basis(G);
 
   int start_j = 0;
-
-  // Verify candidate Schur Ritz modes directly against L for all ky in verify_mask_h,
-  // ranking well-approximated Ritz candidates by physical growth rate Re(<g, L g>/<g, g>).
-  auto verify_candidates_direct = [&](int cur_dim, int restart_idx, const std::vector<unsigned char>& verify_mask_h) {
-    int max_cands = 0;
-    for (int iky = 0; iky < Naky; ++iky) {
-      if (verify_mask_h[iky]) {
-        max_cands = std::max(max_cands, static_cast<int>(cand_y_B[iky].size()));
-      }
-    }
-    if (max_cands == 0) return;
-
-    std::vector<unsigned char> has_winner(static_cast<std::size_t>(Naky), 0);
-    std::vector<unsigned char> winner_well_approx(static_cast<std::size_t>(Naky), 0);
-    std::vector<gx_eig::RayleighValidation> winner_eval(static_cast<std::size_t>(Naky));
-    std::vector<double> winner_ritz(static_cast<std::size_t>(Naky), std::numeric_limits<double>::infinity());
-
-    for (int cand = 0; cand < max_cands; ++cand) {
-      std::vector<unsigned char> cand_mask(static_cast<std::size_t>(Naky), 0);
-      bool any_cand = false;
-      for (int iky = 0; iky < Naky; ++iky) {
-        if (!verify_mask_h[iky] || cand >= static_cast<int>(cand_y_B[iky].size())) continue;
-        cand_mask[iky] = 1;
-        any_cand = true;
-        const auto& y_vec = cand_y_B[iky][cand];
-        const int d = static_cast<int>(y_vec.size());
-        for (int row = 0; row < cur_dim; ++row) {
-          const c64 z = (row < d) ? y_vec[row] : c64(0.0, 0.0);
-          z_mat_h[static_cast<std::size_t>(iky) * static_cast<std::size_t>(cur_dim) + static_cast<std::size_t>(row)] =
-              make_cuComplex(static_cast<float>(z.real()), static_cast<float>(z.imag()));
-        }
-      }
-      if (!any_cand) continue;
-
-      upload_mask(cand_mask, select_ky_d);
-      CP_TO_GPU(z_mat_d.ptr, z_mat_h.data(),
-                static_cast<std::size_t>(Naky) * static_cast<std::size_t>(cur_dim) * sizeof(cuComplex));
-
-      eig_kernels::batched_basis_combine<<<dim3(grid_slice, 1, Naky), eig_kernels::kBlockThreads>>>(
-          V_basis.ptr, g_cand_slices.ptr, z_mat_d.ptr, select_ky_d.ptr, cur_dim, 1, basis_stride, 1, N_slice_local);
-
-      std::vector<double> g_norms;
-      compute_norms(g_cand_slices.ptr, select_ky_d, g_norms);
-      std::vector<unsigned char> eval_mask(static_cast<std::size_t>(Naky), 0);
-      bool any_eval = false;
-      for (int iky = 0; iky < Naky; ++iky) {
-        if (cand_mask[iky] && std::isfinite(g_norms[iky]) && g_norms[iky] > 1.0e-30) {
-          scales_h[iky] = static_cast<float>(1.0 / g_norms[iky]);
-          eval_mask[iky] = 1;
-          any_eval = true;
-        } else {
-          scales_h[iky] = 0.0f;
-        }
-      }
-      if (!any_eval) continue;
-
-      upload_mask(eval_mask, select_ky_d);
-      CP_TO_GPU(scales_d.ptr, scales_h.data(), static_cast<std::size_t>(Naky) * sizeof(float));
-      eig_kernels::batched_scale_slices_inplace<<<dim3(grid_slice, Naky), eig_kernels::kBlockThreads>>>(
-          g_cand_slices.ptr, scales_d.ptr, select_ky_d.ptr, N_slice_local);
-
-      unpack_state(g_cand_slices.ptr, G_work.data(), select_ky_d);
-      apply_L(G_work.data(), LG_work.data());
-      pack_state(LG_work.data(), Lg_slices.ptr, select_ky_d);
-
-      const std::size_t n_part = static_cast<std::size_t>(Naky) * static_cast<std::size_t>(n_chunks);
-      // Pass 1: scale-invariant max-abs of g and Lg across ranks (prevents FTZ flush or FP32 overflow on squaring).
-      eig_kernels::batched_rayleigh_maxabs<<<dim3(n_chunks, Naky), eig_kernels::kBlockThreads>>>(
-          g_cand_slices.ptr, Lg_slices.ptr, select_ky_d.ptr, norm_partials_d.ptr, N_slice_local, n_chunks);
-      CP_TO_CPU(norm_partials_h.data(), norm_partials_d.ptr, n_part * sizeof(float2));
-
-      std::vector<double> max_gl_buf(static_cast<std::size_t>(Naky) * 2, 0.0);
-      std::vector<int> nonfinite_gl(static_cast<std::size_t>(Naky), 0);
-      for (int iky = 0; iky < Naky; ++iky) {
-        if (!eval_mask[iky]) continue;
-        const std::size_t base = static_cast<std::size_t>(iky) * static_cast<std::size_t>(n_chunks);
-        double mg = 0.0, ml = 0.0;
-        for (int c = 0; c < n_chunks; ++c) {
-          mg = host_max_propagate_nonfinite(mg, static_cast<double>(norm_partials_h[base + c].x));
-          ml = host_max_propagate_nonfinite(ml, static_cast<double>(norm_partials_h[base + c].y));
-        }
-        if (!std::isfinite(mg) || !std::isfinite(ml)) {
-          nonfinite_gl[iky] = 1;
-          max_gl_buf[2 * iky + 0] = 0.0;
-          max_gl_buf[2 * iky + 1] = 0.0;
-        } else {
-          max_gl_buf[2 * iky + 0] = mg;
-          max_gl_buf[2 * iky + 1] = ml;
-        }
-      }
-      if (grids_->nprocs > 1) {
-        MPI_Allreduce(MPI_IN_PLACE, max_gl_buf.data(), Naky * 2, MPI_DOUBLE, MPI_MAX, pars_->mpcom);
-        MPI_Allreduce(MPI_IN_PLACE, nonfinite_gl.data(), Naky, MPI_INT, MPI_MAX, pars_->mpcom);
-      }
-
-      std::vector<int> shift_g_vec(static_cast<std::size_t>(Naky), 0);
-      std::vector<int> shift_l_vec(static_cast<std::size_t>(Naky), 0);
-      for (int iky = 0; iky < Naky; ++iky) {
-        if (!eval_mask[iky] || nonfinite_gl[iky] != 0) {
-          gl_scales_h[iky] = make_float2(1.0f, 1.0f);
-          continue;
-        }
-        float sg = 1.0f, sl = 1.0f;
-        choose_pow2_scale(max_gl_buf[2 * iky + 0], shift_g_vec[iky], sg);
-        choose_pow2_scale(max_gl_buf[2 * iky + 1], shift_l_vec[iky], sl);
-        gl_scales_h[iky] = make_float2(sg, sl);
-      }
-      CP_TO_GPU(gl_scales_d.ptr, gl_scales_h.data(), static_cast<std::size_t>(Naky) * sizeof(float2));
-
-      // Pass 2: power-of-two-scaled double-float Rayleigh reductions.
-      eig_kernels::batched_rayleigh_dd<<<dim3(n_chunks, Naky), eig_kernels::kBlockThreads>>>(
-          g_cand_slices.ptr, Lg_slices.ptr, gl_scales_d.ptr, select_ky_d.ptr, dot_partials_d.ptr, norm_partials_d.ptr,
-          norm_partials2_d.ptr, N_slice_local, n_chunks);
-      CP_TO_CPU(dot_partials_h.data(), dot_partials_d.ptr, n_part * sizeof(float4));
-      CP_TO_CPU(norm_partials_h.data(), norm_partials_d.ptr, n_part * sizeof(float2));
-      CP_TO_CPU(norm_partials2_h.data(), norm_partials2_d.ptr, n_part * sizeof(float2));
-
-      std::vector<double> ray_buf(static_cast<std::size_t>(Naky) * 4, 0.0);
-      for (int iky = 0; iky < Naky; ++iky) {
-        if (!eval_mask[iky]) continue;
-        const std::size_t base = static_cast<std::size_t>(iky) * static_cast<std::size_t>(n_chunks);
-        double re = 0.0, im = 0.0, gg = 0.0, ll = 0.0;
-        for (int c = 0; c < n_chunks; ++c) {
-          re += static_cast<double>(dot_partials_h[base + c].x) + static_cast<double>(dot_partials_h[base + c].y);
-          im += static_cast<double>(dot_partials_h[base + c].z) + static_cast<double>(dot_partials_h[base + c].w);
-          gg += static_cast<double>(norm_partials_h[base + c].x) + static_cast<double>(norm_partials_h[base + c].y);
-          ll += static_cast<double>(norm_partials2_h[base + c].x) + static_cast<double>(norm_partials2_h[base + c].y);
-        }
-        ray_buf[4 * iky + 0] = re;
-        ray_buf[4 * iky + 1] = im;
-        ray_buf[4 * iky + 2] = gg;
-        ray_buf[4 * iky + 3] = ll;
-      }
-      if (grids_->nprocs > 1) {
-        MPI_Allreduce(MPI_IN_PLACE, ray_buf.data(), Naky * 4, MPI_DOUBLE, MPI_SUM, pars_->mpcom);
-      }
-
-      std::vector<unsigned char> res_mask(static_cast<std::size_t>(Naky), 0);
-      std::vector<int> shift_pre_vec(static_cast<std::size_t>(Naky), 0);
-      std::vector<double> max_term_vec(static_cast<std::size_t>(Naky), 0.0);
-      bool any_res = false;
-      for (int iky = 0; iky < Naky; ++iky) {
-        lambdas_df_h[iky] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (!eval_mask[iky] || nonfinite_gl[iky] != 0) continue;
-        ray_buf[4 * iky + 0] = std::ldexp(ray_buf[4 * iky + 0], -(shift_g_vec[iky] + shift_l_vec[iky]));
-        ray_buf[4 * iky + 1] = std::ldexp(ray_buf[4 * iky + 1], -(shift_g_vec[iky] + shift_l_vec[iky]));
-        ray_buf[4 * iky + 2] = std::ldexp(ray_buf[4 * iky + 2], -2 * shift_g_vec[iky]);
-        ray_buf[4 * iky + 3] = std::ldexp(ray_buf[4 * iky + 3], -2 * shift_l_vec[iky]);
-        const double re = ray_buf[4 * iky + 0];
-        const double im = ray_buf[4 * iky + 1];
-        const double gg = ray_buf[4 * iky + 2];
-        const double ll = ray_buf[4 * iky + 3];
-        if (!std::isfinite(re) || !std::isfinite(im) || !std::isfinite(gg) || !(gg > 0.0) ||
-            !(std::sqrt(gg) > 1.0e-30) || !std::isfinite(ll) || ll < 0.0) {
-          continue;
-        }
-        const double lam_re = re / gg;
-        const double lam_im = im / gg;
-        if (!std::isfinite(lam_re) || !std::isfinite(lam_im)) continue;
-        const double max_term =
-            std::max(max_gl_buf[2 * iky + 1], std::hypot(lam_re, lam_im) * max_gl_buf[2 * iky + 0]);
-        max_term_vec[iky] = max_term;
-        float sp = 1.0f;
-        choose_pow2_scale(max_term, shift_pre_vec[iky], sp);
-        gl_scales_h[iky] = make_float2(gl_scales_h[iky].x, sp);
-
-        const double lam_re_s = std::ldexp(lam_re, shift_pre_vec[iky] - shift_g_vec[iky]);
-        const double lam_im_s = std::ldexp(lam_im, shift_pre_vec[iky] - shift_g_vec[iky]);
-        const float re_hi = static_cast<float>(lam_re_s);
-        const float re_lo = static_cast<float>(lam_re_s - static_cast<double>(re_hi));
-        const float im_hi = static_cast<float>(lam_im_s);
-        const float im_lo = static_cast<float>(lam_im_s - static_cast<double>(im_hi));
-        if (!std::isfinite(re_hi) || !std::isfinite(re_lo) || !std::isfinite(im_hi) || !std::isfinite(im_lo)) {
-          continue;
-        }
-        lambdas_df_h[iky] = make_float4(re_hi, re_lo, im_hi, im_lo);
-        res_mask[iky] = 1;
-        any_res = true;
-      }
-      if (!any_res) continue;
-
-      upload_mask(res_mask, select_ky_d);
-      CP_TO_GPU(gl_scales_d.ptr, gl_scales_h.data(), static_cast<std::size_t>(Naky) * sizeof(float2));
-      CP_TO_GPU(lambdas_df_d.ptr, lambdas_df_h.data(), static_cast<std::size_t>(Naky) * sizeof(float4));
-
-      // Residual Pass 1: max-abs of pre-scaled double-float (s_pre*Lg - lam_s*(s_g*g)) across ranks.
-      eig_kernels::batched_residual_maxabs_dd<<<dim3(n_chunks, Naky), eig_kernels::kBlockThreads>>>(
-          g_cand_slices.ptr, Lg_slices.ptr, lambdas_df_d.ptr, gl_scales_d.ptr, select_ky_d.ptr, r_max_partials_d.ptr,
-          N_slice_local, n_chunks);
-      CP_TO_CPU(r_max_partials_h.data(), r_max_partials_d.ptr, n_part * sizeof(float));
-
-      std::vector<double> max_r_vec(static_cast<std::size_t>(Naky), 0.0);
-      std::vector<int> nonfinite_r(static_cast<std::size_t>(Naky), 0);
-      for (int iky = 0; iky < Naky; ++iky) {
-        if (!res_mask[iky]) continue;
-        const std::size_t base = static_cast<std::size_t>(iky) * static_cast<std::size_t>(n_chunks);
-        double mr = 0.0;
-        for (int c = 0; c < n_chunks; ++c) {
-          mr = host_max_propagate_nonfinite(mr, static_cast<double>(r_max_partials_h[base + c]));
-        }
-        if (!std::isfinite(mr)) {
-          nonfinite_r[iky] = 1;
-          max_r_vec[iky] = 0.0;
-        } else {
-          max_r_vec[iky] = mr;
-        }
-      }
-      if (grids_->nprocs > 1) {
-        MPI_Allreduce(MPI_IN_PLACE, max_r_vec.data(), Naky, MPI_DOUBLE, MPI_MAX, pars_->mpcom);
-        MPI_Allreduce(MPI_IN_PLACE, nonfinite_r.data(), Naky, MPI_INT, MPI_MAX, pars_->mpcom);
-      }
-
-      std::vector<int> shift_r_vec(static_cast<std::size_t>(Naky), 0);
-      std::vector<unsigned char> res_sq_mask(static_cast<std::size_t>(Naky), 0);
-      bool any_res_sq = false;
-      for (int iky = 0; iky < Naky; ++iky) {
-        r_scales_h[iky] = 1.0f;
-        if (!res_mask[iky] || nonfinite_r[iky] != 0) continue;
-        if (max_r_vec[iky] > 0.0) {
-          choose_pow2_scale(max_r_vec[iky], shift_r_vec[iky], r_scales_h[iky]);
-          res_sq_mask[iky] = 1;
-          any_res_sq = true;
-        }
-      }
-
-      std::vector<double> res2_vec(static_cast<std::size_t>(Naky), 0.0);
-      if (any_res_sq) {
-        upload_mask(res_sq_mask, select_ky_d);
-        CP_TO_GPU(r_scales_d.ptr, r_scales_h.data(), static_cast<std::size_t>(Naky) * sizeof(float));
-        eig_kernels::batched_residual_norm2_dd<<<dim3(n_chunks, Naky), eig_kernels::kBlockThreads>>>(
-            g_cand_slices.ptr, Lg_slices.ptr, lambdas_df_d.ptr, gl_scales_d.ptr, r_scales_d.ptr, select_ky_d.ptr,
-            norm_partials_d.ptr, N_slice_local, n_chunks);
-        CP_TO_CPU(norm_partials_h.data(), norm_partials_d.ptr, n_part * sizeof(float2));
-
-        for (int iky = 0; iky < Naky; ++iky) {
-          if (!res_sq_mask[iky]) continue;
-          const std::size_t base = static_cast<std::size_t>(iky) * static_cast<std::size_t>(n_chunks);
-          double s = 0.0;
-          for (int c = 0; c < n_chunks; ++c) {
-            s += static_cast<double>(norm_partials_h[base + c].x) + static_cast<double>(norm_partials_h[base + c].y);
-          }
-          res2_vec[iky] = s;
-        }
-        if (grids_->nprocs > 1) {
-          MPI_Allreduce(MPI_IN_PLACE, res2_vec.data(), Naky, MPI_DOUBLE, MPI_SUM, pars_->mpcom);
-        }
-        for (int iky = 0; iky < Naky; ++iky) {
-          if (res_sq_mask[iky]) {
-            res2_vec[iky] = std::ldexp(res2_vec[iky], -2 * (shift_pre_vec[iky] + shift_r_vec[iky]));
-          }
-        }
-      }
-      for (int iky = 0; iky < Naky; ++iky) {
-        if (res_mask[iky] && nonfinite_r[iky] != 0) {
-          res2_vec[iky] = std::numeric_limits<double>::quiet_NaN();
-        }
-      }
-
-      std::vector<unsigned char> copy_win_mask(static_cast<std::size_t>(Naky), 0);
-      bool any_win_copy = false;
-      for (int iky = 0; iky < Naky; ++iky) {
-        if (!res_mask[iky]) continue;
-        const gx_eig::RayleighValidation rv = gx_eig::validate_rayleigh_reductions(
-            ray_buf[4 * iky + 0], ray_buf[4 * iky + 1], ray_buf[4 * iky + 2], ray_buf[4 * iky + 3], res2_vec[iky],
-            1.0e-30, max_term_vec[iky], N_slice_global, grids_->nprocs);
-        if (!rv.valid) continue;
-
-        const double ritz_p = cand_ritz_res[iky][cand];
-        const bool direct_conv_p = rv.certifies_tolerance(tol);
-        const bool well_p = direct_conv_p || (ritz_p <= std::max(5.0e-2, 100.0 * tol));
-
-        bool take = false;
-        if (!has_winner[iky]) {
-          take = true;
-        } else if (well_p != (winner_well_approx[iky] != 0)) {
-          take = well_p;
-        } else if (rv.lambda.real() > winner_eval[iky].lambda.real() + 1.0e-12) {
-          take = true;
-        } else if (std::abs(rv.lambda.real() - winner_eval[iky].lambda.real()) <= 1.0e-12 &&
-                   rv.metric < winner_eval[iky].metric) {
-          take = true;
-        }
-
-        if (take) {
-          has_winner[iky] = 1;
-          winner_well_approx[iky] = well_p ? 1 : 0;
-          winner_eval[iky] = rv;
-          winner_ritz[iky] = ritz_p;
-          copy_win_mask[iky] = 1;
-          any_win_copy = true;
-        }
-      }
-
-      if (any_win_copy) {
-        upload_mask(copy_win_mask, select_ky_d);
-        eig_kernels::batched_copy_selected_slices<<<dim3(grid_slice, Naky), eig_kernels::kBlockThreads>>>(
-            g_cand_slices.ptr, g_win_slices.ptr, select_ky_d.ptr, N_slice_local);
-      }
-    }
-
-    std::vector<unsigned char> save_best_mask(static_cast<std::size_t>(Naky), 0);
-    bool any_save = false;
-    for (int iky = 0; iky < Naky; ++iky) {
-      if (!verify_mask_h[iky]) continue;
-      if (!has_winner[iky]) {
-        // Every Ritz candidate failed finite/nonzero/non-negative residual validation.
-        mark_mode_failed(iky, restart_idx);
-        continue;
-      }
-
-      const gx_eig::RayleighValidation& rv = winner_eval[iky];
-      const double ritz_r = winner_ritz[iky];
-      const double lam_delta =
-          std::isfinite(prev_lam_ky[iky].real())
-              ? (std::abs(rv.lambda - prev_lam_ky[iky]) / std::max(1.0e-3, std::abs(rv.lambda)))
-              : 1.0;
-      prev_lam_ky[iky] = rv.lambda;
-
-      // CONVERGED is strictly reserved for finite, nonzero candidates whose certified upper bound
-      // (measured residual + provable DF/FTZ uncertainty bound) satisfies <= tol.
-      // ROUNDOFF_LIMITED records propagator convergence locked at the FP32 operator roundoff floor
-      // or below the DF/FTZ certification bound without conflating it with direct operator convergence.
-      const bool direct_conv = rv.certifies_tolerance(tol);
-      const bool cert_bound_limited =
-          !direct_conv && ((rv.rel_residual <= tol) || (rv.abs_residual <= tol)) && (ritz_r <= tol);
-      const bool fp32_floor_locked =
-          !direct_conv &&
-          (cert_bound_limited || ((N_slice_global > 16) && (fp32_op_floor > tol) && (ritz_r <= tol) &&
-                                  (lam_delta <= std::max(1.0e-5, 0.5 * tol)) && (rv.metric <= 4.0 * fp32_op_floor)));
-      const bool prop_conv = direct_conv || fp32_floor_locked || (ritz_r <= tol);
-
-      const bool well_w = (winner_well_approx[iky] != 0);
-      const bool improved = !has_saved_best[iky] || (well_w && !saved_well_approx[iky]) ||
-                            (well_w == (saved_well_approx[iky] != 0) && rv.metric < best_res_ky[iky]);
-
-      if (pars_->debug && pars_->iproc == 0) {
-        const char* tag = direct_conv ? "CONVERGED" : (fp32_floor_locked ? "ROUNDOFF_LIMITED" : "");
-        printf("  [eig verify] r=%d dim=%2d iky=%2d (ky=%.3f): om=%+.6f gam=%+.6f rel=%.2e abs=%.2e ritz=%.2e dlam=%.2e %s\n",
-               restart_idx, cur_dim, iky, grids_->ky_h[iky], -rv.lambda.imag(), rv.lambda.real(), rv.rel_residual,
-               rv.abs_residual, ritz_r, lam_delta, tag);
-      }
-
-      if (direct_conv || fp32_floor_locked || improved) {
-        best_res_ky[iky] = rv.metric;
-        has_saved_best[iky] = 1;
-        saved_well_approx[iky] = well_w ? 1 : 0;
-        save_best_mask[iky] = 1;
-        any_save = true;
-        auto& mode = report.modes[iky];
-        mode.gamma = rv.lambda.real();
-        mode.omega = -rv.lambda.imag();
-        mode.abs_residual = rv.abs_residual;
-        mode.rel_residual = rv.rel_residual;
-        mode.ritz_residual = ritz_r;
-        mode.rhs_evals = report.total_rhs_evals;
-        mode.restarts = restart_idx;
-        mode.eval_dim = mode_dim[iky];
-        mode.eval_candidates = static_cast<int>(cand_y_B[iky].size());
-        mode.converged = direct_conv;
-        mode.roundoff_limited = fp32_floor_locked;
-        mode.prop_converged = prop_conv;
-        mode.failed = false;
-        if (direct_conv) {
-          mode.status = gx_eig::EigenModeStatus::CONVERGED;
-        } else if (fp32_floor_locked) {
-          mode.status = gx_eig::EigenModeStatus::ROUNDOFF_LIMITED;
-        }
-      }
-
-      if ((direct_conv || fp32_floor_locked) && active_ky_h[iky]) {
-        active_ky_h[iky] = 0;
-        --n_active;
-      }
-    }
-
-    if (any_save) {
-      upload_mask(save_best_mask, select_ky_d);
-      eig_kernels::batched_copy_selected_slices<<<dim3(grid_slice, Naky), eig_kernels::kBlockThreads>>>(
-          g_win_slices.ptr, g_best_slices.ptr, select_ky_d.ptr, N_slice_local);
-    }
-    upload_mask(active_ky_h, active_ky_d);
-  };
-
-  // Main batched per-ky Krylov-Schur loop on Phi_tau = RK4_steps(tau).
-  std::vector<c64> dots_h;
-  std::vector<double> w_norms_h;
-
-  for (int restart = 0; restart < max_restarts && n_active > 0; ++restart) {
+  for (int restart = 0; restart < cfg.max_restarts && ws.n_active() > 0; ++restart) {
     report.total_restarts = restart;
-    std::fill(breakdown_ky.begin(), breakdown_ky.end(), 0);
-    std::fill(mode_dim.begin(), mode_dim.end(), krylov_dim);
+    ws.begin_restart_cycle();
 
-    for (int j = start_j; j < krylov_dim && n_active > 0; ++j) {
-      std::vector<unsigned char> step_mask = active_ky_h;
-      for (int iky = 0; iky < Naky; ++iky) {
-        if (breakdown_ky[iky]) step_mask[iky] = 0;
-      }
-      upload_mask(step_mask, select_ky_d);
-
-      for (int iky = 0; iky < Naky; ++iky) z_mat_h[iky] = make_cuComplex(1.0f, 0.0f);
-      CP_TO_GPU(z_mat_d.ptr, z_mat_h.data(), static_cast<std::size_t>(Naky) * sizeof(cuComplex));
-      eig_kernels::batched_basis_combine<<<dim3(grid_slice, 1, Naky), eig_kernels::kBlockThreads>>>(
-          V_basis.ptr + static_cast<std::size_t>(j) * N_slice_local, g_cand_slices.ptr, z_mat_d.ptr, select_ky_d.ptr, 1,
-          1, basis_stride, 1, N_slice_local);
-
-      apply_Phi_tau(g_cand_slices.ptr, w_slices.ptr, select_ky_d, n_sub);
-
-      // CGS2 orthogonalization against V[0..j].
-      const int k_vecs = j + 1;
-      for (int iky = 0; iky < Naky; ++iky) {
-        if (!step_mask[iky]) continue;
-        for (int i = 0; i <= j; ++i) B_ky[iky](i, j) = c64(0.0, 0.0);
-      }
-
-      for (int pass = 0; pass < 2; ++pass) {
-        compute_multi_dots(V_basis.ptr, basis_stride, w_slices.ptr, k_vecs, select_ky_d, dots_h);
-        bool any_dot_fail = false;
-        for (int iky = 0; iky < Naky; ++iky) {
-          if (!step_mask[iky]) continue;
-          bool bad_dot = false;
-          for (int i = 0; i < k_vecs; ++i) {
-            const c64 h_ij = dots_h[static_cast<std::size_t>(iky) * static_cast<std::size_t>(k_vecs) + i];
-            if (!std::isfinite(h_ij.real()) || !std::isfinite(h_ij.imag())) {
-              bad_dot = true;
-              break;
-            }
-          }
-          if (bad_dot) {
-            mark_mode_failed(iky, restart);
-            step_mask[iky] = 0;
-            any_dot_fail = true;
-            for (int i = 0; i < k_vecs; ++i) {
-              coeffs_h[static_cast<std::size_t>(iky) * static_cast<std::size_t>(k_vecs) + i] =
-                  make_cuComplex(0.0f, 0.0f);
-            }
-            continue;
-          }
-          for (int i = 0; i < k_vecs; ++i) {
-            const c64 h_ij = dots_h[static_cast<std::size_t>(iky) * static_cast<std::size_t>(k_vecs) + i];
-            B_ky[iky](i, j) += h_ij;
-            coeffs_h[static_cast<std::size_t>(iky) * static_cast<std::size_t>(k_vecs) + i] =
-                make_cuComplex(static_cast<float>(h_ij.real()), static_cast<float>(h_ij.imag()));
-          }
-        }
-        if (any_dot_fail) {
-          upload_mask(step_mask, select_ky_d);
-          upload_mask(active_ky_h, active_ky_d);
-        }
-        CP_TO_GPU(coeffs_d.ptr, coeffs_h.data(),
-                  static_cast<std::size_t>(Naky) * static_cast<std::size_t>(k_vecs) * sizeof(cuComplex));
-        eig_kernels::batched_cgs_axpy<<<dim3(grid_slice, Naky), eig_kernels::kBlockThreads>>>(
-            w_slices.ptr, V_basis.ptr, coeffs_d.ptr, select_ky_d.ptr, k_vecs, basis_stride, N_slice_local);
-      }
-
-      compute_norms(w_slices.ptr, select_ky_d, w_norms_h);
-
-      bool any_breakdown = false;
-      bool any_norm_fail = false;
-      std::vector<unsigned char> norm_mask(static_cast<std::size_t>(Naky), 0);
-      for (int iky = 0; iky < Naky; ++iky) {
-        if (!step_mask[iky]) {
-          scales_h[iky] = 0.0f;
-          continue;
-        }
-        const double h_next = w_norms_h[iky];
-        if (!std::isfinite(h_next)) {
-          mark_mode_failed(iky, restart);
-          scales_h[iky] = 0.0f;
-          any_norm_fail = true;
-          continue;
-        }
-        if (j + 1 < krylov_dim) {
-          if (h_next <= 1e-11) {
-            B_ky[iky](j + 1, j) = c64(0.0, 0.0);
-            beta_last[iky] = 0.0;
-            mode_dim[iky] = j + 1;
-            breakdown_ky[iky] = 1;
-            any_breakdown = true;
-            scales_h[iky] = 0.0f;
-          } else {
-            B_ky[iky](j + 1, j) = c64(h_next, 0.0);
-            beta_last[iky] = h_next;
-            scales_h[iky] = static_cast<float>(1.0 / h_next);
-            norm_mask[iky] = 1;
-          }
-        } else {
-          beta_last[iky] = h_next;
-          mode_dim[iky] = krylov_dim;
-          if (h_next > 1e-12) {
-            scales_h[iky] = static_cast<float>(1.0 / h_next);
-            norm_mask[iky] = 1;
-          } else {
-            scales_h[iky] = 0.0f;
-          }
-        }
-      }
-      if (any_norm_fail) upload_mask(active_ky_h, active_ky_d);
-
-      upload_mask(norm_mask, select_ky_d);
-      CP_TO_GPU(scales_d.ptr, scales_h.data(), static_cast<std::size_t>(Naky) * sizeof(float));
-      eig_kernels::batched_scale_to_basis<<<dim3(grid_slice, Naky), eig_kernels::kBlockThreads>>>(
-          w_slices.ptr, V_basis.ptr, scales_d.ptr, select_ky_d.ptr, j + 1, basis_stride, N_slice_local);
+    for (int j = start_j; j < cfg.krylov_dim && ws.n_active() > 0; ++j) {
+      const bool any_breakdown = ws.expand_krylov_step(j, restart);
 
       // Schur + Ritz check every 2 steps (tiny CPU Schur cost, catches converged modes immediately).
       const int cur_dim = j + 1;
-      const bool end_of_cycle = (j + 1 == krylov_dim);
-      const bool mid_check = (!end_of_cycle) && (cur_dim >= std::max(6, nev + 4)) && (cur_dim % 2 == 0);
-
+      const bool end_of_cycle = (cur_dim == cfg.krylov_dim);
+      const bool mid_check = (!end_of_cycle) && (cur_dim >= std::max(6, cfg.nev + 4)) && (cur_dim % 2 == 0);
       if (end_of_cycle || mid_check || any_breakdown) {
-        std::vector<unsigned char> verify_mask(static_cast<std::size_t>(Naky), 0);
-        const double ritz_trigger = std::max(5e-4, 50.0 * tol);
-        bool any_mid_trigger = false;
-        bool any_schur_fail = false;
-
-        for (int iky = 0; iky < Naky; ++iky) {
-          if (!active_ky_h[iky]) continue;
-          const int d = breakdown_ky[iky] ? mode_dim[iky] : cur_dim;
-          mode_dim[iky] = d;
-          ComplexMatrix T(d, d, c64(0.0, 0.0));
-          for (int c = 0; c < d; ++c)
-            for (int r = 0; r < d; ++r) T(r, c) = B_ky[iky](r, c);
-          ComplexMatrix Z;
-          if (!gx_eig::complex_schur(T, Z)) {
-            mark_mode_failed(iky, restart);
-            any_schur_fail = true;
-            continue;
-          }
-          const int k_ord = std::min(keep_dim, d);
-          gx_eig::reorder_schur(T, Z, std::max(k_ord, std::min(nev, d)), true);
-
-          // Evaluate ALL d Schur Ritz vectors in the active Krylov basis (matching the host
-          // candidate policy identically) so physical Rayleigh-Ritz ranking never discards a
-          // higher-gamma mode already present in the basis due to RK4 frequency damping.
-          const int n_cand_ky = d;
-          std::vector<std::vector<c64>> y_cands;
-          std::vector<double> ritz_cands;
-          y_cands.reserve(static_cast<std::size_t>(n_cand_ky));
-          ritz_cands.reserve(static_cast<std::size_t>(n_cand_ky));
-
-          const double tail_b = (static_cast<std::size_t>(d) == N_slice_global) ? 0.0 : beta_last[iky];
-          double min_ritz_ky = std::numeric_limits<double>::infinity();
-          for (int p = 0; p < n_cand_ky; ++p) {
-            std::vector<c64> y_B(static_cast<std::size_t>(d), c64(0.0, 0.0));
-            if (p == 0) {
-              for (int r = 0; r < d; ++r) y_B[r] = Z(r, 0);
-            } else {
-              const std::vector<c64> y_T = gx_eig::upper_triangular_eigenvector(T, p);
-              for (int r = 0; r < d; ++r) {
-                c64 acc(0.0, 0.0);
-                for (int c = 0; c <= p; ++c) acc += Z(r, c) * y_T[c];
-                y_B[r] = acc;
-              }
-              double yn2 = 0.0;
-              for (int r = 0; r < d; ++r) yn2 += std::norm(y_B[r]);
-              if (!std::isfinite(yn2) || !(yn2 > 0.0)) continue;
-              const double yn = std::sqrt(yn2);
-              if (!(yn > 1.0e-30)) continue;
-              for (int r = 0; r < d; ++r) y_B[r] /= yn;
-            }
-            const double mu_abs = std::abs(T(p, p));
-            const double ritz_r =
-                (std::isfinite(mu_abs) && mu_abs > 1.0e-30)
-                    ? (tail_b * std::abs(y_B[d - 1]) / mu_abs)
-                    : std::numeric_limits<double>::infinity();
-            min_ritz_ky = std::min(min_ritz_ky, ritz_r);
-            y_cands.push_back(std::move(y_B));
-            ritz_cands.push_back(ritz_r);
-          }
-
-          if (y_cands.empty()) {
-            mark_mode_failed(iky, restart);
-            any_schur_fail = true;
-            continue;
-          }
-
-          T_ky[iky] = std::move(T);
-          Z_ky[iky] = std::move(Z);
-          cand_y_B[iky] = std::move(y_cands);
-          cand_ritz_res[iky] = std::move(ritz_cands);
-          min_ritz_res_ky[iky] = min_ritz_ky;
-
-          if (end_of_cycle || breakdown_ky[iky] || min_ritz_ky <= ritz_trigger) {
-            verify_mask[iky] = 1;
-            any_mid_trigger = true;
-          }
-        }
-        if (any_schur_fail) upload_mask(active_ky_h, active_ky_d);
-
-        if (any_mid_trigger && !end_of_cycle) {
-          for (int iky = 0; iky < Naky; ++iky) {
-            if (active_ky_h[iky] && min_ritz_res_ky[iky] <= 5e-2) verify_mask[iky] = 1;
-          }
-        }
-
-        if (any_mid_trigger) {
-          verify_candidates_direct(cur_dim, restart, verify_mask);
+        std::vector<unsigned char> verify_mask;
+        if (ws.select_schur_candidates(cur_dim, restart, end_of_cycle, verify_mask)) {
+          ws.verify_candidates_direct(cur_dim, restart, verify_mask);
         }
       }
     }
 
-    if (n_active == 0 || restart + 1 == max_restarts || static_cast<std::size_t>(krylov_dim) == N_slice_global) {
+    if (ws.n_active() == 0 || restart + 1 == cfg.max_restarts ||
+        static_cast<std::size_t>(cfg.krylov_dim) == N_slice_global) {
       break;
     }
-
-    // Krylov-Schur restart: compress active ky bases to keep_dim Schur vectors + tail residual vector.
-    const int k_ord = std::min(keep_dim, krylov_dim - 1);
-    std::vector<unsigned char> restart_mask(static_cast<std::size_t>(Naky), 0);
-    std::vector<unsigned char> reseed_tail_mask(static_cast<std::size_t>(Naky), 0);
-    bool any_reseed_tail = false;
-
-    for (int iky = 0; iky < Naky; ++iky) {
-      if (!active_ky_h[iky]) continue;
-      restart_mask[iky] = 1;
-      const int d = mode_dim[iky];
-      for (int col = 0; col < k_ord; ++col) {
-        for (int row = 0; row < krylov_dim; ++row) {
-          const c64 z = (row < d && col < d) ? Z_ky[iky](row, col) : c64(0.0, 0.0);
-          const std::size_t idx =
-              (static_cast<std::size_t>(iky) * static_cast<std::size_t>(k_ord) + static_cast<std::size_t>(col)) *
-                  static_cast<std::size_t>(krylov_dim) +
-              static_cast<std::size_t>(row);
-          z_mat_h[idx] = make_cuComplex(static_cast<float>(z.real()), static_cast<float>(z.imag()));
-        }
-      }
-
-      B_ky[iky] = ComplexMatrix(krylov_dim, krylov_dim, c64(0.0, 0.0));
-      for (int col = 0; col < std::min(k_ord, d); ++col) {
-        for (int row = 0; row <= col; ++row) B_ky[iky](row, col) = T_ky[iky](row, col);
-        B_ky[iky](k_ord, col) = beta_last[iky] * Z_ky[iky](d - 1, col);
-      }
-      if (beta_last[iky] <= 1e-12) {
-        reseed_tail_mask[iky] = 1;
-        any_reseed_tail = true;
-      }
-    }
-
-    upload_mask(restart_mask, active_ky_d);
-    CP_TO_GPU(z_mat_d.ptr, z_mat_h.data(),
-              static_cast<std::size_t>(Naky) * static_cast<std::size_t>(k_ord) *
-                  static_cast<std::size_t>(krylov_dim) * sizeof(cuComplex));
-
-    eig_kernels::batched_basis_combine<<<dim3(grid_slice, k_ord, Naky), eig_kernels::kBlockThreads>>>(
-        V_basis.ptr, V_tmp.ptr, z_mat_d.ptr, active_ky_d.ptr, krylov_dim, k_ord, basis_stride, keep_dim, N_slice_local);
-
-    eig_kernels::batched_commit_restart_basis<<<dim3(grid_slice, k_ord + 1, Naky), eig_kernels::kBlockThreads>>>(
-        V_tmp.ptr, V_basis.ptr, active_ky_d.ptr, k_ord, krylov_dim, keep_dim, basis_stride, N_slice_local);
-
-    if (any_reseed_tail) {
-      upload_mask(reseed_tail_mask, select_ky_d);
-      eig_kernels::batched_seed_slices<<<dim3(grid_slice, Naky), eig_kernels::kBlockThreads>>>(
-          w_slices.ptr, select_ky_d.ptr, P, N_slice_local, Nakx,
-          pars_->random_seed + 4099u + static_cast<unsigned int>(restart * 97));
-      for (int pass = 0; pass < 2; ++pass) {
-        compute_multi_dots(V_basis.ptr, basis_stride, w_slices.ptr, k_ord, select_ky_d, dots_h);
-        for (int iky = 0; iky < Naky; ++iky) {
-          if (!reseed_tail_mask[iky]) continue;
-          for (int i = 0; i < k_ord; ++i) {
-            const c64 h_i = dots_h[static_cast<std::size_t>(iky) * static_cast<std::size_t>(k_ord) + i];
-            coeffs_h[static_cast<std::size_t>(iky) * static_cast<std::size_t>(k_ord) + i] =
-                make_cuComplex(static_cast<float>(h_i.real()), static_cast<float>(h_i.imag()));
-          }
-        }
-        CP_TO_GPU(coeffs_d.ptr, coeffs_h.data(),
-                  static_cast<std::size_t>(Naky) * static_cast<std::size_t>(k_ord) * sizeof(cuComplex));
-        eig_kernels::batched_cgs_axpy<<<dim3(grid_slice, Naky), eig_kernels::kBlockThreads>>>(
-            w_slices.ptr, V_basis.ptr, coeffs_d.ptr, select_ky_d.ptr, k_ord, basis_stride, N_slice_local);
-      }
-      compute_norms(w_slices.ptr, select_ky_d, w_norms_h);
-      for (int iky = 0; iky < Naky; ++iky) {
-        scales_h[iky] = (reseed_tail_mask[iky] && w_norms_h[iky] > 0.0) ? static_cast<float>(1.0 / w_norms_h[iky]) : 0.0f;
-      }
-      CP_TO_GPU(scales_d.ptr, scales_h.data(), static_cast<std::size_t>(Naky) * sizeof(float));
-      eig_kernels::batched_scale_to_basis<<<dim3(grid_slice, Naky), eig_kernels::kBlockThreads>>>(
-          w_slices.ptr, V_basis.ptr, scales_d.ptr, select_ky_d.ptr, k_ord, basis_stride, N_slice_local);
-    }
-
-    start_j = k_ord;
+    start_j = ws.compress_restart_basis(restart);
   }
 
-  // Write final unit-normalized eigenmodes into G, sync Hermite ghosts, and solve fields.
-  std::vector<unsigned char> final_mask(static_cast<std::size_t>(Naky), 0);
-  report.converged_modes = 0;
-  report.roundoff_limited_modes = 0;
-  report.max_restarts_modes = 0;
-  report.failed_modes = 0;
-  for (int iky = 0; iky < Naky; ++iky) {
-    auto& mode = report.modes[iky];
-    if (!mode.active) {
-      mode.status = gx_eig::EigenModeStatus::INACTIVE;
-      continue;
-    }
-    if (mode.status == gx_eig::EigenModeStatus::INACTIVE) {
-      mode.status = gx_eig::EigenModeStatus::MAX_RESTARTS;
-    }
-    switch (mode.status) {
-      case gx_eig::EigenModeStatus::CONVERGED:
-        ++report.converged_modes;
-        break;
-      case gx_eig::EigenModeStatus::ROUNDOFF_LIMITED:
-        ++report.roundoff_limited_modes;
-        break;
-      case gx_eig::EigenModeStatus::MAX_RESTARTS:
-        ++report.max_restarts_modes;
-        break;
-      case gx_eig::EigenModeStatus::FAILED:
-        ++report.failed_modes;
-        break;
-      case gx_eig::EigenModeStatus::INACTIVE:
-        break;
-    }
-    if (!mode.failed && has_saved_best[iky]) {
-      final_mask[iky] = 1;
-    }
-  }
-  report.all_converged =
-      (report.active_modes > 0) && (report.converged_modes == report.active_modes) && (report.failed_modes == 0);
-
-  upload_mask(final_mask, select_ky_d);
-  unpack_state(g_best_slices.ptr, G, select_ky_d);
-  for (int is = 0; is < Nspecies; ++is) G[is]->sync(true);
-  solver_->fieldSolve(G, fields);
-  checkCuda(cudaDeviceSynchronize());
-
-  if (pars_->iproc == 0) {
-    printf("\n=== Linear Eigensolver Results ===\n");
-    printf("Converged: %d / %d active ky modes (roundoff_limited=%d, max_restarts=%d, failed=%d) | "
-           "matvecs=%lld, rk4_steps=%lld, rhs_evals=%lld, restarts=%d\n",
-           report.converged_modes, report.active_modes, report.roundoff_limited_modes, report.max_restarts_modes,
-           report.failed_modes, static_cast<long long>(report.total_matvecs),
-           static_cast<long long>(report.total_rk4_steps), static_cast<long long>(report.total_rhs_evals),
-           report.total_restarts);
-    printf("%-8s  %12s  %12s  %11s  %11s  %11s  %9s  %s\n",
-           "ky", "omega", "gamma", "rel_res", "abs_res", "ritz_res", "rhs_evals", "status");
-    for (int iky = 0; iky < Naky; ++iky) {
-      const auto& m = report.modes[iky];
-      if (!m.active) continue;
-      printf("%-8.4f  %+12.6f  %+12.6f  %11.3e  %11.3e  %11.3e  %9lld  %s\n",
-             m.ky, m.omega, m.gamma, m.rel_residual, m.abs_residual, m.ritz_residual,
-             static_cast<long long>(m.rhs_evals), gx_eig::eigen_mode_status_name(m.status));
-    }
-    printf("\n");
-    fflush(stdout);
-  }
-
+  ws.finalize_and_report(G, fields);
   return report;
 }
