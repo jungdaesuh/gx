@@ -52,6 +52,15 @@ class FusedNL {
   // Two-pass ScratchPhase::nlps contract (scratch_arena.h): Pass 1 reserves mixed-space and optional kxstar buffers;
   // Pass 2 slices them from scratch (must outlive FusedNL), or allocates standalone device memory when scratch == nullptr.
   static void reserve_scratch(const Geometry& g, PhaseCursor& scratch);
+  // Auto-tiling policy: when untiled Hermite scratch (rows_g_ + out_) exceeds kTileAutoThresholdBytes (512 MiB),
+  // FusedNL tiles Hermite m into MB-aligned chunks targeting kTileTargetBytes (256 MiB). Override via
+  // GX_FUSED_NL_TILE_NM: unset/empty/"auto" (auto), "0"/"off" (untiled), or even k >= 2 (clamped to g.nm; odd or
+  // invalid values abort). Returns 0 when g.nm <= 0, else tile_nm <= g.nm.
+  static constexpr std::size_t kTileAutoThresholdBytes = 512ULL * 1024ULL * 1024ULL;
+  static constexpr std::size_t kTileTargetBytes = 256ULL * 1024ULL * 1024ULL;
+  static int select_tile_nm(const Geometry& g);
+  // Active Hermite tile length (equals g.nm when untiled; < g.nm when Hermite-chunk tiled).
+  int tile_nm() const { return tile_nm_; }
 
   // g must be supported; its arrays must outlive the object. G_stream runs the G transforms and the brackets, f_stream
   // the J0 transforms; iproc and comm report a launch grid beyond CUDA's limits (kernel_limits_stop.h). The device
@@ -72,7 +81,9 @@ class FusedNL {
   // NCCL records it after the exchange; under MPI it is never recorded, so the wait is a no-op, and the blocking
   // syncMPI has already finished when brackets() is called. Null: no exchange, no wait. J0chi and J0apar (J0fToGrid's
   // layout, Nj slabs; J0apar read only with apar) on f_stream, which G_stream waits for. Work queued on either stream
-  // before the call is ordered before it.
+  // before the call is ordered before it. When tiled (tile_nm() < g.nm), brackets() runs the kxstar and J0 transforms
+  // and saves G/parameters for to_spectral*() to stream Hermite tiles (carrying boundary mixed rows across tiles for
+  // A_par so outputs are 0-ULP identical to untiled and safe under in-place res == G stores).
   void brackets(const cuComplex* G, const cuComplex* J0chi, const cuComplex* J0apar, float kxfac, float vt,
                 cudaEvent_t ghosts_ready);
   // res (Naky Nakx Nz Nl Nm, every element) <- the term of the last brackets() call, transformed to compact (kx, ky),
@@ -104,24 +115,39 @@ class FusedNL {
   void to_spectral_stage_end(const cuComplex* G0, const StepArgSet<rk_arith::Scaled2, 2>& add_k, const StageEnd& end);
 
  private:
+  struct PendingBrackets {
+    const cuComplex* G = nullptr;
+    float kxfac = 0.f;
+    float vt = 0.f;
+    cudaEvent_t ghosts_ready = nullptr;
+    bool valid = false;
+  };
+
   const Geometry g_;
   const int nyc_, naky_, nakx_;
   const bool ghost_lo_, ghost_hi_;           // apar with a Hermite neighbour below (above): G's moment -1 (nm) read
+  const int tile_nm_;                        // Hermite moments per tile (== g_.nm when untiled)
   const size_t slabs_g_, slabs_j_;           // Nz Nl Nm, Nz Nj
-  const size_t slabs_rows_g_;                // Nz Nl (Nm + ghost_lo_ + ghost_hi_): G's moments with their rows
+  const size_t slabs_out_;                   // Nz Nl tile_nm_: out_ slab capacity
+  const size_t slabs_rows_g_;                // Nz Nl (Nm + ghosts) untiled, or Nz Nl (tile_nm_ + 2*apar) tiled
   cudaStream_t G_stream_, f_stream_;
   cudaEvent_t kx_exb_ready_, j0_rows_done_;
   float *kx_exb_;                            // kxstar as float (ExB), refreshed by each brackets()
   float4 *rows_g_, *rows_chi_, *rows_apar_;  // mixed rows {IFFT_x(i Kx f), IFFT_x(f)}(x, ky < Naky); G's from m = -1
-                                             //   when ghost_lo_
-  float2 *out_;                              // the mixed nonlinear term (x, ky < Naky), G's slab order
+                                             //   when ghost_lo_ (or in tiled A_par mode, slot 0 holds m0 - 1)
+  float2 *out_;                              // the mixed nonlinear term (x, ky < Naky), tile slab order
   float2 *tw_x_, *tw_y_;                     // W_Nx^k, W_Ny^k
   bool scratch_owned_ = false;
+  PendingBrackets pending_;                  // tiled mode: G & params saved by brackets(), consumed by forward()
 
   void rows_of(const cuComplex* f, float4* rows, size_t slabs, cudaStream_t stream);
-  // kx_forward_kernel's launch: the R2CStore store into res, or with STAGE the stage add into res = Gnew from G0 (Add:
-  // rk_arith::Scaled2, or where it is in device memory) or the stage add with a stage end (Add: nl_fused.cu's
-  // StageEndArg). Defined and instantiated in nl_fused.cu only.
+  void launch_ky_fused(const float4* rows_g_m0, int tile_len, int m_lo, bool has_lo, bool has_hi, float kxfac,
+                       float vt);
+  // kx_forward_kernel's launch on one slab range, and the untiled/tiled dispatchers. Defined in nl_fused.cu only.
+  template <bool STAGE, class Add>
+  void launch_kx_forward(const float2* in, cuComplex* res, size_t slabs, R2CStore store, const cuComplex* G0, Add add);
+  template <bool STAGE, class Add>
+  void forward_tiled(cuComplex* res, R2CStore store, const cuComplex* G0, Add add);
   template <bool STAGE, class Add>
   void forward(cuComplex* res, R2CStore store, const cuComplex* G0, Add add);
 };

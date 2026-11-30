@@ -62,8 +62,9 @@ class RungeKutta3 : public Timestepper {
   int step_captures() const { return step_graph_.captures(); }
   // B2e (gx-notes ab/B2E): whether each stage runs its linear term first and lets the nonlinear term's last store
   // finish the stage (Nonlinear::stage_end_fuser), with the bits of the base order: a nonlinear term that can
-  // (FusedNL's path), one GPU, no ExB shear, no forcing; captured or not, fixed or adaptive dt. Elsewhere the stage
-  // runs the nonlinear term, the linear term, then the stage-end pass (ts_rk3.cu).
+  // (FusedNL's path), one GPU, no ExB shear, no forcing; captured or not, fixed or adaptive dt. Latched at
+  // construction so G_q2 is omitted (stage 2 updates G_q1 in place) and teardown matches even if pars_->ExBshear
+  // changes. Elsewhere the stage runs the nonlinear term, the linear term, then the stage-end pass (ts_rk3.cu).
   bool stage_end_in_nl() const;
   // RK3's CFL factor: the host dt of a step without StepDt is cfl_dt(omega_max, cfl_fac, cfl, dt_min, dt_max)
   static constexpr double cfl_fac = 1.73;
@@ -88,6 +89,7 @@ class RungeKutta3 : public Timestepper {
   const double dt_max;
   double dt_;
   double omega_max[3];
+  const bool stage_end_in_nl_;
 
   Linear     * linear_    ;
   Nonlinear  * nonlinear_ ;
@@ -99,7 +101,7 @@ class RungeKutta3 : public Timestepper {
   MomentsG  ** GRhs1      ;
   MomentsG  ** RhsScratch ; // Nspecies slots aliasing RhsScratch[0] (is_glob = -1): consumed per species inside partial
   MomentsG  ** G_q1       ;
-  MomentsG  ** G_q2       ;
+  MomentsG  ** G_q2       ; // null when stage_end_in_nl_: stage 2 updates G_q1 in place
   // dt on the device, from the start of each step: adaptive dt (not fixed_dt) on parts that are capturable, with no
   // nonlinear term or one that reduces its CFL maxima on a stream (cfl_capturable), at construction; else null.
   // Declared before step_graph_, whose executable graph reads its memory and records its event: destroyed after it.

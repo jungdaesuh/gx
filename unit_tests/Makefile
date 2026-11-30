@@ -85,6 +85,7 @@ STANDALONE_TESTS = test_nccl_gate test_jflr_window test_real_space_moments test_
 SHARED_RT_FLAG = $(if $(findstring hipcc,$(NVCC)),,-cudart shared)
 WRAP_RAND_FLAG = $(if $(findstring hipcc,$(NVCC)),,-Xlinker --wrap=rand)
 TESTS = $(UNIT_TESTS) $(REGRESSION_TESTS) $(CPU_TESTS) $(STANDALONE_TESTS)
+STANDALONE_TESTS += test_mem_opt test_mem_opt_host
 
 # All Google Test headers.  Usually you shouldn't change this
 # definition.
@@ -440,6 +441,18 @@ test_guards_leaks: obj/test_guards_leaks.o obj/gtest.a $(GX_LIB)
 obj/test_fs69_exb_tie.o: src/test_fs69_exb_tie.cu src/fs69_exb_tie_checks.h $(GX_HEADERS)
 	$(NVCC) -c -o $@ $< -I $(GX_DIR)/include $(HIP_CFLAGS) $(CFLAGS) $(NVCCFLAGS) $(GTEST_FLAGS)
 test_fs69_exb_tie: obj/test_fs69_exb_tie.o obj/gtest.a $(GX_LIB)
+	$(NVCC) $(HIP_LINK_FLAGS) -o $@ $^ $(HIP_CFLAGS) $(CFLAGS) $(NVCCFLAGS) $(LDFLAGS)
+
+# Host-runnable contract test for Track 1A memory optimization (RK3 B2e G_q2 elimination + FusedNL Hermite-chunk tiling)
+obj/test_mem_opt_host.o: src/test_mem_opt_host.cu $(GX_HEADERS)
+	$(NVCC) $(SHARED_RT_FLAG) -c -o $@ $< -I $(GX_DIR)/include $(HIP_CFLAGS) $(CFLAGS) $(NVCCFLAGS) $(GTEST_FLAGS)
+test_mem_opt_host: obj/test_mem_opt_host.o obj/gtest.a $(GX_LIB)
+	$(NVCC) $(SHARED_RT_FLAG) $(HIP_LINK_FLAGS) -o $@ $^ $(HIP_CFLAGS) $(CFLAGS) $(NVCCFLAGS) $(LDFLAGS)
+
+# Standalone GPU 0-ULP oracle test for Track 1A memory optimization (RK3 B2e G_q2 elimination + FusedNL ES/EM tiling)
+obj/test_mem_opt.o: src/test_mem_opt.cu $(GX_HEADERS)
+	$(NVCC) -c -o $@ $< -I $(GX_DIR)/include $(HIP_CFLAGS) $(CFLAGS) $(NVCCFLAGS) $(GTEST_FLAGS)
+test_mem_opt: obj/test_mem_opt.o obj/gtest.a $(GX_LIB)
 	$(NVCC) $(HIP_LINK_FLAGS) -o $@ $^ $(HIP_CFLAGS) $(CFLAGS) $(NVCCFLAGS) $(LDFLAGS)
 
 # Standalone GPU contract test for [Geometry] bgrad_option ("spectral" stock default vs "analytic" opt-in)
