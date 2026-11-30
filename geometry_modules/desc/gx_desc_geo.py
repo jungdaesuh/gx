@@ -2,7 +2,7 @@ import desc.io
 import sys
 from scipy.interpolate import interp1d
 import numpy as np
-from desc.grid import Grid
+from desc.grid import Grid, LinearGrid
 from scipy.constants import mu_0
 import toml
 
@@ -46,9 +46,10 @@ def get_gx_arrays(zeta,bmag,grho,gradpar,gds2,gds21,gds22,gbdrift,gbdrift0,cvdri
     gbdrift0_gx = interp_to_new_grid(gbdrift0,z_on_theta_grid,uniform_zgrid)
     cvdrift_gx = interp_to_new_grid(cvdrift,z_on_theta_grid,uniform_zgrid)
     cvdrift0_gx = interp_to_new_grid(cvdrift0,z_on_theta_grid,uniform_zgrid)
+    zeta_gx = interp_to_new_grid(zeta,z_on_theta_grid,uniform_zgrid) # the zeta at which the arrays above are evaluated
     gradpar_gx = gradpar_temp
     
-    return uniform_zgrid ,bmag_gx, grho_gx, gradpar_gx, gds2_gx, gds21_gx, gds22_gx, gbdrift_gx, gbdrift0_gx, cvdrift_gx, cvdrift0_gx
+    return uniform_zgrid ,bmag_gx, grho_gx, gradpar_gx, gds2_gx, gds21_gx, gds22_gx, gbdrift_gx, gbdrift0_gx, cvdrift_gx, cvdrift0_gx, zeta_gx
 
 def interp_to_new_grid(geo_array,zgrid,uniform_grid):
     geo_array_gx = np.zeros(len(geo_array))
@@ -124,15 +125,19 @@ shift_grad_alpha = f['Geometry'].get('shift_grad_alpha', True)
 if not shift_grad_alpha:
    zeta_center = 0.0
 
+def field_line_grid(zeta):
+    # DESC grid at the points zeta of the field line theta_PEST = sign(iota) alpha + iota zeta on the surface rho
+    thetas = iotas/np.abs(iotas)*alpha*np.ones(len(zeta)) + iotas*zeta
+    rhoa = rho*np.ones(len(zeta))
+    c = np.vstack([rhoa,thetas,zeta]).T
+    coords = eq.compute_theta_coords(c,tol=1e-10,maxiter=50)
+    return Grid(coords)
+
 zeta = np.linspace((-np.pi*npol-alpha)/np.abs(iotas),(np.pi*npol-alpha)/np.abs(iotas),2*nzgrid+1)
 iota = iotas * np.ones(len(zeta))
 shear = shears * np.ones(len(zeta))
-thetas = iotas/np.abs(iotas)*alpha*np.ones(len(zeta)) + iota*zeta
 
-rhoa = rho*np.ones(len(zeta))
-c = np.vstack([rhoa,thetas,zeta]).T
-coords = eq.compute_theta_coords(c,tol=1e-10,maxiter=50)
-grid = Grid(coords)
+grid = field_line_grid(zeta)
 
 data = eq.compute(flux_tube_keys,grid=grid)
 
@@ -140,6 +145,11 @@ psib = data_eq['psi'][-1]
 #normalizations       
 Lref = data_eq['a']
 Bref = 2*np.abs(psib)/Lref**2
+# I(psi) for GX's parallel-velocity-gradient (flow shear) drive: the surface average of the covariant B_zeta
+# (Boozer G; on a closed toroidal loop at fixed theta, the integral of B_zeta dzeta is mu0 I_pol, the same for every
+# theta), normalised like vmec_c and pyvmec. Exactly R B_phi for a tokamak, a rigid-toroidal-rotation model otherwise.
+surface_grid = LinearGrid(rho=np.array([rho]), M=eq.M_grid, N=eq.N_grid, NFP=eq.NFP, sym=False)
+R_geo = float(np.mean(eq.compute(["B_zeta"], grid=surface_grid)["B_zeta"])) / (Bref*Lref)
 #calculate bmag
 modB = data['|B|']
 bmag = modB/Bref
@@ -197,15 +207,23 @@ shat = shat
 iota = iota
 
 
-uniform_zgrid,bmag_gx, grho_gx, gradpar_gx, gds2_gx, gds21_gx, gds22_gx, gbdrift_gx, gbdrift0_gx, cvdrift_gx, cvdrift0_gx = get_gx_arrays(zeta,bmag,grho,gradpar,gds2,gds21,gds22,gbdrift,gbdrift0,cvdrift,cvdrift0)
+uniform_zgrid,bmag_gx, grho_gx, gradpar_gx, gds2_gx, gds21_gx, gds22_gx, gbdrift_gx, gbdrift0_gx, cvdrift_gx, cvdrift0_gx, zeta_gx = get_gx_arrays(zeta,bmag,grho,gradpar,gds2,gds21,gds22,gbdrift,gbdrift0,cvdrift,cvdrift0)
+
+# Mirror-force coefficient bgrad = gradpar d(ln B)/dz = L_ref sign(b.grad z) (b.grad|B|)/|B|, with
+# b.grad|B| = (B^theta |B|_t + B^zeta |B|_z)/|B| (B^rho = 0) from DESC's spectral derivatives, evaluated at the zeta of
+# each GX point rather than interpolated: B is not periodic along a stellarator tube and its derivative is not resolved
+# by the interpolation. get_gx_arrays makes z increase with zeta, so sign(b.grad z) = sign(B^zeta). Independent of B_ref.
+data_gx = eq.compute(["|B|", "B^theta", "B^zeta", "|B|_t", "|B|_z"], grid=field_line_grid(zeta_gx))
+bgrad_gx = Lref*np.sign(data_gx['B^zeta'])*(data_gx['B^theta']*data_gx['|B|_t'] + data_gx['B^zeta']*data_gx['|B|_z'])/data_gx['|B|']**2
 
 path_geo = eikfile
 
 nperiod = 1
 kxfac = 1.0
 f = open(path_geo, "w")
-f.write("ntgrid nperiod ntheta drhodpsi rmaj shat kxfac q scale")
-f.write("\n"+str(nzgrid)+" "+str(nperiod)+" "+str(2*nzgrid)+" "+str(1.0)+" "+ str(1/Lref)+" "+str(shat)+" "+str(kxfac)+" "+str(1/iota[0]) + " " + str(2*npol-1))
+f.write("ntgrid nperiod ntheta drhodpsi rmaj shat kxfac q scale R_geo rhoc")
+f.write("\n"+str(nzgrid)+" "+str(nperiod)+" "+str(2*nzgrid)+" "+str(1.0)+" "+ str(1/Lref)+" "+str(shat)+" "+str(kxfac)+" "+str(1/iota[0]) + " " + str(2*npol-1)
+        + " " + repr(R_geo) + " " + repr(float(rho)))
 
 f.write("\ngbdrift gradpar grho tgrid")
 for i in range(len(uniform_zgrid)):
@@ -222,6 +240,11 @@ for i in range(len(uniform_zgrid)):
 f.write("\ncvdrift0 gbdrift0 tgrid")
 for i in range(len(uniform_zgrid)):
     f.write("\n"+str(cvdrift0_gx[i])+" "+str(gbdrift0_gx[i])+ " " + str(uniform_zgrid[i]))
+
+# optional block, read by GX when present: the analytic mirror-force coefficient
+f.write("\nbgrad tgrid")
+for i in range(len(uniform_zgrid)):
+    f.write("\n"+str(bgrad_gx[i])+" "+str(uniform_zgrid[i]))
     
 f.close()
 

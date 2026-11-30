@@ -1,22 +1,25 @@
 #include <iostream>
 #include "vmec_variables.h"
+#include "module_abort.h"
 #include <netcdf.h>
 #include <cmath>
 #include "toml.hpp"
+#include "toml_input.h"
 
 #define ERRCODE 2
-#define ERR(e) {printf("Error: %s\n", nc_strerror(e)); exit(ERRCODE);}
+#define ERR(e) {printf("Error: %s\n", nc_strerror(e)); vmec_module_abort(ERRCODE);}
 
-VMEC_variables::VMEC_variables(char *nml_file) {// : vmec_file(vdata) {
+VMEC_variables::VMEC_variables(char *nml_file)
+try {// : vmec_file(vdata) {
 
   // read input file to find name of file with vmec data in it
 
   const auto nml = toml::parse(nml_file); 
-  auto tnml = nml;
-  if (nml.contains("Geometry")) tnml = toml::find(nml, "Geometry");
+  toml_input::table tnml{nml, ""};
+  if (nml.contains("Geometry")) tnml = {toml::find(nml, "Geometry"), "Geometry"};
 
-  vmec_data = toml::find <std::string> (tnml, "vmec_file");
-  vmec_path = toml::find_or <std::string> (tnml, "vmec_path", "");
+  vmec_data = toml_input::find <std::string> (tnml, "vmec_file");
+  vmec_path = toml_input::find_or <std::string> (tnml, "vmec_path", "");
 
   std::string tmpfile;
   tmpfile = vmec_path + vmec_data;
@@ -154,7 +157,7 @@ VMEC_variables::VMEC_variables(char *nml_file) {// : vmec_file(vdata) {
     if ((retval = nc_inq_varid(ncid, "lmnc", &varid)))  ERR(retval);
     if ((retval = nc_get_var_double(ncid, varid, &lmnc[0])))  ERR(retval);
 
-    bmns = new double[ns*mnmax];
+    bmns = new double[ns*mnmax_nyq]; // Nyquist mode set, like bmnc
     if ((retval = nc_inq_varid(ncid, "bmns", &varid)))  ERR(retval);
     if ((retval = nc_get_var_double(ncid, varid, &bmns[0])))  ERR(retval);
 
@@ -166,39 +169,42 @@ VMEC_variables::VMEC_variables(char *nml_file) {// : vmec_file(vdata) {
     if ((retval = nc_inq_varid(ncid, "zmnc", &varid)))  ERR(retval);
     if ((retval = nc_get_var_double(ncid, varid, &zmnc[0])))  ERR(retval);
 
-    gmns = new double[ns*mnmax];
+    gmns = new double[ns*mnmax_nyq]; // Nyquist mode set, like gmnc
     if ((retval = nc_inq_varid(ncid, "gmns", &varid)))  ERR(retval);
     if ((retval = nc_get_var_double(ncid, varid, &gmns[0])))  ERR(retval);
 
-    bsupumns = new double[ns*mnmax];
+    bsupumns = new double[ns*mnmax_nyq]; // Nyquist mode set, like bsupumnc
     if ((retval = nc_inq_varid(ncid, "bsupumns", &varid)))  ERR(retval);
     if ((retval = nc_get_var_double(ncid, varid, &bsupumns[0])))  ERR(retval);
 
-    bsupvmns = new double[ns*mnmax];
+    bsupvmns = new double[ns*mnmax_nyq]; // Nyquist mode set, like bsupvmnc
     if ((retval = nc_inq_varid(ncid, "bsupvmns", &varid)))  ERR(retval);
     if ((retval = nc_get_var_double(ncid, varid, &bsupvmns[0])))  ERR(retval);
 
-    bsubumns = new double[ns*mnmax];
+    bsubumns = new double[ns*mnmax_nyq]; // Nyquist mode set, like bsubumnc
     if ((retval = nc_inq_varid(ncid, "bsubumns", &varid)))  ERR(retval);
     if ((retval = nc_get_var_double(ncid, varid, &bsubumns[0])))  ERR(retval);
 
-    bsubvmns = new double[ns*mnmax];
+    bsubvmns = new double[ns*mnmax_nyq]; // Nyquist mode set, like bsubvmnc
     if ((retval = nc_inq_varid(ncid, "bsubvmns", &varid)))  ERR(retval);
     if ((retval = nc_get_var_double(ncid, varid, &bsubvmns[0])))  ERR(retval);
 
-    bsubsmnc = new double[ns*mnmax];
+    bsubsmnc = new double[ns*mnmax_nyq]; // Nyquist mode set, like bsubsmns
     if ((retval = nc_inq_varid(ncid, "bsubsmnc", &varid)))  ERR(retval);
     if ((retval = nc_get_var_double(ncid, varid, &bsubsmnc[0])))  ERR(retval);
 
     for (int i=0; i<mnmax; i++) {
       if (abs(lmnc[i]) > 0) {
 	std::cout << "Error! Expected lmnc to be on the half mesh, but its value at radial index 1 is nonzero\n";
-	exit(1);
+	vmec_module_abort(1);
       }
     }
   
   }
   nc_close(ncid);
+} catch (const toml_input::input_error& e) {
+  printf("%s\n", e.what());
+  vmec_module_abort(1);
 }
 
 void VMEC_variables::sanity_check(double* phi_v, double* phips_v, int* xn_v, int* xm_v, int* xn_nyq_v, int* xm_nyq_v, double* lmns_v) {
@@ -206,7 +212,7 @@ void VMEC_variables::sanity_check(double* phi_v, double* phips_v, int* xn_v, int
   if (abs(phi_v[0]) > 1.e-14) {
     std::cout << "Error! VMEC phi array does not begin with 0\n";
     std::cout << "phi_vmec[0] = " << phi_v[0] << "\n";
-    exit(1);
+    vmec_module_abort(1);
   }
 
   double dphi = phi_v[1] - phi_v[0];
@@ -214,7 +220,7 @@ void VMEC_variables::sanity_check(double* phi_v, double* phips_v, int* xn_v, int
     //    std::cout << phi[j] << "\n";
     if (abs(phi_v[j]-phi_v[j-1]-dphi) > 1.e-5) { // double precision
 	std::cout << "Error! VMEC phi array is not uniformly spaced\n";
-	exit(1);
+	vmec_module_abort(1);
     }
   }
   //  std::cout << "Final value of phi = " << phi[ns-1] << "\n";
@@ -223,34 +229,34 @@ void VMEC_variables::sanity_check(double* phi_v, double* phips_v, int* xn_v, int
   for (int j=1; j<ns; j++) {
     if (abs(phips_v[j]+phi_v[ns-1]/(2*M_PI)) > 1.e-5) {
       std::cout << "Error! VMEC phips array is not constant and equal to -phi(ns)/(2*pi)\n";
-      exit(1);
+      vmec_module_abort(1);
     }
   }
 
   // The first mode in the m and n arrays should be m=n=0
   if (!xm_v[0] == 0) {
     std::cout << "First element of xm in the wout file should be 0\n";
-    exit(1);
+    vmec_module_abort(1);
   }
   if (!xn_v[0] == 0) {
     std::cout << "First element of xn in the wout file should be 0\n";
-    exit(1);
+    vmec_module_abort(1);
   }
   if (!xm_nyq_v[0] == 0) {
     std::cout << "First element of xm_nyq in the wout file should be 0\n";
     std::cout << xm_nyq_v[0] << "\n";
-    exit(1);
+    vmec_module_abort(1);
     }
   if (!xn_nyq_v[0] == 0) {
     std::cout << "First element of xn_nyq in the wout file should be 0\n";
-    exit(1);
+    vmec_module_abort(1);
   }
 
   // Lambda should be on the half mesh, so its value at radial index 1 should be 0 for all (m,n)
   for (int i=0; i<mnmax; i++) {
     if (abs(lmns_v[i]) > 0) {
       std::cout << "Error! Expected lmns to be on the half mesh, but its value at radial index 1 is nonzero\n";
-      exit(1);
+      vmec_module_abort(1);
     }
   }
 

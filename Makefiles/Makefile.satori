@@ -6,6 +6,7 @@
 # export GK_SYSTEM=satori
 # module load spack-flat/0.1
 # module load nvhpc/21.5
+# GX needs NCCL >= 2.18 (ncclCommSplit): the NCCL of NVHPC 21.5 is older; link a newer one
 # module load anaconda3-2020.02-gcc-8.3.1-2ks5tch
 # module load openmpi-3.1.6-gcc-8.3.1-cuda-pmi-ucx-slurm-jhklron
 # module load netcdf-c-4.7.4-gcc-8.3.1-pxsrehp
@@ -26,7 +27,7 @@ C_LIB = -ldl -lm -lpthread
 
 NVCC=nvcc
 CUDAARCH=70
-CUDA_LIB = -L${NVHPC_ROOT}/math_libs/lib64 -lcufft_static -lculibos -lnvToolsExt -lcublas -lcusolver -lcutensor -lcudart -L${NVHPC_ROOT}/comm_libs/nccl/lib -lnccl
+CUDA_LIB = -L${NVHPC_ROOT}/math_libs/lib64 -lcufft_static -lculibos -lnvToolsExt -lcublas -lcusolver -lcudart -L${NVHPC_ROOT}/comm_libs/nccl/lib -lnccl
 
 CXX = g++
 

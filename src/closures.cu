@@ -4,7 +4,18 @@
 Beer42::Beer42(Parameters* pars, Grids* grids, Geometry* geo, GradParallel* grad_par_in): 
   pars_(pars), grids_(grids), grad_par_(grad_par_in), omegad_(geo->omegad), gpar_(geo->gradpar), tmp(nullptr), nu(nullptr)
 {
-  cudaMalloc ((void**) &tmp, sizeof(cuComplex)*grids_->NxNycNz);
+  // These closure accesses require all four global Hermite moments on each species' rank.
+  if (grids_->nprocs_m > 1) {
+    fprintf(stderr, "ERROR: closure_model = \"beer4+2\" is not available when the Hermite moments are split over "
+                    "%d ranks (nprocs > nspecies); run it with nprocs <= nspecies.\n", grids_->nprocs_m);
+    // Every rejecting rank flushes before aborting, so an earlier abort cannot silence rank zero's diagnostic.
+    fflush(stderr);
+    MPI_Abort(pars_->mpcom, 1);
+  }
+  cudaMalloc ((void**) &tmp, sizeof(cuComplex)*element_count(grids_->NakyNakxNz));
+  // GradParallelLinked's dz and abs_dz never write (ky, kx) = (0, 0) of their result (linkedCopyBackAll skips it), and
+  // apply_closures adds all of tmp into GRhs: (0, 0) must read zero (FS-69)
+  checkCuda(cudaMemset(tmp, 0, sizeof(cuComplex)*element_count(grids_->NakyNakxNz)));
 
   D_par    = 2.*sqrt(M_PI)/(3.0*M_PI-8.0);
   Beta_par = (32.-9.*M_PI)/(3.*M_PI-8.);
@@ -37,7 +48,7 @@ Beer42::Beer42(Parameters* pars, Grids* grids, Geometry* geo, GradParallel* grad
   cudaMalloc ((void**) &nu, sizeof(cuComplex)*11);  CP_TO_GPU (nu, nu_h, sizeof(cuComplex)*11);
 
   // 1d thread blocks over xyz
-  int nxyz = grids_->NxNycNz;
+  int nxyz = grids_->NakyNakxNz;
   dimBlock = 512;
   dimGrid = (nxyz-1)/dimBlock.x + 1;
 }
@@ -47,16 +58,24 @@ Beer42::~Beer42() {
   if (nu)  cudaFree(nu);
 }
 
+// Setup requires an unsplit Hermite block, so the zeroed (1, 2), (1, 3) are owned interior moments.
+std::vector<int> Beer42::replaced_moments() const
+{
+  std::vector<int> interior;
+  for (const int m : zeroed_m)
+    if (m < grids_->Nm) interior.push_back(zeroed_l + grids_->Nl*m);
+  return interior;
+}
+
 void Beer42::apply_closures(MomentsG* G, MomentsG* GRhs) 
 {
   const float vt_ = G->species->vt;
 
-  int nn = grids_->NxNycNz; int nt = min(nn, 512); int nb = 1 + (nn-1)/nt;
+  int nn = grids_->NakyNakxNz; int nt = min(nn, 512); int nb = 1 + (nn-1)/nt;
   cuComplex zero = make_cuComplex(0.,0.);
 
   // mask unevolved moments
-  setval <<< nb, nt >>> (GRhs->G(1, 2), zero, nn);
-  setval <<< nb, nt >>> (GRhs->G(1, 3), zero, nn);
+  for (const int m : zeroed_m) setval <<< nb, nt >>> (GRhs->G(zeroed_l, m), zero, nn);
 
 
   // parallel streaming
@@ -80,7 +99,7 @@ void Beer42::apply_closures(MomentsG* G, MomentsG* GRhs)
 SmithPerp::SmithPerp(Parameters* pars, Grids* grids, Geometry* geo): 
   pars_(pars), grids_(grids), omegad_(geo->omegad), Aclos_(nullptr)
 {
-  int q_ = pars_->smith_perp_q;
+  q_ = pars_->smith_perp_q; // the member: apply_closures passes it to the kernel
   cuComplex Aclos_h[q_];
 
   // hard code these cases for now...
@@ -158,14 +177,15 @@ SmithPerp::SmithPerp(Parameters* pars, Grids* grids, Geometry* geo):
     Aclos_h[2].y =  0.32645;
   }
   else {
-    printf("ERROR: specified Smith closure not yet implemented\n");
+    printf("ERROR: Smith perpendicular closure coefficients are not implemented for nlaguerre = %d, smith_perp_q = %d "
+           "(implemented pairs: SmithPerp::SmithPerp in src/closures.cu)\n", grids_->Nl, q_);
     exit(1);
   }
 
   cudaMalloc ((void**) &Aclos_, sizeof(cuComplex)*q_);  CP_TO_GPU (Aclos_, Aclos_h, sizeof(cuComplex)*q_);
 
   // 1d thread blocks over xyz
-  int nxyz = grids_->NxNycNz;
+  int nxyz = grids_->NakyNakxNz;
   dimBlock = 512;
   dimGrid = (nxyz-1)/dimBlock.x + 1;
 }
@@ -186,19 +206,29 @@ SmithPar::SmithPar(Parameters* pars, Grids* grids, Geometry* geo, GradParallel* 
   tmp(nullptr), tmp_abs(nullptr), clos(nullptr), a_coefficients_(nullptr)
 { 
 
-  int q_ = pars_->smith_par_q;
-  cudaMalloc ((void**) &tmp,     sizeof(cuComplex)*grids_->NxNycNz);
-  cudaMalloc ((void**) &tmp_abs, sizeof(cuComplex)*grids_->NxNycNz);
-  
+  q_ = pars_->smith_par_q; // the member: apply_closures loops over the q_ highest Hermite moments
+  // The closure acts on the top moments of the local Hermite block; split over m-ranks, every rank would close its
+  // own block (and q_ could exceed the local Nm). Unsplit, Nm = nhermite, which parameters.cu checks q_ against.
+  if (grids_->nprocs_m > 1) {
+    if (grids_->iproc == 0) printf("ERROR: closure_model = \"smith_par\" is not available when the Hermite moments are split over "
+                                   "%d ranks (nprocs > nspecies); run it with nprocs <= nspecies.\n", grids_->nprocs_m);
+    exit(1);
+  }
+  cudaMalloc ((void**) &tmp,     sizeof(cuComplex)*element_count(grids_->NakyNakxNz));
+  cudaMalloc ((void**) &tmp_abs, sizeof(cuComplex)*element_count(grids_->NakyNakxNz));
+  // as Beer42's tmp: the linked dz and abs_dz leave (0, 0) unwritten, and apply_closures adds both into clos (FS-69)
+  checkCuda(cudaMemset(tmp,     0, sizeof(cuComplex)*element_count(grids_->NakyNakxNz)));
+  checkCuda(cudaMemset(tmp_abs, 0, sizeof(cuComplex)*element_count(grids_->NakyNakxNz)));
+
   // allocate closure array
-  cudaMalloc ((void**) &clos,    sizeof(cuComplex)*grids_->NxNycNz);
+  cudaMalloc ((void**) &clos,    sizeof(cuComplex)*element_count(grids_->NakyNakxNz));
 
   // calculate closure coefficients 
   a_coefficients_ = (cuComplex*) malloc (q_*sizeof(cuComplex));
   smith_par_getAs (grids->Nm, q_, a_coefficients_);
 
   // 1d thread blocks over xyz
-  int nxyz = grids_->NxNycNz;
+  int nxyz = grids_->NakyNakxNz;
   dimBlock = 512;
   dimGrid = (nxyz-1)/dimBlock.x + 1;
 
@@ -222,7 +252,7 @@ void SmithPar::apply_closures(MomentsG* G, MomentsG* GRhs)
   for(int l = 0; l < grids_->Nl; l++) {
     
     
-    int nn = grids_->NxNycNz; int nt = min(nn, 512); int nb = 1 + (nn-1)/nt;
+    int nn = grids_->NakyNakxNz; int nt = min(nn, 512); int nb = 1 + (nn-1)/nt;
     cuComplex zero = make_cuComplex(0.,0.);
     
     // reset closure array every time step

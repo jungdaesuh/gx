@@ -1,14 +1,50 @@
 #include "diagnostics.h"
 #include "netcdf.h"
 #include <sys/stat.h>
-#define loop_R <<< dG_spectra, dB_spectra >>>
-#define GALL <<< dG_all, dB_all >>>
-#define GFLA <<< 1 + (grids_->Nx*grids_->Nyc - 1)/grids_->Nakx, grids_->Nakx >>> 
-#define KXKY <<< dGk, dBk >>>
-#define loop_y <<< dgp, dbp >>> 
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
+#include <vector>
+#include <linux/capability.h>
+#include <sys/syscall.h>
+#include "restart_probe.h"
+#include "diagnostic_schedule.h"
+#include "stop_file.h"
 
-Diagnostics_GK::Diagnostics_GK(Parameters* pars, Grids* grids, Geometry* geo, Linear* linear, Nonlinear* nonlinear) :
-  geo_(geo), fields_old(nullptr), ncdf_(nullptr), ncdf_big_(nullptr), linear_(linear), nonlinear_(nonlinear)
+namespace {
+struct DiagnosticsScratchCounts {
+  size_t tmpg_elems = 0;
+  size_t tmpf_elems = 0;
+  bool pool_tmpc = false;
+};
+
+DiagnosticsScratchCounts diagnostics_scratch_counts(const Parameters* pars, const Grids* grids)
+{
+  DiagnosticsScratchCounts c;
+  c.tmpg_elems = pars->write_free_energy ? element_count(grids->NakyNakxNz, grids->Nmoms, grids->Nspecies) : 0;
+  c.tmpf_elems = element_count(grids->NakyNakxNz, grids->Nspecies);
+  c.pool_tmpc = pars->write_moms;
+  return c;
+}
+} // namespace
+
+void Diagnostics_GK::reserve_scratch(const Parameters* pars, const Grids* grids, PhaseCursor& scratch)
+{
+  const DiagnosticsScratchCounts c = diagnostics_scratch_counts(pars, grids);
+  scratch.reserve<float>(c.tmpg_elems);
+  scratch.reserve<float>(c.tmpf_elems);
+  if (c.pool_tmpc) {
+    scratch.reserve<cuComplex>(c.tmpf_elems);
+  }
+}
+
+Diagnostics_GK::Diagnostics_GK(Parameters* pars, Grids* grids, Geometry* geo, Linear* linear, Nonlinear* nonlinear,
+                               PhaseCursor* scratch) :
+  tmpf(nullptr), tmpC(nullptr), tmpG(nullptr), scratch_owned_(scratch != nullptr),
+  geo_(geo), fields_old(nullptr), G_old(nullptr), ncdf_(nullptr), ncdf_big_(nullptr), linear_(linear), nonlinear_(nonlinear)
 {
   pars_ = pars;
   grids_ = grids;
@@ -22,24 +58,21 @@ Diagnostics_GK::Diagnostics_GK(Parameters* pars, Grids* grids, Geometry* geo, Li
   }
 
   // set up spectra calculators
-  // Always need allSpectra for Phi2 / A_||^2 below
-  // Always need tmpG / tmpf for Phi2
+  // Always need allSpectra and tmpf for Phi2 / A_||^2; Wg needs tmpG (write_free_energy), moments need tmpC (write_moms)
   allSpectra_ = new AllSpectraCalcs(grids_, ncdf_->nc_dims);
-  cudaMalloc (&tmpG, sizeof(float) * grids_->NxNycNz * grids_->Nmoms * grids_->Nspecies);
-  cudaMalloc (&tmpf, sizeof(float) * grids_->NxNycNz * grids_->Nspecies);
-
-  if(pars_->write_moms) {
-    cudaMalloc (&tmpC, sizeof(cuComplex) * grids_->NxNycNz * grids_->Nspecies);
+  const DiagnosticsScratchCounts sc = diagnostics_scratch_counts(pars_, grids_);
+  tmpG = alloc_scratch_or_device<float>(scratch, sc.tmpg_elems);
+  tmpf = alloc_scratch_or_device<float>(scratch, sc.tmpf_elems);
+  if (sc.pool_tmpc) {
+    tmpC = alloc_scratch_or_device<cuComplex>(scratch, sc.tmpf_elems);
   }
 
-  G_old = (MomentsG**) malloc(sizeof(void*)*grids_->Nspecies);
-
-  for(int is=0; is<grids_->Nspecies; is++) {
-    int is_glob = is+grids->is_lo;
-    G_old[is] = new MomentsG (pars_, grids_, is_glob);
+  // The previous-write state G_old is read only by TurbulentHeatingDiagnostic (m = 0, 1 on m_lo == 0), which exists only with write_fluxes.
+  if(pars_->write_fluxes) {
+    G_old = std::make_unique<GOldMoments>(grids_);
   }
 
-  fields_old = new Fields(pars_, grids_);
+  fields_old = new Fields(pars_, grids_, false);
 
   // initialize energy spectra diagnostics
   // Always turn on Phi2
@@ -98,6 +131,10 @@ Diagnostics_GK::Diagnostics_GK(Parameters* pars, Grids* grids, Geometry* geo, Li
 
   // set up stop file
   sprintf(stopfilename_, "%s.stop", pars_->run_name);
+
+  // every variable is defined: make the headers durable before the time loop's first write
+  ncdf_->sync_defined();
+  if (ncdf_big_) ncdf_big_->sync_defined();
 }
 
 Diagnostics_GK::~Diagnostics_GK()
@@ -117,6 +154,10 @@ Diagnostics_GK::~Diagnostics_GK()
   if(pars_->write_fields) delete fieldsDiagnostic;
   if(pars_->write_fields && pars_->nonlinear_mode) delete fieldsXYDiagnostic;
   if(fields_old) delete fields_old;
+  G_old.reset();
+  free_if_unowned(tmpG, scratch_owned_);
+  free_if_unowned(tmpf, scratch_owned_);
+  free_if_unowned(tmpC, scratch_owned_);
   if(ncdf_) delete ncdf_;
   if(ncdf_big_) delete ncdf_big_;
 }
@@ -124,10 +165,16 @@ Diagnostics_GK::~Diagnostics_GK()
 bool Diagnostics_GK::loop(MomentsG** G, Fields* fields, double dt, int counter, double time) 
 {
   bool stop = false;
-  if(counter % pars_->nwrite == 1 || time > pars_->t_max) {
+  if(trace_write_due(counter, pars_->nwrite, time, pars_->t_max)) {
+    // Zero the shared ScratchPhase::cfl_write tmpf slice (Nspecies slabs): field diagnostics write only slab 0,
+    // and TurbulentHeatingDiagnostic skips summand launch on m_lo > 0 ranks while SpectraCalc::write still reduces tmpf.
+    if (scratch_owned_) {
+      const DiagnosticsScratchCounts sc = diagnostics_scratch_counts(pars_, grids_);
+      checkCuda(cudaMemsetAsync(tmpf, 0, sizeof(float) * sc.tmpf_elems, 0));
+    }
     if(grids_->iproc == 0) printf("%s: Step %7d: Time = %10.5f  dt = %.3e   ", pars_->run_name, counter, time, dt);          // To screen
     for( auto & diagnostic : spectraDiagnosticList ) {
-      diagnostic->set_dt_data(G_old, fields_old, dt);
+      diagnostic->set_dt_data(G_old.get(), fields_old, dt);
       diagnostic->calculate_and_write(G, fields, tmpG, tmpf);
     }
 
@@ -145,7 +192,7 @@ bool Diagnostics_GK::loop(MomentsG** G, Fields* fields, double dt, int counter, 
   }
 
   // write out full grid (big) diagnostics less frequently
-  if((counter % pars_->nwrite_big == 1 || time > pars_->t_max) && ( pars_->write_moms || pars_->write_fields) ) {
+  if((write_due(counter, pars_->nwrite_big) || run_reached_t_max(time, pars_->t_max)) && ( pars_->write_moms || pars_->write_fields) ) {
     if(pars_->write_fields) {
       fieldsDiagnostic->calculate_and_write(fields);
       if(pars_->nonlinear_mode) {
@@ -161,13 +208,15 @@ bool Diagnostics_GK::loop(MomentsG** G, Fields* fields, double dt, int counter, 
     ncdf_big_->sync();
   }
 
-  // save fields for growth rate calculation in next timestep
-  if(counter % pars_->nwrite == 0 || time + dt > pars_->t_max) {
+  // save fields and m = 0, 1 moments for next diagnostic write (diagnostic_schedule.h: before every call that can
+  // write, including the one after a step that crosses t_max)
+  const double next_dt_bound = next_step_dt_bound(pars_->fixed_dt != 0.f, dt, pars_->dt_max);
+  if(previous_state_save_due(counter, pars_->nwrite, time, next_dt_bound, pars_->t_max)) {
     fields_old->copyPhiFrom(fields);
     fields_old->copyAparFrom(fields);
     fields_old->copyBparFrom(fields);
-    for(int is=0; is<grids_->Nspecies; is++) {
-      G_old[is]->copyFrom(G[is]);
+    if(G_old) {
+      G_old->capture(G);
     }
   }
 
@@ -198,16 +247,15 @@ Diagnostics_KREHM::Diagnostics_KREHM(Parameters* pars, Grids* grids, Geometry* g
   }
 
   // set up spectra calculators
-  if(pars_->write_free_energy) {
-    allSpectra_ = new AllSpectraCalcs(grids_, ncdf_->nc_dims);
-    cudaMalloc (&tmpG, sizeof(float) * grids_->NxNycNz * grids_->Nmoms * grids_->Nspecies); 
-    cudaMalloc (&tmpf, sizeof(float) * grids_->NxNycNz * grids_->Nspecies);
-  }
+  // Always needed: Phi2, Apar2 and Phi2Zonal below read allSpectra_ when built and tmpG / tmpf at every write
+  allSpectra_ = new AllSpectraCalcs(grids_, ncdf_->nc_dims);
+  cudaMalloc (&tmpG, sizeof(float) * element_count(grids_->NakyNakxNz, grids_->Nmoms, grids_->Nspecies));
+  cudaMalloc (&tmpf, sizeof(float) * element_count(grids_->NakyNakxNz, grids_->Nspecies));
   if(pars_->write_moms) {
-    cudaMalloc (&tmpC, sizeof(cuComplex) * grids_->NxNycNz * grids_->Nspecies);
+    cudaMalloc (&tmpC, sizeof(cuComplex) * element_count(grids_->NakyNakxNz, grids_->Nspecies));
   }
   if(pars_->write_omega) {
-    fields_old = new Fields(pars_, grids_);       
+    fields_old = new Fields(pars_, grids_, false);       
   }
 
   // initialize energy spectra diagnostics
@@ -242,6 +290,10 @@ Diagnostics_KREHM::Diagnostics_KREHM(Parameters* pars, Grids* grids, Geometry* g
 
   // set up stop file
   sprintf(stopfilename_, "%s.stop", pars_->run_name);
+
+  // every variable is defined: make the headers durable before the time loop's first write
+  ncdf_->sync_defined();
+  if (ncdf_big_) ncdf_big_->sync_defined();
 }
 
 Diagnostics_KREHM::~Diagnostics_KREHM()
@@ -249,10 +301,8 @@ Diagnostics_KREHM::~Diagnostics_KREHM()
   if(pars_->write_omega) {
     delete growthRateDiagnostic;
   }
-  if(pars_->write_free_energy || pars_->write_fluxes) {
-    spectraDiagnosticList.clear();
-    delete allSpectra_;
-  }
+  spectraDiagnosticList.clear();
+  delete allSpectra_;
   if(pars_->write_moms) {
     momentsDiagnosticList.clear();
   }
@@ -260,6 +310,9 @@ Diagnostics_KREHM::~Diagnostics_KREHM()
   if(pars_->write_fields) delete fieldsDiagnostic;
   if(pars_->write_fields && pars_->nonlinear_mode) delete fieldsXYDiagnostic;
   if(fields_old) delete fields_old;
+  cudaFree(tmpG);
+  cudaFree(tmpf);
+  if(pars_->write_moms) cudaFree(tmpC);
   if(ncdf_) delete ncdf_;
   if(ncdf_big_) delete ncdf_big_;
 }
@@ -271,7 +324,7 @@ bool Diagnostics_KREHM::loop(MomentsG** G, Fields* fields, double dt, int counte
     fields_old->copyPhiFrom(fields);
   }
 
-  if(counter % pars_->nwrite == 1 || time > pars_->t_max) {
+  if(write_due(counter, pars_->nwrite) || time > pars_->t_max) {
     if(grids_->iproc == 0) printf("%s: Step %7d: Time = %10.5f  dt = %.3e   ", pars_->run_name, counter, time, dt);          // To screen
     for( auto & diagnostic : spectraDiagnosticList ) {
       diagnostic->calculate_and_write(G, fields, tmpG, tmpf);
@@ -291,7 +344,7 @@ bool Diagnostics_KREHM::loop(MomentsG** G, Fields* fields, double dt, int counte
   }
 
   // write out full grid (big) diagnostics less frequently
-  if((counter % pars_->nwrite_big == 1 || time > pars_->t_max) && ( pars_->write_moms || pars_->write_fields) ) {
+  if((write_due(counter, pars_->nwrite_big) || time > pars_->t_max) && ( pars_->write_moms || pars_->write_fields) ) {
     if(pars_->write_fields) {
       fieldsDiagnostic->calculate_and_write(fields);
       if(pars_->nonlinear_mode) {
@@ -316,48 +369,125 @@ void Diagnostics_KREHM::finish(MomentsG** G, Fields* fields, double time)
 {
 }
 
-bool Diagnostics::checkstop() 
+bool Diagnostics::checkstop()
 {
-  struct stat buffer;   
-  bool stop = (stat (stopfilename_, &buffer) == 0);
-  if (stop) remove(stopfilename_);
-  return stop;
+  return stop_file_requested(stopfilename_, pars_->mpcom);
 }
 
-void Diagnostics::print_growth_rates_to_screen(cuComplex* w)
+// The file a checkpoint replaces: path itself, or, when path is a symbolic link, the file it points to (followed
+// through further links even if that file does not exist yet, as opening path would), so that renaming onto it
+// updates the link's target and keeps the link.
+static std::string checkpoint_target(const std::string& path)
 {
-  int Nx = grids_->Nx;
-  int Naky = grids_->Naky;
-  int Nyc  = grids_->Nyc;
+  char* resolved = realpath(path.c_str(), nullptr);
+  if (resolved != nullptr) {
+    const std::string target(resolved);
+    free(resolved);
+    return target;
+  }
+  std::string target = path;
+  for (int hop = 0; hop < 40; hop++) { // a dangling link: follow its text
+    char buf[4096];
+    const ssize_t n = readlink(target.c_str(), buf, sizeof(buf));
+    if (n < 0) break; // not a link (no such file yet)
+    const std::string next(buf, n);
+    const size_t slash = target.find_last_of('/');
+    target = (next[0] == '/' || slash == std::string::npos) ? next : target.substr(0, slash + 1) + next;
+  }
+  return target;
+}
 
-  printf("ky\tkx\t\tomega\t\tgamma\n");
+// Effective CAP_FOWNER of this process (capget, version 3). True when capget fails, so that the sticky-directory rule
+// never refuses on a capability it cannot read.
+static bool effective_cap_fowner()
+{
+  __user_cap_header_struct header = {_LINUX_CAPABILITY_VERSION_3, 0};
+  __user_cap_data_struct data[_LINUX_CAPABILITY_U32S_3] = {};
+  if (syscall(SYS_capget, &header, data) != 0) return true;
+  return (data[CAP_TO_INDEX(CAP_FOWNER)].effective & CAP_TO_MASK(CAP_FOWNER)) != 0;
+}
 
-  for(int j=0; j<Naky; j++) {
-    for(int i= 1 + 2*Nx/3; i<Nx; i++) {
-      int index = j + Nyc*i;
-      printf("%.4f\t%.4f\t\t%.6f\t%.6f",  grids_->ky_h[j], grids_->kx_h[i], w[index].x, w[index].y);
-      printf("\n");
-    }
-    for(int i=0; i < 1 + (Nx-1)/3; i++) {
-      int index = j + Nyc*i;
-      if(index!=0) {
-	printf("%.4f\t%.4f\t\t%.6f\t%.6f", grids_->ky_h[j], grids_->kx_h[i], w[index].x, w[index].y);
-	printf("\n");
+// Stops the run at setup on a restart_to_file that restart_write is certain to fail on (FS-44: the first checkpoint may
+// come only at the end of the run), by the rules of restart_probe.h. Rank 0 refuses an empty name; creates and removes
+// a file named like the writer's "<target>.partial" (mkstemp on "<target>.pXXXXXX", the same length, in the same
+// directory; no existing file is touched), where a failure for lack of space or quota is only a note, since the writer's
+// outcome is then uncertain; then judges the target entry with lstat: a directory, an lstat failure other
+// than ENOENT, or a sticky-directory entry rename(2) may not replace stops the run. Free space for the data, quota and
+// the HDF5 create are not tested; only the write shows them.
+void Diagnostics::restart_check_writable()
+{
+  if (pars_->iproc == 0) {
+    std::string failure;
+    if (restart_name_refused(pars_->restart_to_file)) {
+      failure = "restart_to_file is empty";
+    } else {
+      const std::string target = checkpoint_target(pars_->restart_to_file);
+      const size_t slash = target.find_last_of('/');
+      const std::string dir = slash == std::string::npos ? "." : target.substr(0, slash == 0 ? 1 : slash);
+      const std::string probe_name = probe_template(target);
+      std::vector<char> probe(probe_name.begin(), probe_name.end());
+      probe.push_back('\0');
+      const int fd = mkstemp(probe.data());
+      if (fd < 0) {
+        const int err = errno;
+        if (probe_failure_inconclusive(err))
+          printf("Note: cannot test the checkpoint create (%s): %s; continuing\n", probe_name.c_str(),
+                 std::strerror(err));
+        else
+          failure = "mkstemp(" + probe_name + "): " + std::strerror(err);
       } else {
-	printf("%.4f\t%.4f\n", grids_->ky_h[j], grids_->kx_h[i]);
+        if (close(fd) != 0) {
+          const int err = errno;
+          failure = std::string("close(") + probe.data() + "): " + std::strerror(err);
+        }
+        if (unlink(probe.data()) != 0) {
+          const int err = errno;
+          if (failure.empty()) failure = std::string("unlink(") + probe.data() + "): " + std::strerror(err);
+        }
+      }
+      if (failure.empty()) {
+        const TargetJudgement judged = judge_target_path(target, dir, geteuid(), effective_cap_fowner());
+        switch (judged.verdict) {
+        case TargetVerdict::writable:
+          break;
+        case TargetVerdict::unusable:
+          failure = "lstat(" + target + "): " + std::strerror(judged.lstat_errno);
+          break;
+        case TargetVerdict::directory:
+          failure = target + " is a directory, which rename(2) cannot replace";
+          break;
+        case TargetVerdict::sticky_refused:
+          failure = target + " belongs to another user in the sticky directory " + dir +
+                    ", where rename(2) cannot replace it without CAP_FOWNER";
+          break;
+        }
       }
     }
-    if (Nx>1) printf("\n");
+    if (!failure.empty()) {
+      printf("Error: cannot write the restart file %s (save_for_restart = true): %s\n", pars_->restart_to_file.c_str(),
+             failure.c_str());
+      fflush(stdout);
+      MPI_Abort(pars_->mpcom, 2);
+    }
   }
+  MPI_Barrier(pars_->mpcom);
 }
 
 void Diagnostics::restart_write(MomentsG** G, double *time)
 {
-  char strb[512];
+  // Write a complete file next to the restart file and rename it over the restart file only when it is complete and
+  // on disk, so that a crash or an error while writing never destroys the previous checkpoint.
+  // resolved once, on rank 0, so that every rank creates the same file collectively
+  std::string restart_file = pars_->iproc == 0 ? checkpoint_target(pars_->restart_to_file) : std::string();
+  int restart_file_size = restart_file.size();
+  MPI_Bcast(&restart_file_size, 1, MPI_INT, 0, pars_->mpcom);
+  restart_file.resize(restart_file_size);
+  MPI_Bcast(&restart_file[0], restart_file_size, MPI_CHAR, 0, pars_->mpcom);
+  const std::string partial_file = restart_file + ".partial";
   int retval;
   int ncres;
-  strcpy(strb, pars_->restart_to_file.c_str());
-  if (retval = nc_create_par(strb, NC_CLOBBER | NC_NETCDF4, pars_->mpcom, MPI_INFO_NULL, &ncres)) ERR(retval);
+  const bool parallel = pars_->parallel_io;
+  if (retval = gx_create_file(partial_file.c_str(), parallel, pars_->mpcom, &ncres)) ERR(retval);
   
   int moments_out[7];
   
@@ -393,7 +523,7 @@ void Diagnostics::restart_write(MomentsG** G, double *time)
   if (retval = nc_def_var(ncres, "G",    NC_FLOAT, 7, moments_out, &id_G)) ERR(retval);
   if (retval = nc_def_var(ncres, "time", NC_DOUBLE, 0, 0, &id_time)) ERR(retval);
   if (retval = nc_enddef(ncres)) ERR(retval);
-  if (retval = nc_var_par_access(ncres, id_G, NC_COLLECTIVE)) ERR(retval);
+  if (retval = gx_set_collective(parallel, ncres, id_G)) ERR(retval);
 
   // write time
   if (retval = nc_put_var(ncres, id_time, time)) ERR(retval);
@@ -404,4 +534,22 @@ void Diagnostics::restart_write(MomentsG** G, double *time)
   }
 
   if (retval = nc_close(ncres)) ERR(retval);
+
+  MPI_Barrier(pars_->mpcom);
+  if (pars_->iproc == 0) {
+    int err = gx_fsync_path(partial_file, O_RDONLY);
+    if (err == 0 && std::rename(partial_file.c_str(), restart_file.c_str()) != 0) err = errno;
+    if (err != 0) {
+      printf("Error: cannot write %s to disk and rename it to %s: %s\n", partial_file.c_str(), restart_file.c_str(), std::strerror(err));
+      fflush(stdout);
+      MPI_Abort(pars_->mpcom, 2);
+    }
+    // make the rename itself durable; the checkpoint is complete either way, so a failure here is only reported
+    const size_t slash = restart_file.find_last_of('/');
+    const std::string restart_dir = slash == std::string::npos ? "." : restart_file.substr(0, slash == 0 ? 1 : slash);
+    if ((err = gx_fsync_path(restart_dir, O_RDONLY | O_DIRECTORY)) != 0) {
+      printf("Warning: cannot fsync directory %s after writing %s: %s\n", restart_dir.c_str(), restart_file.c_str(), std::strerror(err));
+    }
+  }
+  MPI_Barrier(pars_->mpcom);
 }

@@ -14,3 +14,37 @@ pipelines:
             - linux.shell
           script:
               - make -j
+              # device code must stay fp32: fail on FP64 SASS outside the allowlisted kernels
+              - python3 tools/fp64_sass_guard.py gx
+              # CPU regression tests (host code only, so they run without a GPU): the vmec_c geometry module and its
+              # cut-crossing search, the tables of the Laguerre unit test, the typed TOML reads, the input
+              # contracts of Parameters (jtwist sign rule, rejected inputs, Trinity's flow shear), the launch-shape
+              # contract of rhs_linear, the cuFFT plan map of the linked/NTFT parallel derivatives, the launch shape
+              # of streaming_rhs and the linked copy-back/damping kernels, the NaN-keeping worst-error reduction of
+              # the GPU tests' oracles, the kperp_min of the linear dt bound, the restart schedule, the restart-file probe's
+              # rules, the 64-bit element counts of the nonlinear term, the kernels' thread-index arithmetic, the setup
+              # checks of their limits, the narrow m = 0, 1 GOldMoments sizing helpers, the phase-scoped ScratchArena
+              # alignment/slice helpers, the compact Nakx x Naky spectral mode bijections, the RK stage arithmetic and
+              # the host allocation/snapshot/arena/compact-layout contract gates (M5, M4, M2 and M1)
+              - make geometry_modules/vmec/convert_VMEC_to_GX
+              - python3 geometry_modules/vmec/tests/test_vmec_module.py geometry_modules/vmec/convert_VMEC_to_GX
+              - python3 unit_tests/gen_laguerre_tables.py --check unit_tests/src/test_laguerre_transform.cu
+              - git submodule update --init unit_tests/googletest
+              - cd unit_tests && make test_toml_input_gx test_toml_input_vmec test_parameters_input test_rhs_linear_shape test_chain_fft_plans test_linked_chains test_kxky_stride_shape test_worst_error test_kperp_min test_restart_schedule test_restart_probe test_element_count test_thread_index test_kernel_limits test_g_old_moments test_scratch_arena test_compact_modes && cd ..
+              - cd unit_tests && ./test_toml_input_gx && ./test_toml_input_vmec && ./test_parameters_input && ./test_rhs_linear_shape && ./test_chain_fft_plans && ./test_linked_chains && ./test_kxky_stride_shape && ./test_worst_error && ./test_kperp_min && ./test_restart_schedule && ./test_restart_probe && ./test_element_count && ./test_thread_index && ./test_kernel_limits && ./test_g_old_moments && ./test_scratch_arena && ./test_compact_modes && cd ..
+              - cd unit_tests && make test_cut_crossings && ./test_cut_crossings && cd ..
+              - cd unit_tests && make test_rk_stage_arith && ./test_rk_stage_arith && cd ..
+              - cd unit_tests && make test_m3_rk_scratch_host && CUDA_VISIBLE_DEVICES="" ./test_m3_rk_scratch_host && cd ..
+              - cd unit_tests && make test_b6_step_graph_host && CUDA_VISIBLE_DEVICES="" ./test_b6_step_graph_host && cd ..
+              - cd unit_tests && make test_m5_alloc_gates_host test_m4_g_old_host test_m2_scratch_arena_host test_m1_compact_host && CUDA_VISIBLE_DEVICES="" ./test_m5_alloc_gates_host && CUDA_VISIBLE_DEVICES="" ./test_m4_g_old_host && CUDA_VISIBLE_DEVICES="" ./test_m2_scratch_arena_host && CUDA_VISIBLE_DEVICES="" ./test_m1_compact_host && cd ..
+              # GPU regression tests: compiled here but NOT run, because the runner may have no GPU, so a
+              # regression of patches 08, 09 or 10, of the single-rank NCCL gate, of the GPU M5/M4/M2/M1 contract gates, of
+              # rhs_linear's Laguerre window (KER-07), of rhs_linear against its 8d3f196b text (B5), of the captured
+              # linear RK4 step (B6), of RK3's stage end in FusedNL's store (B2e) or of Reduction's fixed-order tree (M6-T)
+              # keeps this pipeline green. Run these fifteen binaries on a GPU machine before merging (test_nccl_gate,
+              # test_jflr_window, test_rhs_linear_bits, test_m3_rk_scratch, test_m5_alloc_gates, test_m4_g_old,
+              # test_b6_step_graph, test_b6_step_dt, test_m2_scratch_arena, test_b2e_stage_end, test_m6t_reductions and
+              # test_m1_compact stay binaries of their own). test_b6_step_dt's host part (the shared dt formulas against the
+              # base's expressions) runs here.
+              - cd unit_tests && make test_dampends_linked test_exb_phase test_laguerre_transform test_nccl_gate test_jflr_window test_rhs_linear_bits test_m3_rk_scratch test_m5_alloc_gates test_m4_g_old test_b6_step_graph test_b6_step_dt test_m2_scratch_arena test_b2e_stage_end test_m6t_reductions test_m1_compact && cd ..
+              - cd unit_tests && CUDA_VISIBLE_DEVICES="" ./test_b6_step_dt --gtest_filter='B6StepDtHost.*' && cd ..

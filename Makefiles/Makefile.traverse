@@ -5,6 +5,7 @@
 #
 # export GK_SYSTEM=traverse
 # module load nvhpc-nocompiler/22.5
+# GX needs NCCL >= 2.18 (ncclCommSplit): the NCCL of NVHPC 22.5 is older; link a newer one
 # module load cudatoolkit/11.7
 # module load openmpi/cuda-11.0/gcc/4.0.4/64
 # module load netcdf/gcc/hdf5-1.10.6/openmpi-4.0.4/4.7.3
@@ -25,7 +26,7 @@ MPI_LIB = -L ${OMPI_DIR}/lib64 -lmpi
 
 # paths to cuda 
 CUDA_INC = -I ${NVHPC_ROOT}/math_libs/include -I ${NVHPC_ROOT}/comm_libs/include
-CUDA_LIB = -L ${NVHPC_ROOT}/math_libs/lib64 -lcudart -lcufft_static -lculibos -lnvToolsExt -lcublas -lcusolver -lgomp -lcutensor -L ${NVHPC_ROOT}/comm_libs/nccl/lib -lnccl 
+CUDA_LIB = -L ${NVHPC_ROOT}/math_libs/lib64 -lcudart -lcufft_static -lculibos -lnvToolsExt -lcublas -lcusolver -lgomp -L ${NVHPC_ROOT}/comm_libs/nccl/lib -lnccl 
 
 # paths to gsl 
 GSL_INC = -I /usr/include 

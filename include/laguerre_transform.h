@@ -12,7 +12,9 @@
 
 class LaguerreTransform {
  public:
-
+  // Builds and uploads the quadrature tables (toGrid, toSpectral, roots) at construction, synchronized on the default
+  // stream so any stream may read them immediately. Creates the cuBLAS handle lazily on the first transformToGrid or
+  // transformToSpectral call, bound to `stream`.
   LaguerreTransform(Grids* grids, int batch_size, cudaStream_t stream=0);
   ~LaguerreTransform();
   
@@ -35,8 +37,11 @@ class LaguerreTransform {
   float vmax;
   float vmax_J;
   void initTransforms(float* toGrid, float* toSpectral, float* roots);
+  void ensure_handle();
 
   cublasHandle_t handle;
+  cudaStream_t stream_;
+  bool handle_created_;
 
   // batch_size = number of hermite moments to transform 
   const int batch_size_;

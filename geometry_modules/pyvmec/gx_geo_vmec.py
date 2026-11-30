@@ -277,6 +277,34 @@ class Struct:
     """
 
 
+def boozer_fieldline_bgrad(theta_b, alpha, iota, bmnc_b, gmnc_b, xm_b, xn_b, flipit, L_reference):
+    """
+    Mirror-force coefficient bgrad = gradpar d(ln B)/dz = L_ref sign(b.grad z) (b.grad B)/B on one surface.
+
+    Evaluated from the Boozer Fourier series of B and of the Boozer Jacobian sqrt(g) at the points theta_b of the
+    field line theta_b - iota phi_b = alpha, so it does not assume that B is periodic along the tube. With
+    b.grad = (iota d/dtheta_b + d/dphi_b)/(B sqrt(g)) and z increasing with theta_b along the tube,
+    bgrad = |L_ref iota/(B sqrt(g))| (dB/dtheta_b along the line)/B, which does not depend on the signs of sqrt(g),
+    iota or the toroidal flux.
+
+    Inputs
+    ------
+    theta_b: 1D numpy array of Boozer theta along the field line
+    alpha, iota: field line label and rotational transform (scalars)
+    bmnc_b, gmnc_b: Boozer harmonics of B and sqrt(g) on the surface (1D, length mnboz)
+    xm_b, xn_b: poloidal and toroidal mode numbers
+    flipit: 1 if the poloidal angle is shifted by pi (axisymmetric orientation fix), else 0
+    L_reference: reference length
+    """
+    phi_b = (theta_b - alpha) / iota
+    angle = xm_b[:, None] * (theta_b[None, :] + flipit * np.pi) - xn_b[:, None] * phi_b[None, :]
+    modB = bmnc_b @ np.cos(angle)
+    sqrt_g = gmnc_b @ np.cos(angle)
+    # d/dtheta_b along the line = d/dtheta_b + (1/iota) d/dphi_b
+    d_B_d_theta_line = -(bmnc_b * (xm_b - xn_b / iota)) @ np.sin(angle)
+    return np.abs(L_reference * iota / (modB * sqrt_g)) * d_B_d_theta_line / modB
+
+
 def vmec_splines(nc_obj, booz_obj):
     """
     Initialize radial splines for a VMEC equilibrium.
@@ -555,6 +583,9 @@ def vmec_fieldlines(
 
     G = vs.Gfun(s)
     d_G_d_s = vs.Gfun.derivative()(s)
+    # I(psi) = Boozer G (= bvco, the surface-averaged covariant B_zeta) in GX units, for the parallel-velocity-gradient
+    # (flow shear) drive; exactly R B_phi for an axisymmetric equilibrium, a rigid-toroidal-rotation model otherwise
+    R_geo = float(np.ravel(G)[0]) / (B_reference * L_reference)
     I = vs.Ifun(s)
     d_I_d_s = vs.Ifun.derivative()(s)
 
@@ -1087,6 +1118,7 @@ def vmec_fieldlines(
     # Package results into a structure to return:
     results = Struct()
     variables = [
+        "R_geo",
         "iota_input",
         "d_iota_d_s",
         "d_pressure_d_s",
@@ -1116,6 +1148,13 @@ def vmec_fieldlines(
         "grad_x",
         "zeta_center",
         "nfp",
+        "iota",
+        "bmnc_b",
+        "gmnc_b",
+        "xm_b",
+        "xn_b",
+        "flipit",
+        "L_reference",
     ]
 
     for v in variables:
@@ -1330,6 +1369,14 @@ R_GX = np.interp(theta_GX, theta_eqarc, R)
 Z_GX = np.interp(theta_GX, theta_eqarc, Z)
 gradpar_GX = gradpar_eqarc * np.ones((len(bmag_GX),))
 
+# Mirror-force coefficient, evaluated from the Fourier series at the Boozer theta of each GX point (the inverse of
+# the equal-arc map above) instead of being interpolated, since B is not periodic along a stellarator tube.
+theta_b_GX = CubicSpline(theta_eqarc, theta)(theta_GX)
+bgrad_GX = boozer_fieldline_bgrad(
+    theta_b_GX, alpha[0], geo_coeffs.iota[0], geo_coeffs.bmnc_b[0], geo_coeffs.gmnc_b[0],
+    geo_coeffs.xm_b, geo_coeffs.xn_b, geo_coeffs.flipit, geo_coeffs.L_reference
+)
+
 grad_x_GX = np.array([np.interp(theta_GX, theta_eqarc, grad_x[0]), np.interp(theta_GX, theta_eqarc, grad_x[1]), np.interp(theta_GX, theta_eqarc, grad_x[2])])
 grad_y_GX = np.array([np.interp(theta_GX, theta_eqarc, grad_y[0]), np.interp(theta_GX, theta_eqarc, grad_y[1]), np.interp(theta_GX, theta_eqarc, grad_y[2])])
 b_vec = np.cross(grad_x_GX, grad_y_GX, axis=0)
@@ -1363,6 +1410,7 @@ try:
     gbdrift0_nc = ds0.createVariable("gbdrift0", "f8", ("z",))
     cvdrift_nc = ds0.createVariable("cvdrift", "f8", ("z",))
     cvdrift0_nc = ds0.createVariable("cvdrift0", "f8", ("z",))
+    bgrad_nc = ds0.createVariable("bgrad", "f8", ("z",))
     jacob_nc = ds0.createVariable("jacob", "f8", ("z",))
     Rplot_nc = ds0.createVariable("Rplot", "f8", ("z",))
     Zplot_nc = ds0.createVariable("Zplot", "f8", ("z",))
@@ -1407,6 +1455,8 @@ try:
         "nfp",
         "i4",
     )
+    R_geo_nc = ds0.createVariable("R_geo", "f8")  # I(psi) = R B_zeta/(a B_ref), for GX's flow-shear drive
+    rhoc_nc = ds0.createVariable("rhoc", "f8")    # surface label r/a = sqrt(s)
 
     theta_nc[:] = theta_GX[:]
     theta_PEST_nc[:] = theta_PEST[:]
@@ -1420,6 +1470,7 @@ try:
     gbdrift0_nc[:] = gbdrift0_GX[:]
     cvdrift_nc[:] = cvdrift_GX[:]
     cvdrift0_nc[:] = gbdrift0_GX[:]
+    bgrad_nc[:] = bgrad_GX[:]
 
     Rplot_nc[:] = R_GX[:]
     Zplot_nc[:] = Z_GX[:]
@@ -1437,6 +1488,8 @@ try:
     alpha_nc[0] = alpha
     zeta_center_nc[0] = zeta_center
     nfp_nc[0] = nfp
+    R_geo_nc[0] = geo_coeffs.R_geo
+    rhoc_nc[0] = np.sqrt(rhoc)
 
     ds0.close()
 except ModuleNotFoundError:

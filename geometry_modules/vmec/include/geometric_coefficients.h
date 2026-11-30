@@ -11,24 +11,9 @@ class Geometric_coefficients {
  public:
   Geometric_coefficients(char*, VMEC_variables*);
   ~Geometric_coefficients();
-  void test_arrays(double*, double*, int, double, const std::string&);
 
-  void get_GX_geo_arrays(double*, double*, double*, double*, double*, double*, double*, double*, double*, double*, double*, double*);
-
-  void write_geo_arrays_to_file(double*, double*, double*, double*, double*, double*, double*, double*, double*, double*, double*);
-  void write_geo_arrays_to_nc(double*, double*, double*, double*, double*, double*, double*, double*, double*, double*, double*);
-
-  void get_cut_indices_custom(std::vector<double>&, int&, int&, int&);
-  void get_revised_theta_custom(std::vector<double>&, std::vector<double>&, std::vector<double>&);
-
-  void get_cut_indices_zeros(std::vector<double>&, int&, int&, int&, int&, int&);
-  void get_revised_theta_zeros(std::vector<double>&, std::vector<double>&, std::vector<double>&, std::vector<double>&);
-
-  void get_cut_indices_ints(std::vector<double>&, int&, int&, int&, int&, int&);
-
-  friend void solver_vmec_theta(double*, double*, int, double, double, VMEC_variables*, int*, double*);
-
-  std::vector<double> slice(std::vector<double> const &, int, int);
+  void write_geo_arrays_to_file(double*, double*, double*, double*, double*, double*, double*, double*, double*, double*, double*, double*);
+  void write_geo_arrays_to_nc(double*, double*, double*, double*, double*, double*, double*, double*, double*, double*, double*, double*);
 
   VMEC_variables *vmec;
   std::string outfile_name;
@@ -52,7 +37,15 @@ class Geometric_coefficients {
   double *gbdrift0;
   double *cvdrift;
   double *cvdrift0;
+  double *bgrad; // mirror-force coefficient gradpar dln(B)/dz (gradpar > 0, z increasing), analytic: |gradpar_pest| dln(B)/dtheta_pest
   
+ public:
+  // Candidate crossings of the cut levels by the samples' interpolant on one side of theta = 0 (see the .cpp);
+  // public and static so that unit_tests/src/test_cut_crossings.cpp can test it on its own.
+  struct Cut_crossing { double theta; double level; };
+  static std::vector<Cut_crossing> get_cut_crossings(const std::vector<double>& theta, const std::vector<double>& f,
+                                                     bool integer_levels, int side);
+
  private:
   // local variables for computing geometric coefficients
   double L_reference;  
@@ -69,6 +62,8 @@ class Geometric_coefficients {
   double vmec_radial_weight_half[2];
   double iota;
   double safety_factor_q;
+  double RBzeta_normalized; // I = surface average (m = n = 0 mode) of the covariant B_zeta, / (B_reference L_reference)
+  double rhoc;              // surface label r/a = sqrt(s) used by GX's flow-shear drive
   double *d_iota_ds_on_half_grid;
   double *d_pressure_ds_on_half_grid;
   double ds;
@@ -76,137 +71,59 @@ class Geometric_coefficients {
   double d_pressure_ds;
   double shat;
   int number_field_periods_to_include_final;
-  double *zeta;
-  double *theta;
-  double *theta_vmec;
-
-  // geometry variables
-  double *B;
-  double *temp2D;
-  double *sqrt_g;
-  double *R;
-  double *dB_dtheta_vmec;
-  double *dB_dzeta;
-  double *dB_ds;
-  double *dR_dtheta_vmec;
-  double *dR_dzeta;
-  double *dR_ds;
-  double *dZ_dtheta_vmec;
-  double *dZ_dzeta;
-  double *dZ_ds;
-  double *dLambda_dtheta_vmec;
-  double *dLambda_dzeta;
-  double *dLambda_ds;
-  double *B_sub_s;
-  double *B_sub_theta_vmec;
-  double *B_sub_zeta;
-  double *B_sup_theta_vmec;
-  double *B_sup_zeta;
-
-  double *dB_ds_mnc;
-  double *dB_ds_mns;
-  double *dR_ds_mnc;
-  double *dR_ds_mns;
-  double *dZ_ds_mnc;
-  double *dZ_ds_mns;
-  double *dLambda_ds_mnc;
-  double *dLambda_ds_mns;
-
-  double *dX_ds;
-  double *dX_dtheta_vmec;
-  double *dX_dzeta;
-  double *dY_ds;
-  double *dY_dtheta_vmec;
-  double *dY_dzeta;
-
-  double *grad_s_X;
-  double *grad_s_Y;
-  double *grad_s_Z;
-  double *grad_theta_vmec_X;
-  double *grad_theta_vmec_Y;
-  double *grad_theta_vmec_Z;
-  double *grad_zeta_X;
-  double *grad_zeta_Y;
-  double *grad_zeta_Z;
-  double *grad_psi_X;
-  double *grad_psi_Y;
-  double *grad_psi_Z;
-  double *grad_alpha_X;
-  double *grad_alpha_Y;
-  double *grad_alpha_Z;
-
-  double *B_X;
-  double *B_Y;
-  double *B_Z;
-  double *grad_B_X;
-  double *grad_B_Y;
-  double *grad_B_Z;
-  double *B_cross_grad_B_dot_grad_alpha;
-  double *B_cross_grad_B_dot_grad_alpha_alternate;
-  double *B_cross_grad_s_dot_grad_alpha;
-  double *B_cross_grad_s_dot_grad_alpha_alternate;
-
-  double *B_dot_grad_theta_pest_over_B_dot_grad_zeta;
-  double *diff_arr;
-  double *sum_arr;
-  double *array1_temp;
-
-  double *theta_grid_temp;
-  double *bmag_temp;
-  double *gradpar_temp;
-  double *grho_temp;
-  double *gds2_temp;
-  double *gds21_temp;
-  double *gds22_temp;
-  double *gbdrift_temp;
-  double *gbdrift0_temp;
-  double *cvdrift_temp;
-  double *cvdrift0_temp;
-
-  double dtheta_custom;
-  std::vector<double> revised_theta;
-  double *revised_theta_grid;
-  std::vector<double> theta_grid_cut;
-  std::vector<double> theta_cut_temp;
-  double *theta_cut;
-  std::vector<double> bmag_cut;
-  std::vector<double> gradpar_cut;
-  std::vector<double> grho_cut;
-  std::vector<double> gds2_cut;
-  std::vector<double> gds21_cut;
-  std::vector<double> gds22_cut;
-  std::vector<double> gbdrift_cut;
-  std::vector<double> gbdrift0_cut;
-  std::vector<double> cvdrift_cut;
-  std::vector<double> cvdrift0_cut;
-  
-  bool non_Nyquist_mode_available;
-  bool found_imn;
-
-  double angle, cos_angle, sin_angle;
-  double temp;
   double sqrt_s;
-  double mu_0 = 4.0*M_PI*1.0e-7;
+  const double mu_0 = 4.0*M_PI*1.0e-7;
 
-  // variables for the get_GX_geo_arrays member function
-  double *gradpar_half_grid;
-  double *temp_grid;
-  double *z_on_theta_grid;
-  double *uniform_zgrid;
-  double dtheta;
-  double dtheta_pi;
-  double desired_gradpar;
-  int index_of_middle;
+  // One Fourier mode of the chosen flux surface: the VMEC amplitudes interpolated radially to
+  // normalized_toroidal_flux_used, each with the half- or full-mesh weights its quantity needs. A quantity is
+  // cos_part cos(m theta_vmec - n_nfp zeta) + sin_part sin(...); a stellarator-symmetric equilibrium has only the
+  // cos part of B, Jacobian, B^u, B^v, B_u, B_v, R and only the sin part of Z, Lambda, B_s (lasym adds the other).
+  struct Harmonic {
+    double cos_part, sin_part;
+    double value(double cos_angle, double sin_angle) const { return cos_part*cos_angle + sin_part*sin_angle; }
+    double slope(double cos_angle, double sin_angle) const { return sin_part*cos_angle - cos_part*sin_angle; } // d/dangle
+  };
+  struct Nyquist_mode {  // xm_nyq/xn_nyq modes: |B|, Jacobian, B components, d|B|/ds
+    int m, n_nfp;
+    Harmonic b, sqrt_g, b_sup_theta, b_sup_zeta, b_sub_theta, b_sub_zeta, b_sub_s, db_ds;
+  };
+  struct Shape_mode {    // xm/xn modes: R, Z, Lambda and their radial derivatives
+    int m, n_nfp;
+    Harmonic r, z, lambda, dr_ds, dz_ds, dlambda_ds;
+  };
+  std::vector<Nyquist_mode> nyquist_modes;
+  std::vector<Shape_mode> shape_modes;
+  double lambda_bound; // sum of the Lambda amplitudes, >= max |Lambda| on the surface
+  void set_surface_modes();
 
-  // variables for geometric coeff rootfinder
-  double *temp_tgrid;
-  
-  // misc variables
-  int i, index, m, n, imn, imn_ind;
-  double min_dr2, scale_factor;
-  int ileft, iright;
-  int root_idx_left, root_idx_right;
+  // The coefficients written for GX, evaluated from the Fourier representation at any PEST theta
+  // (zeta = (theta - alpha)/iota) with the current zeta_center: no interpolation anywhere.
+  struct Field_line_coefficients {
+    std::vector<double> bmag, gradpar, grho, gds2, gds21, gds22, gbdrift, gbdrift0, cvdrift, cvdrift0, bgrad;
+  };
+  Field_line_coefficients evaluate_coefficients(const std::vector<double>& theta_pest) const;
+  double get_theta_vmec(double theta_pest, double zeta_point) const;
+  // The quantity whose crossings end the tube: gds21, gbdrift0, or (2 shat gds21/gds22) x0/y0 for "fix aspect"
+  double cut_function(const Field_line_coefficients&, size_t) const;
+  double cut_function_at(double theta_pest) const;
+  struct Cut_residual { const Geometric_coefficients* geo; double level; };
+  static double cut_residual(double theta_pest, void* params); // cut_function_at - level, for GSL
+
+  // Flux-tube cut: both ends are allowed end points of the boundary condition (see get_cut_ends)
+  struct Tube_ends { double left, right; };
+  std::vector<Cut_crossing> refine_cut_crossings(const std::vector<Cut_crossing>&, double) const;
+  Tube_ends get_cut_ends(const std::vector<double>&, const std::vector<double>&) const;
+
+  // PEST theta of the 2*nzgrid+1 points of GX's grid on [left, right]: uniform in the equal-arc angle
+  std::vector<double> get_equal_arc_theta(const Tube_ends&, double& gradpar_equal_arc) const;
+
   double domain_scaling_factor;
+  double x0_over_y0 = 1.0;
+  double npol_min = 0.0; // > 0 with a cut: both tube ends beyond +-npol_min pi (see the constructor)
+
+  // misc variables
+  int index;
+  double min_dr2;
 
   // input variables for the interface
   std::string vmec_path; // not presently used! 
@@ -215,7 +132,6 @@ class Geometric_coefficients {
   double alpha = 0.0;
   double zeta_center = 0.0;
   int nzgrid = 16;
-  int nzgrid_cut = 16;
   double npol = 1;
   int sign_psi;
   double desired_normalized_toroidal_flux = 0.25;
@@ -223,24 +139,7 @@ class Geometric_coefficients {
   int verbose = 0;
   bool shift_grad_alpha;
   std::string flux_tube_cut = "none";
-  double custom_length = M_PI;
   int which_crossing = 1;
 
-  // strings for test_arrays function
-  const std::string iota_name = "iota";
-  const std::string grad_zeta_X_name = "grad_zeta_X";
-  const std::string grad_zeta_Y_name = "grad_zeta_Y";
-  const std::string grad_zeta_Z_name = "grad_zeta_Z";
-  const std::string sqrt_g_name = "sqrt_g";
-  const std::string inv_sqrt_g_name = "1/sqrt_g";
-  const std::string B_sub_theta_vmec_name = "B_sub_theta_vmec";
-  const std::string B_sub_zeta_name = "B_sub_zeta";
-  const std::string B_sub_s_name = "B_sub_s";
-  const std::string B_sup_theta_vmec_name = "B_sup_theta_vmec";
-  const std::string B_sup_zeta_name = "B_sup_zeta";
-  const std::string B_sup_s_name = "B_sup_s";
-  const std::string B_cross_grad_s_dot_grad_alpha_name = "B_cross_grad_s_dot_grad_alpha";
-  const std::string B_cross_grad_B_dot_grad_alpha_name = "B_cross_grad_B_dot_grad_alpha";
-  
 };
   

@@ -13,7 +13,7 @@
 Ketcheson10::Ketcheson10(Linear *linear, Nonlinear *nonlinear, Solver *solver,
 			 Parameters *pars, Grids *grids, Forcing *forcing, ExB *exb, double dt_in) :
   linear_(linear), nonlinear_(nonlinear), solver_(solver), pars_(pars), grids_(grids), 
-  forcing_(forcing), exb_(exb), dt_max(pars->dt_max), dt_(dt_in), G_q1(nullptr), G_q2(nullptr), Gtmp(nullptr)
+  forcing_(forcing), exb_(exb), dt_max(pars->dt_max), dt_(dt_in), grad_par(nullptr), G_q1(nullptr), G_q2(nullptr), Gtmp(nullptr)
 {
   // new objects for temporaries
   Gtmp = new MomentsG (pars_, grids_);
@@ -46,33 +46,40 @@ Ketcheson10::~Ketcheson10()
   if (grad_par) delete grad_par;
 }
 
+void Ketcheson10::set_timestep(Fields* f)
+{
+  linear_->get_max_frequency(omega_max);
+  if (nonlinear_ != nullptr) nonlinear_->get_max_frequency(f, omega_max);
+  double wmax = 0.;
+  for(int i=0; i<3; i++) wmax += omega_max[i];
+  dt_ = min(pars_->cfl/wmax, dt_max);
+}
+
 void Ketcheson10::EulerStep(MomentsG** G_q1, MomentsG** GRhs, MomentsG* Gtmp, Fields* f, bool setdt)
 {
-  if (setdt) dt_ = dt_max;
+  // compute timestep (if necessary; with ExB shear advance computed it before the shear)
+  const bool cfl_here = setdt && !pars_->fixed_dt && !pars_->ExBshear;
+  if (cfl_here) dt_ = dt_max;
   for(int is=0; is<grids_->Nspecies; is++) {
     // start sync first, so that we can overlap it with computation below
     G_q1[is]->sync();
 
-    // compute timestep (if necessary)
-    if (setdt && is==0) { // dt will be computed same for all species, so just do first time through species loop
-      linear_->get_max_frequency(omega_max);
-      if (nonlinear_ != nullptr) nonlinear_->get_max_frequency(f, omega_max);
-      double wmax = 0.;
-      for(int i=0; i<3; i++) wmax += omega_max[i];
-      dt_ = min(pars_->cfl/wmax, dt_max);
+    if (cfl_here && is==0) { // dt will be computed same for all species, so just do first time through species loop
+      set_timestep(f);
     }
 
-    // compute and increment nonlinear term
-    GRhs[is]->set_zero();
+    // Gtmp = G_q1 + dt/6*NL(G_q1), GRhs scratch (Nonlinear::nlps_add); only the linear run zeroes GRhs and adds it
     if(nonlinear_ != nullptr) {
-      nonlinear_->nlps(G_q1[is], f, GRhs[is]);
+      nonlinear_->nlps_add(G_q1[is], f, GRhs[is], 1., G_q1[is], dt_/6., Gtmp);
+    } else {
+      GRhs[is]->set_zero();
+      Gtmp->add_scaled(1., G_q1[is], dt_/6., GRhs[is]);
     }
-    Gtmp->add_scaled(1., G_q1[is], dt_/6., GRhs[is]);
 
     // compute and increment linear term
     GRhs[is]->set_zero();
     // finish Hermite ghost exchange before starting linear rhs
-    cudaStreamSynchronize(G_q1[is]->syncStream);
+    G_q1[is]->wait_sync();
     linear_->rhs(G_q1[is], f, GRhs[is], dt_);  if (pars_->dealias_kz) grad_par->dealias(GRhs[is]);
 
     G_q1[is]->add_scaled(1., Gtmp, dt_/6., GRhs[is]);
@@ -81,16 +88,18 @@ void Ketcheson10::EulerStep(MomentsG** G_q1, MomentsG** GRhs, MomentsG* Gtmp, Fi
   solver_->fieldSolve(G_q1, f);  if (pars_->dealias_kz) grad_par->dealias(f->phi);
 }
 
-void Ketcheson10::advance(double *t, MomentsG** G, Fields* f)
+bool Ketcheson10::advance(double *t, MomentsG** G, Fields* f)
 {
   bool setdt = true;
 
-  // update flow shear terms if using ExB
+  // update flow shear terms if using ExB: remap the live G, which the stage copies below carry into G_q1 and G_q2
+  // (FS-34: shifting G_q1 alone was overwritten by the copy, so G was never remapped); by this step's dt, so set it
+  // first (FS-76; the CFL estimate reads the fields of the step's start, before the shear remaps them)
   if (pars_->ExBshear) {
-    exb_->flow_shear_shift(f, dt_);
+    if (!pars_->fixed_dt) set_timestep(f);
+    if (!exb_->flow_shear_shift(f, dt_)) return false;
     for(int is=0; is<grids_->Nspecies; is++) {
-      //exb_->flow_shear_g_shift(G[is]); // only G_q1? //JMH
-      exb_->flow_shear_g_shift(G_q1[is]);
+      exb_->flow_shear_g_shift(G[is]);
     }
   }
   // end updates
@@ -115,24 +124,25 @@ void Ketcheson10::advance(double *t, MomentsG** G, Fields* f)
     // start sync first, so that we can overlap it with computation below
     G_q1[is]->sync();
 
-    // compute and increment nonlinear term
-    G[is]->set_zero();
+    // compute and increment nonlinear term; nlps writes every interior element of G; only the linear run zeroes it
     if(nonlinear_ != nullptr) nonlinear_->nlps(G_q1[is], f, G[is]);
+    else G[is]->set_zero();
     if (pars_->dealias_kz) grad_par->dealias(G[is]);
     Gtmp->add_scaled(1., G_q2[is], 0.6, G_q1[is], 0.1*dt_, G[is]);
 
     // compute and increment linear term
     G[is]->set_zero();
     // finish Hermite ghost exchange before starting linear rhs
-    cudaStreamSynchronize(G_q1[is]->syncStream);
+    G_q1[is]->wait_sync();
     linear_->rhs(G_q1[is], f, G[is], dt_);
     if (pars_->dealias_kz) grad_par->dealias(G[is]);
     G[is]->add_scaled(1., Gtmp, 0.1*dt_, G[is]);
     
-    if (forcing_ != nullptr) forcing_->stir(G[is]);
+    if (forcing_ != nullptr) forcing_->stir(G[is], dt_);
   }
   
   solver_->fieldSolve(G, f);  if (pars_->dealias_kz) grad_par->dealias(f->phi);
   *t += dt_;
+  return true;
 }
 

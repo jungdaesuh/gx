@@ -19,19 +19,50 @@ class NcGrids;
 class NcGeo;
 class NcDiagnostics;
 
+// GX's netCDF-4/HDF5 output files (out.nc, big.nc, restart) are parallel (MPI-IO) unless pars->parallel_io is false.
+// It defaults to true (MPI-IO, as before); only the standalone main sets it false, on one rank, after
+// gx_init_file_io. With one rank a collective write is a write by that rank, so the file is created and opened
+// serially; a serial file has no access mode to set (nc_var_par_access returns NC_ENOPAR on it).
+//
+// gx_init_file_io must run before the process's first netCDF call (HDF5 reads HDF5_USE_FILE_LOCKING once, when the
+// library is initialised). It sets HDF5_USE_FILE_LOCKING=FALSE unless the variable is set, so that serial files take
+// no lock, as the MPI-IO driver takes none, and a reader can open out.nc while GX runs. The variable is set for the
+// whole process: the read-only opens (geometry, restart) take no lock either, and the child processes GX starts with
+// system() (geometry.cu:22, the geometry scripts) inherit it. A value the user set is kept: with
+// HDF5_USE_FILE_LOCKING=TRUE a one-rank run locks its files, and a reader holding out.nc or big.nc then makes the
+// create or the append-on-restart open fail and GX exit(2), where the MPI-IO path of the base ignored the variable.
+void gx_init_file_io();
+// fsync of a file, or of a directory's entries (flags O_RDONLY | O_DIRECTORY). Returns 0 or the errno.
+int gx_fsync_path(const std::string& path, int flags);
+// nc_create(_par) with NC_CLOBBER | NC_NETCDF4, resp. nc_open(_par) with NC_WRITE: the parallel call on comm when
+// parallel, the serial call otherwise.
+int gx_create_file(const char* path, bool parallel, MPI_Comm comm, int* ncidp);
+int gx_open_file(const char* path, bool parallel, MPI_Comm comm, int* ncidp);
+// nc_var_par_access(ncid, varid, NC_COLLECTIVE) on a parallel file; NC_NOERR without a call on a serial one.
+int gx_set_collective(bool parallel, int ncid, int varid);
+
 class NetCDF {
  public:
   NetCDF(Parameters* pars, Grids* grids, Geometry* geo = nullptr, string suffix = ".out.nc");
   ~NetCDF();
 
+  const bool parallel; // pars->parallel_io, fixed when the file is created or opened
   int fileid;
   NcDims *nc_dims;
   NcGrids *nc_grids;
   NcGeo *nc_geo;
   NcDiagnostics *nc_diagnostics;
   void sync();
+  // serial file: nc_sync + fsync once all variables are defined, before the first write of the time loop (the base's
+  // MPI-IO driver fsynced at each end of definitions; this one fsync covers them all before any record is written);
+  // parallel file: nothing
+  void sync_defined();
  private:
   void close_nc_file();
+  void open_sync_fd();
+  void fsync_serial() const;
+  const string path_; // run_name + suffix
+  int sync_fd_ = -1;  // serial file: read-only descriptor on the file's inode, fsynced by sync() and at close
   Parameters *pars_;
   Grids *grids_;
   Geometry *geo_;
@@ -74,7 +105,7 @@ class NcDims {
 
 class NcGrids {
  public:
-  NcGrids(Grids* grids, NcDims* nc_dims, int fileid, bool append) {
+  NcGrids(Grids* grids, NcDims* nc_dims, int fileid, bool append, bool parallel) {
     int retval;
     if (append) {
       if (retval = nc_inq_grp_ncid(fileid, "Grids", &grid_id)) ERR(retval);
@@ -87,7 +118,7 @@ class NcGrids {
       if (retval = nc_inq_varid(grid_id, "y", &y))  ERR(retval);  
       if (retval = nc_inq_varid(grid_id, "theta", &z))  ERR(retval);  
 
-      if (retval = nc_var_par_access(grid_id, time, NC_COLLECTIVE)) ERR(retval);
+      if (retval = gx_set_collective(parallel, grid_id, time)) ERR(retval);
 
       // read time_index
       if (retval = nc_inq_dimlen(fileid, nc_dims->time, &time_index)) ERR(retval);
@@ -110,7 +141,7 @@ class NcGrids {
       if (retval = nc_put_var(grid_id, y, grids->y_h)) ERR(retval);
       if (retval = nc_put_var(grid_id, z, grids->z_h)) ERR(retval);
 
-      if (retval = nc_var_par_access(grid_id, time, NC_COLLECTIVE)) ERR(retval);
+      if (retval = gx_set_collective(parallel, grid_id, time)) ERR(retval);
     }
   };
   ~NcGrids() {};

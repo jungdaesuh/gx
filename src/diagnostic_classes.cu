@@ -1,4 +1,5 @@
 #include "diagnostic_classes.h"
+#include "kernel_limits_stop.h"
 
 // base class methods
 SpectraDiagnostic::SpectraDiagnostic(Parameters* pars, Grids* grids, Geometry* geo, NetCDF* ncdf)
@@ -15,7 +16,7 @@ SpectraDiagnostic::SpectraDiagnostic(Parameters* pars, Grids* grids, Geometry* g
 void SpectraDiagnostic::add_spectra(SpectraCalc *spectra)
 {
   spectraList.push_back(spectra);
-  int varid = spectra->define_nc_variable(varname, nc_group, description, pars_->restart && pars_->append_on_restart);
+  int varid = spectra->define_nc_variable(varname, nc_group, ncdf_->parallel, description, pars_->restart && pars_->append_on_restart);
   spectraIds.push_back(varid);
 }
 
@@ -31,7 +32,7 @@ void SpectraDiagnostic::write_spectra(float* data)
 void SpectraDiagnostic::set_kernel_dims()
 {
   if(isMoments) {
-    int nyx =  grids_->Nyc * grids_->Nx;
+    int nyx = grids_->NakyNakx;
     int nlm = grids_->Nmoms;
 
     int nt1 = 16;
@@ -43,9 +44,10 @@ void SpectraDiagnostic::set_kernel_dims()
     dB = dim3(nt1, nt2, 1);
     dG = dim3(nb1, nb2, nlm);
   } else {
-    dB = dim3(min(8, grids_->Nyc), min(8, grids_->Nx), min(8, grids_->Nz));
-    dG = dim3(1 + (grids_->Nyc-1)/dB.x, 1 + (grids_->Nx-1)/dB.y, 1 + (grids_->Nz-1)/dB.z);  
+    dB = dim3(min(8, grids_->Naky), min(8, grids_->Nakx), min(8, grids_->Nz));
+    dG = dim3(1 + (grids_->Naky-1)/dB.x, 1 + (grids_->Nakx-1)/dB.y, 1 + (grids_->Nz-1)/dB.z);  
   }
+  check_launch_grid(dG, "SpectraDiagnostic dG (diagnostic_classes.cu)", pars_->iproc, pars_->mpcom);
 }
 
 // |Phi|**2 diagnostic class
@@ -141,7 +143,7 @@ void WphiDiagnostic::calculate_and_write(MomentsG** G, Fields* f, float* tmpG, f
   for(int is=0; is<grids_->Nspecies; is++) {
     int is_glob = is + grids_->is_lo;
     float rho2s = pars_->species_h[is_glob].rho2;
-    Wphi_summand <<<dG, dB>>> (&tmpf[grids_->NxNycNz*is], f->phi, geo_->vol_fac, geo_->kperp2, rho2s); 	
+    Wphi_summand <<<dG, dB>>> (&tmpf[element_count(grids_->NakyNakxNz, is)], f->phi, geo_->vol_fac, geo_->kperp2, rho2s); 	
   }
   write_spectra(tmpf);
 }
@@ -163,7 +165,7 @@ WaparDiagnostic::WaparDiagnostic(Parameters* pars, Grids* grids, Geometry* geo, 
 void WaparDiagnostic::calculate_and_write(MomentsG** G, Fields* f, float* tmpG, float* tmpf)
 {
   for(int is=0; is<grids_->Nspecies; is++) {
-    Wapar_summand <<<dG, dB>>> (&tmpf[grids_->NxNycNz*is], f->apar, geo_->vol_fac, geo_->kperp2, geo_->bmag);
+    Wapar_summand <<<dG, dB>>> (&tmpf[element_count(grids_->NakyNakxNz, is)], f->apar, geo_->vol_fac, geo_->kperp2, geo_->bmag);
   }
   write_spectra(tmpf);
 }
@@ -174,6 +176,8 @@ WgDiagnostic::WgDiagnostic(Parameters* pars, Grids* grids, Geometry* geo, NetCDF
   varname = "Wg";
   isMoments = true;
   set_kernel_dims();
+  // calculate_and_write offsets tmpG by NakyNakxNz*Nmoms*is in int
+  stop_on_kernel_limits(species_offset_violations(grids_->NakyNakxNz, grids_->Nmoms, grids_->Nspecies), pars_->iproc, pars_->mpcom);
 
   add_spectra(allSpectra->st_spectra);
   add_spectra(allSpectra->kxst_spectra);
@@ -188,7 +192,7 @@ void WgDiagnostic::calculate_and_write(MomentsG** G, Fields* f, float* tmpG, flo
   for(int is=0; is<grids_->Nspecies; is++) {
     int is_glob = is + grids_->is_lo;
     float nt = pars_->species_h[is_glob].nt;
-    Wg_summand <<<dG, dB>>> (&tmpG[grids_->NxNycNz*grids_->Nmoms*is], G[is]->G(), geo_->vol_fac, nt);
+    Wg_summand <<<dG, dB>>> (&tmpG[grids_->NakyNakxNz*grids_->Nmoms*is], G[is]->G(), geo_->vol_fac, nt);
   }
   write_spectra(tmpG);
 }
@@ -263,7 +267,7 @@ void HeatFluxDiagnostic::calculate_and_write(MomentsG** G, Fields* f, float* tmp
     if(grids_->Nm <= 2) {
       G[is]->sync(true);
     }
-    heat_flux_summand <<<dG, dB>>> (&tmpf[grids_->NxNycNz*is], f->phi, f->apar, f->bpar, G[is]->G(), grids_->ky,  geo_->flux_fac, geo_->kperp2, rho2s, p_s, vts, tzs); 	
+    heat_flux_summand <<<dG, dB>>> (&tmpf[element_count(grids_->NakyNakxNz, is)], f->phi, f->apar, f->bpar, G[is]->G(), grids_->ky,  geo_->flux_fac, geo_->kperp2, rho2s, p_s, vts, tzs); 	
   }
   write_spectra(tmpf);
 
@@ -303,7 +307,7 @@ void HeatFluxESDiagnostic::calculate_and_write(MomentsG** G, Fields* f, float* t
     float rho2s = pars_->species_h[is_glob].rho2;
     float p_s = pars_->species_h[is_glob].nt;
     float vts = pars_->species_h[is_glob].vt;
-    heat_flux_ES_summand <<<dG, dB>>> (&tmpf[grids_->NxNycNz*is], f->phi, G[is]->G(), grids_->ky,  geo_->flux_fac, geo_->kperp2, rho2s, p_s, vts); 	
+    heat_flux_ES_summand <<<dG, dB>>> (&tmpf[element_count(grids_->NakyNakxNz, is)], f->phi, G[is]->G(), grids_->ky,  geo_->flux_fac, geo_->kperp2, rho2s, p_s, vts); 	
   }
   write_spectra(tmpf);
 }
@@ -332,7 +336,7 @@ void HeatFluxAparDiagnostic::calculate_and_write(MomentsG** G, Fields* f, float*
     float rho2s = pars_->species_h[is_glob].rho2;
     float p_s = pars_->species_h[is_glob].nt;
     float vts = pars_->species_h[is_glob].vt;
-    heat_flux_Apar_summand <<<dG, dB>>> (&tmpf[grids_->NxNycNz*is], f->apar, G[is]->G(), grids_->ky,  geo_->flux_fac, geo_->kperp2, rho2s, p_s, vts); 	
+    heat_flux_Apar_summand <<<dG, dB>>> (&tmpf[element_count(grids_->NakyNakxNz, is)], f->apar, G[is]->G(), grids_->ky,  geo_->flux_fac, geo_->kperp2, rho2s, p_s, vts); 	
   }
   write_spectra(tmpf);
 }
@@ -361,7 +365,7 @@ void HeatFluxBparDiagnostic::calculate_and_write(MomentsG** G, Fields* f, float*
     float rho2s = pars_->species_h[is_glob].rho2;
     float p_s = pars_->species_h[is_glob].nt;
     float tzs = pars_->species_h[is_glob].tz;
-    heat_flux_Bpar_summand <<<dG, dB>>> (&tmpf[grids_->NxNycNz*is], f->bpar, G[is]->G(), grids_->ky,  geo_->flux_fac, geo_->kperp2, rho2s, p_s, tzs); 	
+    heat_flux_Bpar_summand <<<dG, dB>>> (&tmpf[element_count(grids_->NakyNakxNz, is)], f->bpar, G[is]->G(), grids_->ky,  geo_->flux_fac, geo_->kperp2, rho2s, p_s, tzs); 	
   }
   write_spectra(tmpf);
 }
@@ -391,7 +395,7 @@ void ParticleFluxDiagnostic::calculate_and_write(MomentsG** G, Fields* f, float*
     float n_s = pars_->nspec>1 ? pars_->species_h[is_glob].dens : 0.;
     float vts = pars_->species_h[is_glob].vt;
     float tzs = pars_->species_h[is_glob].tz;
-    particle_flux_summand <<<dG, dB>>> (&tmpf[grids_->NxNycNz*is], f->phi, f->apar, f->bpar, G[is]->G(), grids_->ky,  geo_->flux_fac, geo_->kperp2, rho2s, n_s, vts, tzs); 	
+    particle_flux_summand <<<dG, dB>>> (&tmpf[element_count(grids_->NakyNakxNz, is)], f->phi, f->apar, f->bpar, G[is]->G(), grids_->ky,  geo_->flux_fac, geo_->kperp2, rho2s, n_s, vts, tzs); 	
   }
   write_spectra(tmpf);
 
@@ -432,7 +436,7 @@ void ParticleFluxESDiagnostic::calculate_and_write(MomentsG** G, Fields* f, floa
     float n_s = pars_->nspec>1 ? pars_->species_h[is_glob].dens : 0.;
     float vts = pars_->species_h[is_glob].vt;
     float tzs = pars_->species_h[is_glob].tz;
-    particle_flux_ES_summand <<<dG, dB>>> (&tmpf[grids_->NxNycNz*is], f->phi, G[is]->G(), grids_->ky,  geo_->flux_fac, geo_->kperp2, rho2s, n_s, vts, tzs); 	
+    particle_flux_ES_summand <<<dG, dB>>> (&tmpf[element_count(grids_->NakyNakxNz, is)], f->phi, G[is]->G(), grids_->ky,  geo_->flux_fac, geo_->kperp2, rho2s, n_s, vts, tzs); 	
   }
   write_spectra(tmpf);
 }
@@ -462,7 +466,7 @@ void ParticleFluxAparDiagnostic::calculate_and_write(MomentsG** G, Fields* f, fl
     float n_s = pars_->nspec>1 ? pars_->species_h[is_glob].dens : 0.;
     float vts = pars_->species_h[is_glob].vt;
     float tzs = pars_->species_h[is_glob].tz;
-    particle_flux_Apar_summand <<<dG, dB>>> (&tmpf[grids_->NxNycNz*is], f->apar, G[is]->G(), grids_->ky,  geo_->flux_fac, geo_->kperp2, rho2s, n_s, vts, tzs); 	
+    particle_flux_Apar_summand <<<dG, dB>>> (&tmpf[element_count(grids_->NakyNakxNz, is)], f->apar, G[is]->G(), grids_->ky,  geo_->flux_fac, geo_->kperp2, rho2s, n_s, vts, tzs); 	
   }
   write_spectra(tmpf);
 }
@@ -492,7 +496,7 @@ void ParticleFluxBparDiagnostic::calculate_and_write(MomentsG** G, Fields* f, fl
     float n_s = pars_->nspec>1 ? pars_->species_h[is_glob].dens : 0.;
     float vts = pars_->species_h[is_glob].vt;
     float tzs = pars_->species_h[is_glob].tz;
-    particle_flux_Bpar_summand <<<dG, dB>>> (&tmpf[grids_->NxNycNz*is], f->bpar, G[is]->G(), grids_->ky,  geo_->flux_fac, geo_->kperp2, rho2s, n_s, vts, tzs); 	
+    particle_flux_Bpar_summand <<<dG, dB>>> (&tmpf[element_count(grids_->NakyNakxNz, is)], f->bpar, G[is]->G(), grids_->ky,  geo_->flux_fac, geo_->kperp2, rho2s, n_s, vts, tzs); 	
   }
   write_spectra(tmpf);
 }
@@ -518,10 +522,12 @@ TurbulentHeatingDiagnostic::TurbulentHeatingDiagnostic(Parameters* pars, Grids* 
 
 void TurbulentHeatingDiagnostic::calculate_and_write(MomentsG** G, Fields* f, float* tmpG, float* tmpf)
 {
-  for(int is=0; is<grids_->Nspecies; is++) {
-    turbulent_heating_summand <<<dG, dB>>> (&tmpf[grids_->NxNycNz*is], f->phi, f->apar, f->bpar, 
-                                            f_old_->phi, f_old_->apar, f_old_->bpar, 
-                                            G[is]->G(), G_old_[is]->G(), geo_->vol_fac, geo_->kperp2, *(G[is]->species), dt_);
+  if (G_old_->active()) {
+    for(int is=0; is<grids_->Nspecies; is++) {
+      turbulent_heating_summand <<<dG, dB>>> (&tmpf[element_count(grids_->NakyNakxNz, is)], f->phi, f->apar, f->bpar, 
+                                              f_old_->phi, f_old_->apar, f_old_->bpar, 
+                                              G[is]->G(), G_old_->species_data(is), geo_->vol_fac, geo_->kperp2, *(G[is]->species), dt_);
+    }
   }
   write_spectra(tmpf);
 
@@ -537,7 +543,7 @@ void TurbulentHeatingDiagnostic::calculate_and_write(MomentsG** G, Fields* f, fl
   }
 }
 
-void TurbulentHeatingDiagnostic::set_dt_data(MomentsG** G_old, Fields* f_old, float dt) {
+void TurbulentHeatingDiagnostic::set_dt_data(const GOldMoments* G_old, Fields* f_old, float dt) {
   G_old_ = G_old;
   f_old_ = f_old;
   dt_ = dt;
@@ -563,16 +569,16 @@ GrowthRateDiagnostic::GrowthRateDiagnostic(Parameters* pars, Grids* grids, NetCD
   count[2] = grids->Nakx;
   count[3] = 2;
 
-  N = grids->NxNyc;
-  Nwrite = grids->Nakx*grids->Naky*2;
+  N = element_count(grids->NakyNakx);
+  Nwrite = element_count(grids->Nakx, grids->Naky, 2);
 
   int retval;
   if (pars_->restart && pars_->append_on_restart && nc_inq_varid(nc_group, varname.c_str(), &varid)==NC_NOERR) {
     if (retval = nc_inq_varid(nc_group, varname.c_str(), &varid)) ERR(retval);
-    if (retval = nc_var_par_access(nc_group, varid, NC_COLLECTIVE)) ERR(retval);
+    if (retval = gx_set_collective(ncdf_->parallel, nc_group, varid)) ERR(retval);
   } else {
     if (retval = nc_def_var(nc_group, varname.c_str(), nc_type, ndim, dims, &varid)) ERR(retval);
-    if (retval = nc_var_par_access(nc_group, varid, NC_COLLECTIVE)) ERR(retval);
+    if (retval = gx_set_collective(ncdf_->parallel, nc_group, varid)) ERR(retval);
   }
 
   cudaMalloc (&omg_d, sizeof(cuComplex) * N);
@@ -591,8 +597,8 @@ GrowthRateDiagnostic::~GrowthRateDiagnostic()
 // so that can calculate every step but write less often
 void GrowthRateDiagnostic::calculate_and_write(Fields* fields, Fields* fields_old, double dt)
 {
-  int nt = min(512, grids_->NxNyc) ;
-  growthRates <<< 1 + (grids_->NxNyc-1)/nt, nt >>> (fields->phi, fields_old->phi, dt, omg_d);
+  int nt = min(512, grids_->NakyNakx);
+  growthRates <<< 1 + (grids_->NakyNakx-1)/nt, nt >>> (fields->phi, fields_old->phi, 1./dt, omg_d);
 
   // write to ncdf
   CP_TO_CPU(omg_h, omg_d, sizeof(cuComplex)*N);
@@ -604,25 +610,27 @@ void GrowthRateDiagnostic::calculate_and_write(Fields* fields, Fields* fields_ol
 
   // print to screen (but only on proc 0)
   if( grids_->iproc == 0 ) {
-	  int Nx = grids_->Nx;
+	  int Nx   = grids_->Nx;
+	  int Nakx = grids_->Nakx;
 	  int Naky = grids_->Naky;
-	  int Nyc  = grids_->Nyc;
 
 	  printf("\nky\tkx\t\tomega\t\tgamma\n");
 
 	  for(int j=0; j<Naky; j++) {
-		  for(int i= 1 + 2*Nx/3; i<Nx; i++) {
-			  int index = j + Nyc*i;
-			  printf("%.4f\t%.4f\t\t%.6f\t%.6f",  grids_->ky_h[j], grids_->kx_h[i], omg_h[index].x, omg_h[index].y);
+		  for(int iakx= 1 + Nakx/2; iakx<Nakx; iakx++) {
+			  int ikx = compact_kx_to_fft_kx(iakx, Nx, Nakx);
+			  int index = j + Naky*iakx;
+			  printf("%.4f\t%.4f\t\t%.6f\t%.6f",  grids_->ky_h[j], grids_->kx_h[ikx], omg_h[index].x, omg_h[index].y);
 			  printf("\n");
 		  }
-		  for(int i=0; i < 1 + (Nx-1)/3; i++) {
-			  int index = j + Nyc*i;
+		  for(int iakx=0; iakx < 1 + Nakx/2; iakx++) {
+			  int ikx = compact_kx_to_fft_kx(iakx, Nx, Nakx);
+			  int index = j + Naky*iakx;
 			  if(index!=0) {
-				  printf("%.4f\t%.4f\t\t%.6f\t%.6f", grids_->ky_h[j], grids_->kx_h[i], omg_h[index].x, omg_h[index].y);
+				  printf("%.4f\t%.4f\t\t%.6f\t%.6f", grids_->ky_h[j], grids_->kx_h[ikx], omg_h[index].x, omg_h[index].y);
 				  printf("\n");
 			  } else {
-				  printf("%.4f\t%.4f\n", grids_->ky_h[j], grids_->kx_h[i]);
+				  printf("%.4f\t%.4f\n", grids_->ky_h[j], grids_->kx_h[ikx]);
 			  }
 		  }
 		  if (Nx>1) printf("\n");
@@ -633,18 +641,16 @@ void GrowthRateDiagnostic::calculate_and_write(Fields* fields, Fields* fields_ol
 
 void GrowthRateDiagnostic::dealias_and_reorder(cuComplex* fold, float* fnew)
 {
-  int Nx   = grids_->Nx;
   int Nakx = grids_->Nakx;
   int Naky = grids_->Naky;
-  int Nyc  = grids_->Nyc;
 
-  int NK = grids_->Nakx/2;
+  int NK = Nakx/2;
  
   int it = 0;
   int itp = it + NK;
   for (int ik=0; ik<Naky; ik++) {
-    int Qp = itp + ik*Nakx;
-    int Rp = ik  + it*Nyc;
+    size_t Qp = itp + static_cast<size_t>(ik)*Nakx;
+    size_t Rp = ik  + static_cast<size_t>(it)*Naky;
     fnew[2*Qp  ] = fold[Rp].x;
     fnew[2*Qp+1] = fold[Rp].y;
   }
@@ -652,13 +658,13 @@ void GrowthRateDiagnostic::dealias_and_reorder(cuComplex* fold, float* fnew)
   for (int it = 1; it < NK+1; it++) {
     int itp = NK + it;
     int itn = NK - it;
-    int itm = Nx - it;
+    int itm = Nakx - it;
     for (int ik=0; ik<Naky; ik++) {
-      int Qp = itp + ik*Nakx;
-      int Rp = ik  + it*Nyc;
+      size_t Qp = itp + static_cast<size_t>(ik)*Nakx;
+      size_t Rp = ik  + static_cast<size_t>(it)*Naky;
 
-      int Qn = itn + ik*Nakx;
-      int Rm = ik  + itm*Nyc;
+      size_t Qn = itn + static_cast<size_t>(ik)*Nakx;
+      size_t Rm = ik  + static_cast<size_t>(itm)*Naky;
       fnew[2*Qp  ] = fold[Rp].x;
       fnew[2*Qp+1] = fold[Rp].y;
 
@@ -692,17 +698,17 @@ FieldsDiagnostic::FieldsDiagnostic(Parameters* pars, Grids* grids, NetCDF* ncdf)
   count[3] = grids->Nz;
   count[4] = 2;
 
-  N = grids->NxNycNz;
-  Nwrite = grids->Nakx*grids->Naky*grids->Nz*2;
+  N = element_count(grids->NakyNakxNz);
+  Nwrite = element_count(grids->Nakx, grids->Naky, grids->Nz, 2);
 
   int retval;
   for(int i=0; i<3; i++) {
     if (pars_->restart && pars_->append_on_restart && nc_inq_varid(nc_group, varnames[i].c_str(), &varids[i])==NC_NOERR) {
       if (retval = nc_inq_varid(nc_group, varnames[i].c_str(), &varids[i])) ERR(retval);
-      if (retval = nc_var_par_access(nc_group, varids[i], NC_COLLECTIVE)) ERR(retval);
+      if (retval = gx_set_collective(ncdf_->parallel, nc_group, varids[i])) ERR(retval);
     } else {
       if (retval = nc_def_var(nc_group, varnames[i].c_str(), nc_type, ndim, dims, &varids[i])) ERR(retval);
-      if (retval = nc_var_par_access(nc_group, varids[i], NC_COLLECTIVE)) ERR(retval);
+      if (retval = gx_set_collective(ncdf_->parallel, nc_group, varids[i])) ERR(retval);
     }
   }
 
@@ -737,33 +743,25 @@ void FieldsDiagnostic::calculate_and_write(Fields* f)
   if (retval=nc_put_vara(nc_group, varids[2], start, count, cpu)) ERR(retval);
 }
 
-// condense a (ky,kx,z) object for netcdf output, taking into account the mask
-// and changing the type from cuComplex to float
-// and transposing to put z as fastest index
-// and flipping kx index so that kx ranges from [-kx_max, -kx_max+1, ..., 0, ..., kx_max -1, kx_max]
+// Reorder a compact (ky,kx,z) slab for NetCDF output:
+// unpack cuComplex to float[2], transpose so z is fastest, and shift kx from
+// compact [0 .. +kx_max, -kx_max .. -1] to monotonic [-kx_max .. 0 .. +kx_max].
 void FieldsDiagnostic::dealias_and_reorder(cuComplex *f, float *fk)
 {
-  int Nx   = grids_->Nx;
   int Nakx = grids_->Nakx;
   int Naky = grids_->Naky;
-  int Nyc  = grids_->Nyc;
   int Nz   = grids_->Nz;
  
-  int NK = grids_->Nakx/2;
-  int nshift = Nx-Nakx;
+  int NK = Nakx/2;
 
   for (int iky=0; iky<Naky; iky++) {
     for (int ikx=0; ikx<Nakx; ikx++) {
+      int idx = signed_kx_to_compact_kx(ikx - NK, Nakx);
       for (int iz=0; iz<Nz; iz++) {
-        int ir = 0 + 2*iz + 2*Nz*ikx + 2*Nz*Nakx*iky;
-        int ii = 1 + 2*iz + 2*Nz*ikx + 2*Nz*Nakx*iky;
-        int idx = ikx;
-	// this flips kx index so that -kx's are first, e.g. ikx = 0 corresponds to kx[idx] = -kx_max
-        if (ikx < NK) idx = ikx + nshift + NK + 1;
-        else idx = ikx - NK;
-        int ig = iky + idx*Nyc + iz*Nx*Nyc;
-        fk[ir] = f[ig].x;
-        fk[ii] = f[ig].y;
+        size_t iout = 2 * (iz + static_cast<size_t>(Nz) * (ikx + static_cast<size_t>(Nakx) * iky));
+        size_t ig = compact_idx(iky, idx, iz, Naky, Nakx);
+        fk[iout    ] = f[ig].x;
+        fk[iout + 1] = f[ig].y;
       }
     }
   }
@@ -797,14 +795,14 @@ FieldsXYDiagnostic::FieldsXYDiagnostic(Parameters* pars, Grids* grids, Nonlinear
   for(int i=0; i<3; i++) {
     if (pars_->restart && pars_->append_on_restart && nc_inq_varid(nc_group, varnames[i].c_str(), &varids[i])==NC_NOERR ) {
       if (retval = nc_inq_varid(nc_group, varnames[i].c_str(), &varids[i])) ERR(retval);
-      if (retval = nc_var_par_access(nc_group, varids[i], NC_COLLECTIVE)) ERR(retval);
+      if (retval = gx_set_collective(ncdf_->parallel, nc_group, varids[i])) ERR(retval);
     } else {
       if (retval = nc_def_var(nc_group, varnames[i].c_str(), nc_type, ndim, dims, &varids[i])) ERR(retval);
-      if (retval = nc_var_par_access(nc_group, varids[i], NC_COLLECTIVE)) ERR(retval);
+      if (retval = gx_set_collective(ncdf_->parallel, nc_group, varids[i])) ERR(retval);
     }
   }
 
-  N = grids->NxNyNz;
+  N = element_count(grids->NxNyNz);
   f_h = (float*) malloc  (sizeof(float) * N);
   cpu = (float*) malloc  (sizeof(float) * N);
 
@@ -852,8 +850,8 @@ void FieldsXYDiagnostic::dealias_and_reorder(float *f, float *fr)
   for (int iy=0; iy<Ny; iy++) {
     for (int ix=0; ix<Nx; ix++) {
       for (int iz=0; iz<Nz; iz++) {
-        int ig = iy + Ny*ix + Nx*Ny*iz;
-        int iwrite = iz + ix*Nz + iy*Nx*Nz;
+        size_t ig = iy + static_cast<size_t>(Ny) * (ix + static_cast<size_t>(Nx) * iz);
+        size_t iwrite = iz + static_cast<size_t>(Nz) * (ix + static_cast<size_t>(Nx) * iy);
         fr[iwrite] = f[ig];
       }
     }
@@ -887,16 +885,16 @@ MomentsDiagnostic::MomentsDiagnostic(Parameters* pars, Grids* grids, Geometry* g
 
   start[1] = grids->is_lo;
 
-  N = grids->NxNycNz*grids->Nspecies;
-  Nwrite = grids->Nakx*grids->Naky*grids->Nz*grids->Nspecies*2;
+  N = element_count(grids->NakyNakxNz, grids->Nspecies);
+  Nwrite = element_count(grids->Nakx, grids->Naky, grids->Nz, grids->Nspecies, 2);
 
   int retval;
   if (pars_->restart && pars_->append_on_restart && nc_inq_varid(nc_group, varname.c_str(), &varid)==NC_NOERR )  {
     if (retval = nc_inq_varid(nc_group, varname.c_str(), &varid)) ERR(retval);
-    if (retval = nc_var_par_access(nc_group, varid, NC_COLLECTIVE)) ERR(retval);
+    if (retval = gx_set_collective(ncdf_->parallel, nc_group, varid)) ERR(retval);
   } else {
     if (retval = nc_def_var(nc_group, varname.c_str(), nc_type, ndim, dims, &varid)) ERR(retval);
-    if (retval = nc_var_par_access(nc_group, varid, NC_COLLECTIVE)) ERR(retval);
+    if (retval = gx_set_collective(ncdf_->parallel, nc_group, varid)) ERR(retval);
   }
 
   f_h = (cuComplex*) malloc  (sizeof(cuComplex) * N);
@@ -906,12 +904,13 @@ MomentsDiagnostic::MomentsDiagnostic(Parameters* pars, Grids* grids, Geometry* g
 
   int nn1, nn2, nn3, nt1, nt2, nt3, nb1, nb2, nb3;
 
-  nn1 = grids_->Nyc;        nt1 = min(nn1, 32 );   nb1 = 1 + (nn1-1)/nt1;
-  nn2 = grids_->Nx;         nt2 = min(nn2,  4 );   nb2 = 1 + (nn2-1)/nt2;
+  nn1 = grids_->Naky;       nt1 = min(nn1, 32 );   nb1 = 1 + (nn1-1)/nt1;
+  nn2 = grids_->Nakx;       nt2 = min(nn2,  4 );   nb2 = 1 + (nn2-1)/nt2;
   nn3 = grids_->Nz;         nt3 = min(nn3,  4 );   nb3 = 1 + (nn3-1)/nt3;
 
   dB = dim3(nt1, nt2, nt3);
   dG = dim3(nb1, nb2, nb3);
+  check_launch_grid(dG, "MomentsDiagnostic dG (diagnostic_classes.cu)", pars->iproc, pars->mpcom);
 
   // infrastructure for real space (x,y,z) diagnostic
   if (pars->nonlinear_mode) {
@@ -933,13 +932,13 @@ MomentsDiagnostic::MomentsDiagnostic(Parameters* pars, Grids* grids, Geometry* g
 
     startXY[1] = grids->is_lo;
      
-    NXY = grids->NxNyNz*grids->Nspecies;
+    NXY = element_count(grids->NxNyNz, grids->Nspecies);
     if (pars_->restart && pars_->append_on_restart) {
       if (retval = nc_inq_varid(nc_group, varnameXY.c_str(), &varidXY)) ERR(retval);
-      if (retval = nc_var_par_access(nc_group, varidXY, NC_COLLECTIVE)) ERR(retval);
+      if (retval = gx_set_collective(ncdf_->parallel, nc_group, varidXY)) ERR(retval);
     } else {
       if (retval = nc_def_var(nc_group, varnameXY.c_str(), nc_type, ndimXY, dimsXY, &varidXY)) ERR(retval);
-      if (retval = nc_var_par_access(nc_group, varidXY, NC_COLLECTIVE)) ERR(retval);
+      if (retval = gx_set_collective(ncdf_->parallel, nc_group, varidXY)) ERR(retval);
     }
     fXY_h = (float*) malloc  (sizeof(float) * NXY);
     cpuXY = (float*) malloc  (sizeof(float) * NXY);
@@ -982,35 +981,27 @@ void MomentsDiagnostic::calculate_and_write(MomentsG** G, Fields* fields, cuComp
   }
 }
 
-// condense a (ky,kx,z) object for netcdf output, taking into account the mask
-// and changing the type from cuComplex to float
-// and transposing to put z as fastest index
-// and flipping kx index so that kx ranges from [-kx_max, -kx_max+1, ..., 0, ..., kx_max -1, kx_max]
+// Reorder a compact (ky,kx,z,s) slab for NetCDF output:
+// unpack cuComplex to float[2], transpose so z is fastest, and shift kx from
+// compact [0 .. +kx_max, -kx_max .. -1] to monotonic [-kx_max .. 0 .. +kx_max].
 void MomentsDiagnostic::dealias_and_reorder(cuComplex *f, float *fk)
 {
   int Nsp  = grids_->Nspecies;
-  int Nx   = grids_->Nx;
   int Nakx = grids_->Nakx;
   int Naky = grids_->Naky;
-  int Nyc  = grids_->Nyc;
   int Nz   = grids_->Nz;
  
-  int NK = grids_->Nakx/2;
-  int nshift = Nx-Nakx;
+  int NK = Nakx/2;
 
   for (int is = 0; is<Nsp; is++) {
     for (int iky=0; iky<Naky; iky++) {
       for (int ikx=0; ikx<Nakx; ikx++) {
+        int idx = signed_kx_to_compact_kx(ikx - NK, Nakx);
         for (int iz=0; iz<Nz; iz++) {
-          int ir = 0 + 2*iz + 2*Nz*ikx + 2*Nz*Nakx*iky + 2*Nz*Nakx*Naky*is;
-          int ii = 1 + 2*iz + 2*Nz*ikx + 2*Nz*Nakx*iky + 2*Nz*Nakx*Naky*is;
-          int idx = ikx;
-	  // this flips kx index so that -kx's are first, e.g. ikx = 0 corresponds to kx[idx] = -kx_max
-          if (ikx < NK) idx = ikx + nshift + NK + 1;
-          else idx = ikx - NK;
-          int ig = iky + idx*Nyc + iz*Nx*Nyc + is*Nx*Nyc*Nz;
-          fk[ir] = f[ig].x;
-          fk[ii] = f[ig].y;
+          size_t iout = 2 * (iz + static_cast<size_t>(Nz) * (ikx + static_cast<size_t>(Nakx) * (iky + static_cast<size_t>(Naky) * is)));
+          size_t ig = compact_idx(iky, idx, iz + static_cast<size_t>(Nz) * is, Naky, Nakx);
+          fk[iout    ] = f[ig].x;
+          fk[iout + 1] = f[ig].y;
         }
       }
     }
@@ -1029,8 +1020,8 @@ void MomentsDiagnostic::dealias_and_reorder_XY(float *f, float *fr)
     for (int iy=0; iy<Ny; iy++) {
       for (int ix=0; ix<Nx; ix++) {
         for (int iz=0; iz<Nz; iz++) {
-          int ig = iy + Ny*ix + Nx*Ny*iz + Nx*Ny*Nz*is;
-          int iwrite = iz + ix*Nz + iy*Nx*Nz + Nx*Ny*Nz*is;
+          size_t ig = iy + static_cast<size_t>(Ny) * (ix + static_cast<size_t>(Nx) * (iz + static_cast<size_t>(Nz) * is));
+          size_t iwrite = iz + static_cast<size_t>(Nz) * (ix + static_cast<size_t>(Nx) * (iy + static_cast<size_t>(Ny) * is));
           fr[iwrite] = f[ig];
         }
       }
@@ -1047,11 +1038,11 @@ DensityDiagnostic::DensityDiagnostic(Parameters* pars, Grids* grids, Geometry* g
 void DensityDiagnostic::calculate(MomentsG** G, Fields* fields, cuComplex* f_h, float* fXY_h, cuComplex* tmp_d)
 {
   for(int is=0; is<grids_->Nspecies; is++) {
-    CP_TO_CPU(f_h + is*grids_->NxNycNz, G[is]->G(0,0), sizeof(cuComplex)*grids_->NxNycNz);
+    CP_TO_CPU(f_h + element_count(grids_->NakyNakxNz, is), G[is]->G(0,0), sizeof(cuComplex)*grids_->NakyNakxNz);
 
     if(pars_->nonlinear_mode) {
       grad_perp_->C2R(G[is]->G(0,0), fXY);
-      CP_TO_CPU(fXY_h + is*grids_->NxNyNz, fXY, sizeof(float)*grids_->NxNyNz);
+      CP_TO_CPU(fXY_h + element_count(grids_->NxNyNz, is), fXY, sizeof(float)*grids_->NxNyNz);
     }
   }
 }
@@ -1065,11 +1056,11 @@ UparDiagnostic::UparDiagnostic(Parameters* pars, Grids* grids, Geometry* geo, No
 void UparDiagnostic::calculate(MomentsG** G, Fields* fields, cuComplex* f_h, float* fXY_h, cuComplex* tmp_d)
 {
   for(int is=0; is<grids_->Nspecies; is++) {
-    CP_TO_CPU(f_h + is*grids_->NxNycNz, G[is]->G(0,1 - grids_->m_lo), sizeof(cuComplex)*grids_->NxNycNz);
+    CP_TO_CPU(f_h + element_count(grids_->NakyNakxNz, is), G[is]->G(0,1 - grids_->m_lo), sizeof(cuComplex)*grids_->NakyNakxNz);
 
     if(pars_->nonlinear_mode) {
       grad_perp_->C2R(G[is]->G(0,1 - grids_->m_lo), fXY);
-      CP_TO_CPU(fXY_h + is*grids_->NxNyNz, fXY, sizeof(float)*grids_->NxNyNz);
+      CP_TO_CPU(fXY_h + element_count(grids_->NxNyNz, is), fXY, sizeof(float)*grids_->NxNyNz);
     }
   }
 }
@@ -1083,12 +1074,12 @@ TparDiagnostic::TparDiagnostic(Parameters* pars, Grids* grids, Geometry* geo, No
 void TparDiagnostic::calculate(MomentsG** G, Fields* fields, cuComplex* f_h, float* fXY_h, cuComplex* tmp_d)
 {
   for(int is=0; is<grids_->Nspecies; is++) {
-    scale_singlemom_kernel <<<grids_->NxNycNz/256+1, 256>>> (tmp_d, G[is]->G(0, 2-grids_->m_lo), sqrtf(2.));
-    CP_TO_CPU(f_h + is*grids_->NxNycNz, tmp_d, sizeof(cuComplex)*grids_->NxNycNz);
+    scale_singlemom_kernel <<<1 + (grids_->NakyNakxNz - 1)/256, 256>>> (tmp_d, G[is]->G(0, 2-grids_->m_lo), sqrtf(2.));
+    CP_TO_CPU(f_h + element_count(grids_->NakyNakxNz, is), tmp_d, sizeof(cuComplex)*grids_->NakyNakxNz);
 
     if(pars_->nonlinear_mode) {
       grad_perp_->C2R(tmp_d, fXY);
-      CP_TO_CPU(fXY_h + is*grids_->NxNyNz, fXY, sizeof(float)*grids_->NxNyNz);
+      CP_TO_CPU(fXY_h + element_count(grids_->NxNyNz, is), fXY, sizeof(float)*grids_->NxNyNz);
     }
   }
 }
@@ -1102,11 +1093,11 @@ TperpDiagnostic::TperpDiagnostic(Parameters* pars, Grids* grids, Geometry* geo, 
 void TperpDiagnostic::calculate(MomentsG** G, Fields* fields, cuComplex* f_h, float* fXY_h, cuComplex* tmp_d)
 {
   for(int is=0; is<grids_->Nspecies; is++) {
-    CP_TO_CPU(f_h + is*grids_->NxNycNz, G[is]->G(1,0), sizeof(cuComplex)*grids_->NxNycNz);
+    CP_TO_CPU(f_h + element_count(grids_->NakyNakxNz, is), G[is]->G(1,0), sizeof(cuComplex)*grids_->NakyNakxNz);
 
     if(pars_->nonlinear_mode) {
       grad_perp_->C2R(G[is]->G(1,0), fXY);
-      CP_TO_CPU(fXY_h + is*grids_->NxNyNz, fXY, sizeof(float)*grids_->NxNyNz);
+      CP_TO_CPU(fXY_h + element_count(grids_->NxNyNz, is), fXY, sizeof(float)*grids_->NxNyNz);
     }
   }
 }
@@ -1122,11 +1113,11 @@ void ParticleDensityDiagnostic::calculate(MomentsG** G, Fields* fields, cuComple
   for(int is=0; is<grids_->Nspecies; is++) {
     calc_n_bar <<<dG, dB>>> (tmp_d, G[is]->G(), fields->phi, fields->bpar, geo_->kperp2, *G[is]->species);
     
-    CP_TO_CPU(f_h + is*grids_->NxNycNz, tmp_d, sizeof(cuComplex)*grids_->NxNycNz);
+    CP_TO_CPU(f_h + element_count(grids_->NakyNakxNz, is), tmp_d, sizeof(cuComplex)*grids_->NakyNakxNz);
 
     if(pars_->nonlinear_mode) {
       grad_perp_->C2R(tmp_d, fXY);
-      CP_TO_CPU(fXY_h + is*grids_->NxNyNz, fXY, sizeof(float)*grids_->NxNyNz);
+      CP_TO_CPU(fXY_h + element_count(grids_->NxNyNz, is), fXY, sizeof(float)*grids_->NxNyNz);
     }
   }
 }
@@ -1142,11 +1133,11 @@ void ParticleUparDiagnostic::calculate(MomentsG** G, Fields* fields, cuComplex* 
   for(int is=0; is<grids_->Nspecies; is++) {
     calc_upar_bar <<<dG, dB>>> (tmp_d, G[is]->G(), fields->apar, geo_->kperp2, *G[is]->species);
     
-    CP_TO_CPU(f_h + is*grids_->NxNycNz, tmp_d, sizeof(cuComplex)*grids_->NxNycNz);
+    CP_TO_CPU(f_h + element_count(grids_->NakyNakxNz, is), tmp_d, sizeof(cuComplex)*grids_->NakyNakxNz);
 
     if(pars_->nonlinear_mode) {
       grad_perp_->C2R(tmp_d, fXY);
-      CP_TO_CPU(fXY_h + is*grids_->NxNyNz, fXY, sizeof(float)*grids_->NxNyNz);
+      CP_TO_CPU(fXY_h + element_count(grids_->NxNyNz, is), fXY, sizeof(float)*grids_->NxNyNz);
     }
   }
 }
@@ -1162,11 +1153,11 @@ void ParticleUperpDiagnostic::calculate(MomentsG** G, Fields* fields, cuComplex*
   for(int is=0; is<grids_->Nspecies; is++) {
     calc_uperp_bar <<<dG, dB>>> (tmp_d, G[is]->G(), fields->phi, fields->bpar, geo_->kperp2, *G[is]->species);
     
-    CP_TO_CPU(f_h + is*grids_->NxNycNz, tmp_d, sizeof(cuComplex)*grids_->NxNycNz);
+    CP_TO_CPU(f_h + element_count(grids_->NakyNakxNz, is), tmp_d, sizeof(cuComplex)*grids_->NakyNakxNz);
 
     if(pars_->nonlinear_mode) {
       grad_perp_->C2R(tmp_d, fXY);
-      CP_TO_CPU(fXY_h + is*grids_->NxNyNz, fXY, sizeof(float)*grids_->NxNyNz);
+      CP_TO_CPU(fXY_h + element_count(grids_->NxNyNz, is), fXY, sizeof(float)*grids_->NxNyNz);
     }
   }
 }
@@ -1182,11 +1173,11 @@ void ParticleTempDiagnostic::calculate(MomentsG** G, Fields* fields, cuComplex* 
   for(int is=0; is<grids_->Nspecies; is++) {
     calc_T_bar <<<dG, dB>>> (tmp_d, G[is]->G(), fields->phi, fields->bpar, geo_->kperp2, *G[is]->species);
     
-    CP_TO_CPU(f_h + is*grids_->NxNycNz, tmp_d, sizeof(cuComplex)*grids_->NxNycNz);
+    CP_TO_CPU(f_h + element_count(grids_->NakyNakxNz, is), tmp_d, sizeof(cuComplex)*grids_->NakyNakxNz);
 
     if(pars_->nonlinear_mode) {
       grad_perp_->C2R(tmp_d, fXY);
-      CP_TO_CPU(fXY_h + is*grids_->NxNyNz, fXY, sizeof(float)*grids_->NxNyNz);
+      CP_TO_CPU(fXY_h + element_count(grids_->NxNyNz, is), fXY, sizeof(float)*grids_->NxNyNz);
     }
   }
 }

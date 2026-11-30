@@ -7,9 +7,6 @@
 #include <hipfft/hipfftXt.h>
 #include <hipsolver/hipsolver.h>
 #include <rccl/rccl.h>
-#include <hiptensor/hiptensor.hpp>
-#include <hiptensor/hiptensor-version.hpp>
-#include <hiptensor/hiptensor_types.hpp>
 #include <hipcub/hipcub.hpp>
 
 // ROCm 7 defines component-wise vector multiplication and division for
@@ -157,13 +154,24 @@ HIP_vector_type<double, 2>::operator/=(const HIP_vector_type<double, 2>& rhs) no
 #define  cudaError_t  hipError_t
 #define  cudaEventCreate  hipEventCreate
 #define  cudaEventCreateWithFlags  hipEventCreateWithFlags
+#define  cudaEventDestroy  hipEventDestroy
 #define  cudaEventDisableTiming  hipEventDisableTiming
 #define  cudaEventElapsedTime  hipEventElapsedTime
 #define  cudaEventRecord  hipEventRecord
+#define  cudaEventRecordWithFlags  hipEventRecordWithFlags
+#define  cudaEventRecordExternal  hipEventRecordExternal
+#define  cudaEventRecordDefault  hipEventRecordDefault
+#define  cudaStreamIsCapturing  hipStreamIsCapturing
+#define  cudaStreamCaptureStatus  hipStreamCaptureStatus
+#define  cudaStreamCaptureStatusNone  hipStreamCaptureStatusNone
+#define  cudaStreamCaptureStatusActive  hipStreamCaptureStatusActive
 #define  cudaEventSynchronize  hipEventSynchronize
 #define  cudaEvent_t  hipEvent_t
 #define  cudaFree  hipFree
+#define  cudaFreeHost  hipHostFree
 #define  cudaFuncAttributeMaxDynamicSharedMemorySize  hipFuncAttributeMaxDynamicSharedMemorySize
+#define  cudaFuncAttributes  hipFuncAttributes
+#define  cudaFuncGetAttributes  hipFuncGetAttributes
 #define  cudaFuncSetAttribute  hipFuncSetAttribute
 #define  cudaGetDevice  hipGetDevice
 #define  cudaGetDeviceCount  hipGetDeviceCount
@@ -171,6 +179,12 @@ HIP_vector_type<double, 2>::operator/=(const HIP_vector_type<double, 2>& rhs) no
 #define  cudaGetErrorName  hipGetErrorName
 #define  cudaGetErrorString  hipGetErrorString
 #define  cudaGetLastError  hipGetLastError
+#define  cudaGraphDestroy  hipGraphDestroy
+#define  cudaGraphExecDestroy  hipGraphExecDestroy
+#define  cudaGraphExec_t  hipGraphExec_t
+#define  cudaGraphInstantiateWithFlags  hipGraphInstantiateWithFlags
+#define  cudaGraphLaunch  hipGraphLaunch
+#define  cudaGraph_t  hipGraph_t
 #define  cudaMalloc  hipMalloc
 #define  cudaMallocHost  hipHostMalloc
 #define  cudaMemGetInfo  hipMemGetInfo
@@ -182,10 +196,14 @@ HIP_vector_type<double, 2>::operator/=(const HIP_vector_type<double, 2>& rhs) no
 #define  cudaMemcpyHostToDevice  hipMemcpyHostToDevice
 #define  cudaMemcpyToSymbol  hipMemcpyToSymbol
 #define  cudaMemset  hipMemset
+#define  cudaMemsetAsync  hipMemsetAsync
 #define  cudaSetDevice  hipSetDevice
+#define  cudaStreamBeginCapture  hipStreamBeginCapture
+#define  cudaStreamCaptureModeGlobal  hipStreamCaptureModeGlobal
 #define  cudaStreamCreate  hipStreamCreate
 #define  cudaStreamCreateWithFlags  hipStreamCreateWithFlags
 #define  cudaStreamDestroy  hipStreamDestroy
+#define  cudaStreamEndCapture  hipStreamEndCapture
 #define  cudaStreamNonBlocking  hipStreamNonBlocking
 #define  cudaStreamSynchronize  hipStreamSynchronize
 #define  cudaStreamWaitEvent  hipStreamWaitEvent
@@ -223,48 +241,4 @@ HIP_vector_type<double, 2>::operator/=(const HIP_vector_type<double, 2>& rhs) no
 #define  make_cuComplex  make_hipComplex
 #define  make_cuDoubleComplex  make_hipDoubleComplex
 #define  GPU_SYMBOL(X) HIP_SYMBOL(X)
-#define  cutensorCreate hiptensorCreate
-#define  cutensorInitTensorDescriptor hiptensorInitTensorDescriptor
-#define  cutensorCreateTensorDescriptor hiptensorCreateTensorDescriptor
-#define  cutensorCreatePlanPreference hiptensorCreatePlanPreference
-#define  CUTENSOR_ALGO_DEFAULT HIPTENSOR_ALGO_DEFAULT
-#define  CUTENSOR_JIT_MODE_DEFAULT HIPTENSOR_JIT_MODE_DEFAULT 
-#define  cutensorDestroyTensorDescriptor hiptensorDestroyTensorDescriptor
-#define  cutensorDestroyPlanPreference hiptensorDestroyPlanPreference
-#define  cutensorDestroy hiptensorDestroy
-#define  cutensorCreateReduction hiptensorCreateReduction
-#define  CUTENSOR_OP_IDENTITY HIPTENSOR_OP_IDENTITY
-#define  CUTENSOR_OP_ADD HIPTENSOR_OP_ADD
-#define  CUTENSOR_OP_MAX HIPTENSOR_OP_MAX
-#define  cutensorEstimateWorkspaceSize hiptensorEstimateWorkspaceSize
-#define  cutensorCreatePlan hiptensorCreatePlan
-#define  cutensorReduction hiptensorReduction
-#define  cutensorReduce hiptensorReduce
-#define  CUTENSOR_WORKSPACE_DEFAULT HIPTENSOR_WORKSPACE_DEFAULT
-#define  CUTENSOR_STATUS_SUCCESS HIPTENSOR_STATUS_SUCCESS
-#define  cutensorGetErrorString hiptensorGetErrorString
-#define  cutensorComputeType_t hiptensorComputeType_t
-#define  CUTENSOR_COMPUTE_32F HIPTENSOR_COMPUTE_32F
-#define  CUTENSOR_COMPUTE_64F HIPTENSOR_COMPUTE_64F
-#define  CUDA_R_32F HIP_R_32F
-#define  CUDA_R_64F HIP_R_64F
-#define  cutensorHandle_t hiptensorHandle_t
-#define  cutensorOperator_t hiptensorOperator_t
-#define  cutensorPlanPreference_t hiptensorPlanPreference_t
-#define  cutensorPlan_t hiptensorPlan_t
-#define  cutensorTensorDescriptor_t hiptensorTensorDescriptor_t
-#define  cutensorOperationDescriptor_t hiptensorOperationDescriptor_t
-#define  cutensorContractionFind_t hiptensorContractionFind_t
-#define  cutensorContractionDescriptor_t hiptensorContractionDescriptor_t
-#define  cutensorContractionPlan_t hiptensorContractionPlan_t
-#define  cutensorReductionGetWorkspaceSize hiptensorReductionGetWorkspaceSize 
-#if HIPTENSOR_MAJOR_VERSION >= 2
-#define  CUTENSOR_VERSION 20000
-#define  cutensorComputeDescriptor_t hiptensorComputeDescriptor_t
-#define  cutensorDataType_t hiptensorDataType_t
-#define  CUTENSOR_COMPUTE_DESC_32F HIPTENSOR_COMPUTE_DESC_32F
-#define  CUTENSOR_COMPUTE_DESC_64F HIPTENSOR_COMPUTE_DESC_64F
-#define  CUTENSOR_R_32F HIPTENSOR_R_32F
-#define  CUTENSOR_R_64F HIPTENSOR_R_64F
-#endif
 #define  cub hipcub

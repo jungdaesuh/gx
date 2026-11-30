@@ -16,6 +16,8 @@
 #include "get_error.h"
 #include "exb.h"
 
-void run_gx(Parameters * parameters, Grids * grids, Geometry * geo);
+// Returns 0; 1 when the run stopped because the distribution function became non-finite; 2 when a timestep refused
+// to advance (ExB shear per remap call of a kx cell or more). Outputs are closed and, on 1 or 2, the last restart file
+// is kept.
+int run_gx(Parameters * parameters, Grids * grids, Geometry * geo);
 void printDeviceMemoryUsage(int iproc);
-void printDeviceID();

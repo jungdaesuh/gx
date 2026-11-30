@@ -3,6 +3,7 @@
 #include "parameters.h"
 #include "grids.h"
 #include "grad_perp.h"
+#include "element_count.h"
 #include "moments.h"
 #include "diagnostics.h"
 #include "device_funcs.h"
@@ -25,12 +26,12 @@ protected:
 
     grids = new Grids(pars);
     grids->init_ks_and_coords();
-    grad_perp = new GradPerp(grids, grids->Nz*grids->Nl, grids->NxNycNz*grids->Nl);
+    grad_perp = new GradPerp(pars, grids, grids->Nz*grids->Nl, element_count(grids->NxNycNz, grids->Nl));
   }
 
   virtual void TearDown() {
-    delete grids;
     delete grad_perp;
+    delete grids;
     delete pars;
   }
 
@@ -51,7 +52,7 @@ TEST_F(TestGradPerp, EvaluateDerivative) {
   cudaMalloc((void**) &init, sizeof(float)*grids->NxNyNz*grids->Nl);
   cudaMalloc((void**) &dx, sizeof(float)*grids->NxNyNz*grids->Nl);
   cudaMalloc((void**) &dy, sizeof(float)*grids->NxNyNz*grids->Nl);
-  cudaMalloc((void**) &comp, sizeof(cuComplex)*grids->NxNycNz*grids->Nl);
+  cudaMalloc((void**) &comp, sizeof(cuComplex)*grids->NakyNakxNz*grids->Nl);
 
   float kx = .2;
   float ky = .1;
@@ -73,15 +74,14 @@ TEST_F(TestGradPerp, EvaluateDerivative) {
   }
   cudaMemcpy(init, init_h, sizeof(float)*grids->NxNyNz*grids->Nl, cudaMemcpyHostToDevice);
           
-  bool accumulate; 
-  grad_perp->R2C(init, comp, accumulate=false);
+  grad_perp->R2C(init, comp, R2CStore::assign);
 
   printf("Checking R2C without accumulate...\n");
 
   for(int idz=0; idz<grids->Nz*grids->Nl; idz++) {
-    for(int idx=0; idx<grids->Nx; idx++) {
-      for(int idy=0; idy<grids->Nyc; idy++) {
-         int globalIdx = idy + grids->Nyc*idx + grids->Nx*grids->Nyc*idz;
+    for(int idx=0; idx<grids->Nakx; idx++) {
+      for(int idy=0; idy<grids->Naky; idy++) {
+         int globalIdx = idy + grids->Naky*idx + grids->Nakx*grids->Naky*idz;
          if(idy==1 && idx==2) {
 	   EXPECT_FLOAT_EQ_D(&comp[globalIdx].x, 0., 1e-6);
 	   EXPECT_FLOAT_EQ_D(&comp[globalIdx].y, 0.5*(idz+1), 1e-6);
@@ -93,16 +93,16 @@ TEST_F(TestGradPerp, EvaluateDerivative) {
     }
   }    
 
-  cudaMemset(comp, 0., sizeof(cuComplex)*grids->NxNycNz*grids->Nl);
-  grad_perp->R2C(init, comp, accumulate=true);
-  grad_perp->qvar(comp, grids->NxNycNz);
+  cudaMemset(comp, 0, sizeof(cuComplex)*grids->NakyNakxNz*grids->Nl);
+  grad_perp->R2C(init, comp, R2CStore::accumulate);
+  grad_perp->qvar(comp, grids->NakyNakxNz);
 
   printf("Checking R2C with accumulate...\n");
 
   for(int idz=0; idz<grids->Nz*grids->Nl; idz++) {
-    for(int idx=0; idx<grids->Nx; idx++) {
-      for(int idy=0; idy<grids->Nyc; idy++) {
-         int globalIdx = idy + grids->Nyc*idx + grids->Nx*grids->Nyc*idz;
+    for(int idx=0; idx<grids->Nakx; idx++) {
+      for(int idy=0; idy<grids->Naky; idy++) {
+         int globalIdx = idy + grids->Naky*idx + grids->Nakx*grids->Naky*idz;
          if(idy==1 && idx==2) {
 	   EXPECT_FLOAT_EQ_D(&comp[globalIdx].x, 0., 1e-6);
 	   EXPECT_FLOAT_EQ_D(&comp[globalIdx].y, 0.5*(idz+1), 1e-6);

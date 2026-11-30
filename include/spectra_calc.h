@@ -16,18 +16,19 @@ class SpectraCalc {
  public:
   virtual ~SpectraCalc();
   virtual void allocate();
-  virtual int define_nc_variable(string varstem, int nc_group, string description = "", bool append=false);
+  virtual int define_nc_variable(string varstem, int nc_group, bool parallel, string description = "", bool append=false);
   virtual void write(float *fullData, int varid, size_t time_index, int nc_group, bool isMoments, bool skip=false);
   virtual float* get_data() {return cpu;};
   virtual void dealias_and_reorder(float *fold, float *fnew) {
-    for(int i=0; i<Nwrite; i++) {
+    for (size_t i = 0; i < Nwrite; i++) {
       fnew[i] = fold[i];
     }
   };
 
  protected:
   string tag;
-  int ndim, N, Nwrite;
+  int ndim;
+  size_t N, Nwrite;
   int dims[6];
   size_t count[6] = {0};
   size_t start[6] = {0};

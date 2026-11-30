@@ -27,6 +27,7 @@
 // #include <cufft.h>
 #include <string>
 #include <vector>
+#include <limits>
 #include <mpi.h>
 
 #define ANSI_COLOR_RED     "\x1b[31m"
@@ -39,8 +40,12 @@ enum class inits {density, upar, tpar, tperp, qpar, qperp, all};
 enum class stirs {density, upar, tpar, tperp, qpar, qperp, ppar, pperp};
 enum class Tmethod {sspx2, sspx3, rk3, rk4, k10};
 enum class Closure {none, beer42, smithperp, smithpar};
+// How file-based geometries obtain bgrad = gradpar dln(B)/dz: "spectral" (default, stock GX periodic FFT
+// of bmag) or "analytic" (file-supplied bgrad when present, else Geometry's per-source BgradFallback).
+enum class BgradOption {spectral, analytic};
 	       
 	       
+#define SOURCE_DEFAULT 0 // source = "default": no external source
 #define PHIEXT 1
 
 #define BOLTZMANN_IONS 1
@@ -56,11 +61,23 @@ class Parameters {
   
   int iproc, nprocs;
   MPI_Comm mpcom;
+  // netCDF output through MPI-IO (nc_create_par, NC_COLLECTIVE). Only the standalone main sets it false (one rank,
+  // after gx_init_file_io; ncdf.h); every other caller of the library keeps MPI-IO.
+  bool parallel_io = true;
   void get_nml_vars(char* file);
   void store_ncdf(int ncid, NcDims *nc_dims);
 
   void init_species(specie* species);
-  void set_jtwist_x0(float* shat, float *gds21, float *gds22);
+  void set_jtwist_x0(float* shat, float gds21_left, float gds22_left, float gds21_right, float gds22_right);
+  // ExBshear = g_exb != 0 unless [Physics] sets it, and ExBshear_phase = ExBshear && ExBshear_phase_input; the one owner
+  // of that rule, applied by get_nml_vars and again by set_from_trinity after it sets g_exb
+  void derive_exb_flags();
+  // init_geo builds S_alpha_geo for these [Geometry] options (geo_option, or the legacy igeo = 0)
+  bool uses_s_alpha_geo() const {
+    return geo_option == "s-alpha" || geo_option == "slab" || geo_option == "const-curv" || igeo == 0;
+  }
+  // a flying slab: S_alpha_geo with geo_option = "slab" or the legacy slab = true (the only geometry that reads RBzeta)
+  bool is_slab() const { return uses_s_alpha_geo() && (geo_option == "slab" || slab); }
 
   int ncresid;
   int nc_geo, nc_time, nc_rst, nc_dom, nc_diag, nc_krehm;
@@ -68,6 +85,7 @@ class Parameters {
   int p_HB, p_hyper_l, p_hyper_m, p_hyper_lm, irho, nwrite, nwrite_big, navg, nsave, igeo, nreal;
   int p_hyper_z;
   int nz_in, nperiod, Zp, bishop;
+  int ntheta_input; // [Dimensions] ntheta as given; nz_in becomes the number of grid points along the tube
   int nx_in, ny_in, jtwist, nm_in, nl_in, nstep, nstep_restart, nspec_in, nspec;
   int x0_mult, y0_mult, z0_mult, nx_mult, ny_mult, ntheta_mult;
   int nm_add, nl_add, ns_add;
@@ -87,15 +105,22 @@ class Parameters {
   stirs stirf;
   Tmethod scheme_opt;
   Closure closure_model_opt;
+  BgradOption bgrad_opt = BgradOption::spectral;
   
   float rhoc, eps, shat, qsf, rmaj, r_geo, shift, akappa, akappri, RBzeta_override;
+  bool RBzeta_set; // RBzeta given in [Geometry]: I(psi) = R B_zeta / (a B_ref) for a flying slab
+  bool rhoc_set;   // rhoc = r/a was supplied (input [Geometry] rhoc, the geometry file, s-alpha, Trinity), not defaulted
+  bool ExBshear_set;         // ExBshear given in [Physics]; if not, it defaults to g_exb != 0, also for Trinity's g_exb
+  bool ExBshear_phase_input; // ExBshear_phase as given in [Physics] (default true); it applies only with ExBshear
   float tri, tripri, drhodpsi, kxfac, cfl, phi_ext, scale, tau_fac;
   float ti_ov_te, beta, g_exb, s_hat_input, beta_prime_input, init_amp;
+  float pvg_factor; // [Physics] scale of the parallel-velocity-gradient drive of g_exb (1 = physical, 0 = off)
+  float g_pvg() const { return pvg_factor*g_exb; } // shear rate of that drive
   float x0, y0, z0, dt, dt_max, dt_min, fixed_dt;
   float fphi, fapar, fbpar, kpar_init;
   int ikpar_init;
   float densfac, uparfac, tparfac, tprpfac, qparfac, qprpfac;
-  float forcing_amp, pos_forcing_amp, neg_forcing_amp, nu_ei, eta, nu_hyper, D_hyper;
+  float forcing_amp, pos_forcing_amp, neg_forcing_amp, nu_ei, eta, D_hyper;
   float nu_hyper_l, nu_hyper_m, nu_hyper_lm;
   float nu_hyper_z;
   float D_HB, w_osc;
@@ -104,7 +129,9 @@ class Parameters {
   //  float NLdensfac, NLuparfac, NLtparfac, NLtprpfac, NLqparfac, NLqprpfac;
   float vtmax, tzmax, etamax, vtmin;
   float delrho, p_prime_input, invLp_input, alpha_input;
-  float B_ref, a_ref, grhoavg, surfarea;
+  // reference values for T3D, from the geometry file when it has them; NaN records "not supplied"
+  float B_ref = std::numeric_limits<float>::quiet_NaN(), a_ref = std::numeric_limits<float>::quiet_NaN();
+  float grhoavg = std::numeric_limits<float>::quiet_NaN(), surfarea = std::numeric_limits<float>::quiet_NaN();
   float t_max, t_add;
   float zero_shat_threshold;
 
@@ -122,6 +149,9 @@ class Parameters {
   bool random_gaussian;
 
   specie *species_h;
+  // global index of the main ion species for e-i collisions, -1 if none: the first kinetic ion in input order, so
+  // the electrons' place in the list does not matter, but with several ion species the main ion must be listed first
+  int main_ion;
   float ne, Te;
 
   bool snyder_electrons;
@@ -129,26 +159,29 @@ class Parameters {
   bool gaussian_init;
   float gauss_env_const_coeff, gauss_env_sin_coeff;
   float gaussian_width;
-  bool write_all_kmom, write_xymom, write_all_xymom, write_all_avgz;
+  // Diagnostics that GX does not implement and never reads from the input; the output records them as false.
+  bool write_all_kmom = false, write_xymom = false, write_all_xymom = false, write_all_avgz = false;
   bool zero_shat;
   bool nonTwist;
   
-  bool write_avg_zvE, write_avg_zkxvEy, write_avg_zkden, write_avg_zkUpar;
-  bool write_avg_zkTpar, write_avg_zkTperp, write_avg_zkqpar;
+  bool write_avg_zvE = false, write_avg_zkxvEy = false, write_avg_zkden = false, write_avg_zkUpar = false;
+  bool write_avg_zkTpar = false, write_avg_zkTperp = false, write_avg_zkqpar = false;
 
-  bool write_vEy, write_kxvEy, write_kden, write_kUpar, write_kTpar, write_kTperp, write_kqpar;
+  bool write_vEy = false, write_kxvEy = false, write_kden = false, write_kUpar = false, write_kTpar = false;
+  bool write_kTperp = false, write_kqpar = false;
 
-  bool write_xyvEx, write_xyvEy, write_xykxvEy, write_xyden, write_xyUpar;
-  bool write_xyTpar, write_xyTperp, write_xyqpar;
-  bool write_xyPhi; 
-  bool write_xyApar; 
+  bool write_xyvEx = false, write_xyvEy = false, write_xykxvEy = false, write_xyden = false, write_xyUpar = false;
+  bool write_xyTpar = false, write_xyTperp = false, write_xyqpar = false;
+  bool write_xyPhi = false;
+  bool write_xyApar = false;
+  bool write_rh = false, write_phi = false, write_eigenfuncs = false, write_pzt = false, write_phi_kpar = false;
 
   bool nonlinear_mode, linear, local_limit, hyper, HB_hyper;
   bool hyperz;
   bool slab, hypercollisions_const, hypercollisions_kz;
-  bool write_omega, write_rh, write_phi, restart, restart_if_exists, save_for_restart, restart_with_perturb, append_on_restart;
-  bool fixed_amplitude, write_fields, write_eigenfuncs; 
-  bool write_pzt, collisions, domain_change;
+  bool write_omega, restart, restart_if_exists, save_for_restart, restart_with_perturb, append_on_restart;
+  bool fixed_amplitude, write_fields;
+  bool collisions, domain_change;
   bool const_curv;
   bool ExBshear;
   bool nlpm_kxdep;
@@ -160,7 +193,7 @@ class Parameters {
   bool diagnosing_kzspec;
   bool write_l_spectrum, write_h_spectrum, write_lh_spectrum, repeat;
   bool new_style;
-  bool write_phi_kpar, write_moms, write_fluxes;
+  bool write_moms, write_fluxes;
   bool write_free_energy, diagnosing_moments, diagnosing_pzt;
   bool qprp0_switch;
   bool no_zderiv;
@@ -194,12 +227,9 @@ class Parameters {
   std::string closure_model, boundary, source;
 
   std::string geo_option;
+  std::string bgrad_option = "spectral";
   std::string geofilename;
   std::string eqfile;
-
-  
-  cudaDeviceProp prop;
-  int maxThreadsPerBlock;
 
  private:
 

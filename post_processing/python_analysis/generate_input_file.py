@@ -446,7 +446,8 @@ def write_expert(file, data):
         file.write("\n local_limit = {}        # Run calculation in local limit where kz is a scalar parameter given by kz = 1.0/zp".format(str(bool(data['Dimensions']['local_limit'])).lower()))
         par_count += 1
 
-    if not bool(data['Inputs']['Expert']['i_share'] == 8):
+    # 0 = automatic; outputs written before this default recorded the old default 8 and regenerate as i_share = 8
+    if not bool(data['Inputs']['Expert']['i_share'] == 0):
         file.write("\n i_share     = {}            # An integer related to the shared memory block used for the inner loop of the linear solver".format(data['Inputs']['Expert']['i_share']))
         par_count += 1
 

@@ -46,7 +46,7 @@ MPI_LIB = -L ${MPI_ROOT}/lib -lmpi
 # on some systems, there will be an alternative NCCL installation (see e.g. Makefile.perlmutter)
 NCCL_ROOT = ${NVHPC_ROOT}/comm_libs/nccl
 CUDA_INC = -I ${NVHPC_ROOT}/math_libs/include -I ${NCCL_ROOT}/include
-CUDA_LIB = -L ${NVHPC_ROOT}/math_libs/lib64 -lcufft_static -lcublas -lcusolver -lgomp -lcutensor -L ${NCCL_ROOT}/lib -lnccl -L ${NVHPC_ROOT}/cuda/lib64 -lcudart -lculibos
+CUDA_LIB = -L ${NVHPC_ROOT}/math_libs/lib64 -lcufft_static -lcublas -lcusolver -lgomp -L ${NCCL_ROOT}/lib -lnccl -L ${NVHPC_ROOT}/cuda/lib64 -lcudart -lculibos
 
 # paths to gsl
 # make sure GSL_ROOT environment variable is set, or define it here

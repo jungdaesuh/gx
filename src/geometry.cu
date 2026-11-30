@@ -1,13 +1,39 @@
 #include "geometry.h"
+#include "grid_sizes.h"
+#include <cstdlib>
+#include "kernel_limits_stop.h"
 #include "vmec_variables.h"
 #include "geometric_coefficients.h"
 #include "geometry_modules/vmec/include/solver.h"
 #define GGEO <<< dimGrid, dimBlock >>>
 
+#include <gsl/gsl_spline.h>
+#include <cstdio>
+#include <sys/wait.h>
+
 #include <fstream>
 #include <iostream>
 #include <string>
 #include <sstream>
+#include <vector>
+#include <memory>
+
+// Run a geometry script that writes geofile. The old file is removed first, so that a failed script cannot leave a
+// stale geometry behind for GX to read, and a failure stops every rank.
+void run_geometry_script(const char* command, const std::string& geofile)
+{
+  std::remove(geofile.c_str());
+  const int status = system(command);
+  if (status == 0) return;
+  printf(ANSI_COLOR_RED "Error: the geometry script ");
+  if (status == -1)                printf("could not be started");
+  else if (WIFEXITED(status))      printf("exited with status %d", WEXITSTATUS(status));
+  else if (WIFSIGNALED(status))    printf("was killed by signal %d", WTERMSIG(status));
+  else                             printf("failed (wait status %d)", status);
+  printf(":\n> %s\n" ANSI_COLOR_RESET, command);
+  fflush(stdout);
+  MPI_Abort(MPI_COMM_WORLD, 1);
+}
 
 // wrapper for initializing a particular Geometry class
 Geometry* init_geo(Parameters* pars, Grids* grids)
@@ -17,7 +43,7 @@ Geometry* init_geo(Parameters* pars, Grids* grids)
   int igeo = pars->igeo;
   std::string geo_option = pars->geo_option;
   if(grids->iproc==0) DEBUGPRINT("Initializing geometry...\n");
-  if(geo_option=="s-alpha" || geo_option=="slab" || geo_option=="const-curv" || igeo==0) {
+  if(pars->uses_s_alpha_geo()) {
     if(geo_option=="slab") pars->slab = true;
     if(geo_option=="const-curv") pars->const_curv = true;
 
@@ -37,16 +63,16 @@ Geometry* init_geo(Parameters* pars, Grids* grids)
       char command[3000];
       sprintf(command, "python %s/geometry_modules/miller/gx_geo.py %s.in %s > %s.gx_geo.log", GX_PATH, pars->run_name, pars->geofilename.c_str(), pars->run_name);
       printf("Using Miller geometry. Generating geometry file %s with\n> %s\n", pars->geofilename.c_str(), command);
-      system(command);
+      run_geometry_script(command, pars->geofilename);
     }
     MPI_Barrier(MPI_COMM_WORLD);
 
     // now read the eik file that was generated
-    geo = new Eik_geo(pars, grids);
+    geo = new Eik_geo(pars, grids, BgradFallback::Spectral);
     if(grids->iproc==0) DEBUGPRINT("Initializing miller geometry.\n");
   } 
   else if(geo_option=="vmec_c") {
-    bool usenc;
+    int usenc = 0; // an int, so that the MPI_INT broadcast below matches its type
     if(grids->iproc == 0) {
       char nml_file[1512];
       strcpy (nml_file, pars->run_name);
@@ -72,10 +98,10 @@ Geometry* init_geo(Parameters* pars, Grids* grids)
 
     // now read the eik file that was generated
     if (usenc) {
-      geo = new geo_nc(pars, grids);
+      geo = new geo_nc(pars, grids, BgradFallback::Spline);
     }
     else {
-      geo = new Eik_geo(pars, grids);
+      geo = new Eik_geo(pars, grids, BgradFallback::Spline);
     }
   }
   else if(geo_option=="vmec" || geo_option == "pyvmec") {
@@ -86,12 +112,12 @@ Geometry* init_geo(Parameters* pars, Grids* grids)
       char command[3000];
       sprintf(command, "python %s/geometry_modules/pyvmec/gx_geo_vmec.py %s.in %s > %s.gx_geo.log", GX_PATH, pars->run_name, pars->geofilename.c_str(), pars->run_name);
       printf("Using vmec geometry. Generating geometry file %s with\n> %s\n", pars->geofilename.c_str(), command);
-      system(command);
+      run_geometry_script(command, pars->geofilename);
     }
     MPI_Barrier(MPI_COMM_WORLD);
 
     // now read the eik nc file that was generated
-    geo = new geo_nc(pars, grids);
+    geo = new geo_nc(pars, grids, BgradFallback::Spline);
   } 
   else if(geo_option=="desc") {
     // call python geometry module to write an eik.out geo file
@@ -101,34 +127,29 @@ Geometry* init_geo(Parameters* pars, Grids* grids)
       char command[3000];
       sprintf(command, "python %s/geometry_modules/desc/gx_desc_geo.py %s.in %s > %s.gx_geo.log", GX_PATH, pars->run_name, pars->geofilename.c_str(), pars->run_name);
       printf("Using DESC geometry. Generating geometry file %s with\n> %s\n", pars->geofilename.c_str(), command);
-      system(command);
+      run_geometry_script(command, pars->geofilename);
     }
     MPI_Barrier(MPI_COMM_WORLD);
 
     // now read the eik file that was generated
-    geo = new Eik_geo(pars, grids);
+    geo = new Eik_geo(pars, grids, BgradFallback::Spline);
     if(grids->iproc==0) DEBUGPRINT("Initializing geometry from generated eik.out file.\n");
   } 
 #ifdef GS2_PATH
   else if(geo_option=="gs2_geo") {
+    pars->geofilename = std::string(pars->run_name) + ".eik.out.nc"; // need this on all procs
     if(grids->iproc == 0) {
       // write an eik.in file
       write_eiktest_in(pars, grids);
       char command[3000];
       sprintf(command, "unset SLURM_NODELIST; %s/bin/eiktest %s.eik.in > eiktest.log", GS2_PATH, pars->run_name);
-      printf("Generating geometry file %s.eik.out.nc with\n> %s\n", pars->run_name, command);
-      int err = system(command);
-      if (err) {
-        printf("ERROR: eiktest returned %d\n", err);
-        exit(1);
-      }
-      
+      printf("Generating geometry file %s with\n> %s\n", pars->geofilename.c_str(), command);
+      run_geometry_script(command, pars->geofilename);
     }
     MPI_Barrier(MPI_COMM_WORLD);
-    pars->geofilename = std::string(pars->run_name) + ".eik.out.nc"; // need this on all procs
 
     // now read the netcdf file that was generated
-    geo = new geo_nc(pars, grids);
+    geo = new geo_nc(pars, grids, BgradFallback::Spectral);
   }
 #else
   else if(geo_option=="gs2_geo") {
@@ -138,7 +159,7 @@ Geometry* init_geo(Parameters* pars, Grids* grids)
 #endif
   else if(geo_option=="eik" || igeo==1) {
     // read already existing eik.out geo file (don't run any geometry module) 
-    geo = new Eik_geo(pars, grids);
+    geo = new Eik_geo(pars, grids, BgradFallback::Spectral);
     if(grids->iproc==0) DEBUGPRINT("Initializing geometry from eik.out file: %s \n", pars->geofilename.c_str());
     if(igeo==1) {
       if(grids->iproc==0) printf(ANSI_COLOR_RED);
@@ -147,7 +168,7 @@ Geometry* init_geo(Parameters* pars, Grids* grids)
     }
   }
   else if(geo_option=="nc" || igeo==2) {
-    geo = new geo_nc(pars, grids);
+    geo = new geo_nc(pars, grids, BgradFallback::Spectral);
     if(grids->iproc==0) DEBUGPRINT("Initializing geometry from NetCDF file: %s \n", pars->geofilename.c_str());
     if(igeo==2) {
       if(grids->iproc==0) printf(ANSI_COLOR_RED);
@@ -160,6 +181,31 @@ Geometry* init_geo(Parameters* pars, Grids* grids)
     if(grids->iproc==0) printf("Options are: geo_option = {\"s-alpha\", \"miller\", \"vmec\", \"eik\", \"nc\", \"slab\", \"const-curv\"}\n");
     exit(1);
   }
+
+  // The parallel-velocity-gradient drive (shear rate g_pvg = pvg_factor*g_exb) needs I(psi) = R B_zeta and the
+  // surface label rhoc = r/a, each supplied by the geometry or the input; a defaulted value would scale the drive.
+  if (pars->g_pvg() != 0.0) {
+    if (!geo->has_RBzeta) {
+      if(grids->iproc==0) {
+        printf("ERROR: g_exb = %g (pvg_factor = %g) needs I(psi) = R B_zeta for the parallel-velocity-gradient drive, ", pars->g_exb, pars->pvg_factor);
+        if (pars->is_slab()) printf("and a slab has none: set RBzeta in [Geometry] (0 for a flow perpendicular to B), or pvg_factor = 0.\n");
+        else printf("but geometry \"%s\" (file %s) does not provide it (no R_geo entry); set pvg_factor = 0 for ExB shear only.\n", geo_option.c_str(), pars->geofilename.c_str());
+      }
+      exit(1);
+    }
+    if (!pars->rhoc_set) {
+      if(grids->iproc==0) printf("ERROR: g_exb = %g (pvg_factor = %g) needs the surface label rhoc = r/a for the parallel-velocity-gradient drive, "
+                                 "but neither geometry \"%s\" (file %s) nor [Geometry] supplies it; set rhoc in [Geometry].\n",
+                                 pars->g_exb, pars->pvg_factor, geo_option.c_str(), pars->geofilename.c_str());
+      exit(1);
+    }
+    if (!(pars->rhoc > 0.0)) {
+      if(grids->iproc==0) printf("ERROR: g_exb = %g needs the surface label rhoc = r/a > 0; rhoc = %g.\n", pars->g_exb, pars->rhoc);
+      exit(1);
+    }
+    if(grids->iproc==0) printf("Flow shear: g_exb = %g, pvg_factor = %g, I = R B_zeta = %g, q = %g, rhoc = %g (parallel shear I |q| g_pvg/rhoc = %g).\n",
+                               pars->g_exb, pars->pvg_factor, geo->RBzeta, geo->qsf, pars->rhoc, geo->RBzeta*abs(geo->qsf)*pars->g_pvg()/pars->rhoc);
+  }
   return geo;
 }
 
@@ -170,7 +216,7 @@ void write_eiktest_in(Parameters *pars, Grids *grids) {
   sprintf(fname, "%s.eik.in", pars->run_name);
   fptr = fopen(fname, "w");
   fprintf(fptr, "&stuff\n");
-  fprintf(fptr, " ntheta = %d\n", pars->nz_in/(2*pars->nperiod-1));
+  fprintf(fptr, " ntheta = %d\n", pars->nz_in/(2*(pars->nperiod - 1) + 1));
   fprintf(fptr, " nperiod = %d\n", pars->nperiod);
   fprintf(fptr, " geoType = %d\n", pars->geoType);
   fprintf(fptr, " rmaj = %.9e\n", pars->rmaj);
@@ -235,7 +281,7 @@ void write_eiktest_in(Parameters *pars, Grids *grids) {
   fclose(fptr);
 }
 
-Geometry::Geometry() {
+Geometry::Geometry(const Parameters* pars) : nperiod(pars->nperiod) {
 
   operator_arrays_allocated_=false;
 
@@ -243,11 +289,13 @@ Geometry::Geometry() {
   bmag_h       = nullptr;  bmagInv_h  = nullptr;  bgrad_h    = nullptr;  gds2_h     = nullptr;
   gds21_h      = nullptr;  gds22_h    = nullptr;  cvdrift0_h = nullptr;  gbdrift0_h = nullptr;
   jacobian_h   = nullptr;
+  vol_fac_h = nullptr; flux_fac_h = nullptr;
 
   z            = nullptr;  gbdrift    = nullptr;  grho       = nullptr;  cvdrift    = nullptr;
   bmag         = nullptr;  bmagInv    = nullptr;  bgrad      = nullptr;  gds2       = nullptr;
   gds21        = nullptr;  gds22      = nullptr;  cvdrift0   = nullptr;  gbdrift0   = nullptr;
   jacobian     = nullptr;
+  vol_fac = nullptr; flux_fac = nullptr;
 
   gradpar_arr  = nullptr;  Rplot      = nullptr;  Zplot      = nullptr;  aplot      = nullptr;
   Xplot        = nullptr;  Yplot      = nullptr;  Rprime     = nullptr;  Zprime     = nullptr;
@@ -275,7 +323,9 @@ Geometry::~Geometry() {
   if (cvdrift)   cudaFree(cvdrift);	
   if (cvdrift0)  cudaFree(cvdrift0);	
   if (grho)      cudaFree(grho);	
-  if (jacobian)  cudaFree(jacobian);	
+  if (jacobian)  cudaFree(jacobian);
+  if (vol_fac)   cudaFree(vol_fac);
+  if (flux_fac)  cudaFree(flux_fac);
 
   if (z_h)         free(z_h);
   if (bmag_h)      free(bmag_h);
@@ -289,7 +339,9 @@ Geometry::~Geometry() {
   if (cvdrift_h)   free(cvdrift_h);	
   if (cvdrift0_h)  free(cvdrift0_h);	
   if (grho_h)      free(grho_h);	
-  if (jacobian_h)  free(jacobian_h);	
+  if (jacobian_h)  free(jacobian_h);
+  if (vol_fac_h)   free(vol_fac_h);
+  if (flux_fac_h)  free(flux_fac_h);
 
   if(operator_arrays_allocated_) {
     if (kperp2) cudaFree(kperp2);
@@ -302,7 +354,7 @@ Geometry::~Geometry() {
   }
 }
 
-S_alpha_geo::S_alpha_geo(Parameters *pars, Grids *grids) 
+S_alpha_geo::S_alpha_geo(Parameters *pars, Grids *grids) : Geometry(pars)
 {
   int Nz = grids->Nz;
   float theta;
@@ -342,7 +394,20 @@ S_alpha_geo::S_alpha_geo(Parameters *pars, Grids *grids)
   rmaj = pars->rmaj;
   specie* species = pars->species_h;
 
-  RBzeta = rmaj; // I = R_0 B_axis = R_0 B_ref => I_N = R_0/a = rmaj
+  if (pars->slab) {
+    // a flying slab has no I of its own: take it from the input when given (0 = flow purely perpendicular to B)
+    RBzeta = pars->RBzeta_override;
+    has_RBzeta = pars->RBzeta_set;
+  } else {
+    RBzeta = rmaj; // I = R_0 B_axis = R_0 B_ref => I_N = R_0/a = rmaj
+    has_RBzeta = true;
+    // the surface label of a circular s-alpha tube is r/a = eps R_0/a
+    const float rhoc_salpha = pars->eps * rmaj;
+    if (abs(pars->rhoc - rhoc_salpha) > 1e-6f*rhoc_salpha && grids->iproc==0 && pars->g_pvg() != 0.0)
+      printf("Note: s-alpha geometry uses rhoc = eps*rmaj = %g (input rhoc = %g) for the flow-shear drive.\n", rhoc_salpha, pars->rhoc);
+    pars->rhoc = rhoc_salpha;
+    pars->rhoc_set = true;
+  }
   
   gradpar = (float) abs(1./(qsf*rmaj));
   zero_shat_ = pars->zero_shat;
@@ -410,6 +475,9 @@ S_alpha_geo::S_alpha_geo(Parameters *pars, Grids *grids)
     bmagInv_h[k] = 1./bmag_h[k];
     jacobian_h[k] = 1. / abs(drhodpsi * gradpar * bmag_h[k]);
   }  
+  // the s-alpha tube is [-pi Zp, pi Zp], with gds21 odd and gds22 even in theta
+  gds21_right_end = -gds21_h[0];
+  gds22_right_end = gds22_h[0];
 
   CP_TO_GPU (z,        z_h,        size);
   CP_TO_GPU (gbdrift,  gbdrift_h,  size);
@@ -431,12 +499,13 @@ S_alpha_geo::S_alpha_geo(Parameters *pars, Grids *grids)
   initializeOperatorArrays(pars, grids);
 }
 
-geo_nc::geo_nc(Parameters *pars, Grids *grids)
+geo_nc::geo_nc(Parameters *pars, Grids *grids, BgradFallback bgrad_fallback) try : Geometry(pars)
 {
   if(grids->iproc==0) printf("READING NC GEO\n");
   operator_arrays_allocated_=false;
   size_t size = sizeof(float)*grids->Nz;
-  size_t dsize = sizeof(double)*(grids->Nz+1);
+  const int file_samples = grid_geometry_samples(grids->Nz);
+  size_t dsize = grid_size_bytes(sizeof(double), file_samples, "netCDF geometry samples");
 
   char stra[NC_MAX_NAME+1];
   char strb[1513];
@@ -474,7 +543,6 @@ geo_nc::geo_nc(Parameters *pars, Grids *grids)
   double* nc_cvdrift0_h = (double*) malloc (dsize);
   double* nc_grho_h = (double*) malloc (dsize);
   double* nc_gradpar_h = (double*) malloc (dsize);
-  double* nc_jacobian_h = (double*) malloc (dsize);
 
   z_h = (float*) malloc (size);
   bmag_h = (float*) malloc (size);
@@ -550,17 +618,18 @@ geo_nc::geo_nc(Parameters *pars, Grids *grids)
     z_h[k] = 2.*M_PI *pars->Zp *(k-grids->Nz/2)/grids->Nz;
   }
 
-  interp_to_new_grid(nc_bmag_h, bmag_h, nc_z_h, z_h, grids->Nz+1, grids->Nz);
-  interp_to_new_grid(nc_bmagInv_h, bmagInv_h, nc_z_h, z_h, grids->Nz+1, grids->Nz);
-  interp_to_new_grid(nc_gds2_h, gds2_h, nc_z_h, z_h, grids->Nz+1, grids->Nz);
-  interp_to_new_grid(nc_gds21_h, gds21_h, nc_z_h, z_h, grids->Nz+1, grids->Nz);
-  interp_to_new_grid(nc_gds22_h, gds22_h, nc_z_h, z_h, grids->Nz+1, grids->Nz);
-  interp_to_new_grid(nc_gbdrift_h, gbdrift_h, nc_z_h, z_h, grids->Nz+1, grids->Nz);
-  interp_to_new_grid(nc_gbdrift0_h, gbdrift0_h, nc_z_h, z_h, grids->Nz+1, grids->Nz);
-  interp_to_new_grid(nc_cvdrift_h, cvdrift_h, nc_z_h, z_h, grids->Nz+1, grids->Nz);
-  interp_to_new_grid(nc_cvdrift0_h, cvdrift0_h, nc_z_h, z_h, grids->Nz+1, grids->Nz);
-  interp_to_new_grid(nc_grho_h, grho_h, nc_z_h, z_h, grids->Nz+1, grids->Nz);
-  interp_to_new_grid(nc_jacobian_h, jacobian_h, nc_z_h, z_h, grids->Nz+1, grids->Nz);
+  interp_to_new_grid(nc_bmag_h, bmag_h, nc_z_h, z_h, file_samples, grids->Nz);
+  interp_to_new_grid(nc_bmagInv_h, bmagInv_h, nc_z_h, z_h, file_samples, grids->Nz);
+  interp_to_new_grid(nc_gds2_h, gds2_h, nc_z_h, z_h, file_samples, grids->Nz);
+  interp_to_new_grid(nc_gds21_h, gds21_h, nc_z_h, z_h, file_samples, grids->Nz);
+  interp_to_new_grid(nc_gds22_h, gds22_h, nc_z_h, z_h, file_samples, grids->Nz);
+  interp_to_new_grid(nc_gbdrift_h, gbdrift_h, nc_z_h, z_h, file_samples, grids->Nz);
+  interp_to_new_grid(nc_gbdrift0_h, gbdrift0_h, nc_z_h, z_h, file_samples, grids->Nz);
+  interp_to_new_grid(nc_cvdrift_h, cvdrift_h, nc_z_h, z_h, file_samples, grids->Nz);
+  interp_to_new_grid(nc_cvdrift0_h, cvdrift0_h, nc_z_h, z_h, file_samples, grids->Nz);
+  interp_to_new_grid(nc_grho_h, grho_h, nc_z_h, z_h, file_samples, grids->Nz);
+  gds21_right_end = nc_gds21_h[N-1];
+  gds22_right_end = nc_gds22_h[N-1];
 
   double stmp;
 
@@ -568,7 +637,8 @@ geo_nc::geo_nc(Parameters *pars, Grids *grids)
   if (retval = nc_get_var  (ncgeo, id, &stmp))           ERR(retval);
   drhodpsi = pars->drhodpsi = (float) stmp;
 
-  for (size_t n = 0; n < N; n++) jacobian_h[n] = 1./abs(drhodpsi*gradpar*bmag_h[n]);
+  // jacobian_h and bmag_h hold the Nz points of GX's grid (the file has Nz+1)
+  for (int k = 0; k < grids->Nz; k++) jacobian_h[k] = 1./abs(drhodpsi*gradpar*bmag_h[k]);
 
   if (retval = nc_inq_varid(ncgeo, "kxfac", &id))        ERR(retval);
   if (retval = nc_get_var  (ncgeo, id, &stmp))           ERR(retval);
@@ -594,7 +664,7 @@ geo_nc::geo_nc(Parameters *pars, Grids *grids)
   }
   if (!nc_inq_varid(ncgeo, "aminor", &id)) {
     if (retval = nc_get_var  (ncgeo, id, &stmp))           ERR(retval);
-    pars->a_ref = (float) stmp;
+    aminor = pars->a_ref = (float) stmp;
   }
   if (!nc_inq_varid(ncgeo, "grhoavg", &id)) {
     if (retval = nc_get_var  (ncgeo, id, &stmp))           ERR(retval);
@@ -605,33 +675,54 @@ geo_nc::geo_nc(Parameters *pars, Grids *grids)
     pars->surfarea = (float) stmp;
   }
 
-  // these are gx-specific parameters, which will not be included for .nc files generated from gs2
-  if (retval = nc_inq_varid(ncgeo, "scale", &id)) {
-    stmp = 1.0;
-  } else {
+  // these are gx-specific parameters, which will not be included for .nc files generated from gs2; a missing one
+  // keeps the Geometry default
+  if (!nc_inq_varid(ncgeo, "scale", &id)) {
     if (retval = nc_get_var  (ncgeo, id, &stmp))           ERR(retval);
+    theta_scale = (float) stmp;
   }
-  theta_scale = (float) stmp;
-
-  if (retval = nc_inq_varid(ncgeo, "nfp", &id)) {
-    stmp = 1;
-  } else {
-    if (retval = nc_get_var  (ncgeo, id, &nfp))           ERR(retval);
+  if (!nc_inq_varid(ncgeo, "nfp", &id)) {
+    if (retval = nc_get_var_int (ncgeo, id, &nfp))         ERR(retval);
   }
-
-  if (retval = nc_inq_varid(ncgeo, "alpha", &id)) {
-    stmp = 0.0;
-  } else {
+  if (!nc_inq_varid(ncgeo, "alpha", &id)) {
     if (retval = nc_get_var  (ncgeo, id, &stmp))           ERR(retval);
+    alpha = (float) stmp;
   }
-  alpha = (float) stmp;
-
-  if (retval = nc_inq_varid(ncgeo, "zeta_center", &id)) {
-    stmp = 0.0;
-  } else {
+  if (!nc_inq_varid(ncgeo, "zeta_center", &id)) {
     if (retval = nc_get_var  (ncgeo, id, &stmp))           ERR(retval);
+    zeta_center = (float) stmp;
   }
-  zeta_center = (float) stmp;
+
+  // I(psi) = R B_zeta/(a B_ref) and the surface label r/a, written by geometry modules that know them (Miller,
+  // vmec_c, pyvmec, DESC); only a missing variable means "not supplied"
+  retval = nc_inq_varid(ncgeo, "R_geo", &id);
+  if (retval == NC_NOERR) {
+    if (retval = nc_get_var  (ncgeo, id, &stmp))           ERR(retval);
+    RBzeta = (float) stmp;
+    has_RBzeta = true;
+  } else if (retval != NC_ENOTVAR) ERR(retval);
+  retval = nc_inq_varid(ncgeo, "rhoc", &id);
+  if (retval == NC_NOERR) {
+    if (retval = nc_get_var  (ncgeo, id, &stmp))           ERR(retval);
+    pars->rhoc = (float) stmp;
+    pars->rhoc_set = true;
+  } else if (retval != NC_ENOTVAR) ERR(retval);
+
+  // optional mirror-force coefficient bgrad = gradpar dln(B)/dz, written by geometry modules that know B analytically
+  // (vmec_c, pyvmec); it must be defined on the z dimension, like the arrays above
+  double* nc_bgrad_h = nullptr;
+  retval = nc_inq_varid(ncgeo, "bgrad", &id);
+  if (retval == NC_NOERR) {
+    int ndims, dimid;
+    if (retval = nc_inq_varndims(ncgeo, id, &ndims))     ERR(retval);
+    if (ndims == 1 && (retval = nc_inq_vardimid(ncgeo, id, &dimid))) ERR(retval);
+    if (ndims != 1 || dimid != id_z) {
+      if(grids->iproc==0) printf("Error: variable bgrad in geometry file %s is not defined on the z dimension %s only.\n", strb, stra);
+      exit(1);
+    }
+    nc_bgrad_h = (double*) malloc (dsize);
+    if (retval = nc_get_var_double(ncgeo, id, nc_bgrad_h)) ERR(retval);
+  } else if (retval != NC_ENOTVAR) ERR(retval);
 
   // close the netcdf file with nc_close
   if (retval = nc_close(ncgeo)) ERR(retval);
@@ -671,33 +762,39 @@ geo_nc::geo_nc(Parameters *pars, Grids *grids)
   initializeOperatorArrays(pars, grids);
 
   // calculate bgrad
-  calculate_bgrad(grids);
+  init_bgrad(nc_bgrad_h, nc_bmag_h, nc_z_h, file_samples, pars->bgrad_opt, bgrad_fallback, grids);
+  free(nc_bgrad_h);
   if(grids->iproc==0) DEBUGPRINT("bgrad calculated\n");
-
-  RBzeta = 0.0; // TODO: FIX
+} catch (const GridSizeError& error) {
+  fprintf(stderr, "ERROR (rank %d): geometry %s: %s\n", pars->iproc, pars->geofilename.c_str(), error.what());
+  fflush(stderr);
+  MPI_Abort(pars->mpcom, 1);
+  std::abort();
 }
 
 // MFM - 07/09/17
-Eik_geo::Eik_geo(Parameters *pars, Grids *grids)
+Eik_geo::Eik_geo(Parameters *pars, Grids *grids, BgradFallback bgrad_fallback) try : Geometry(pars)
 {
 
   if(grids->iproc==0) printf("READING FILE GEO: %s\n", pars->geofilename.c_str());
   operator_arrays_allocated_=false;
 
-  size_t eiksize = sizeof(double)*(grids->Nz+1); 
-  double* eik_z_h = (double*) malloc (eiksize);
-  double* eik_bmag_h = (double*) malloc (eiksize);
-  double* eik_bmagInv_h = (double*) malloc (eiksize);
-  double* eik_gradpar_h = (double*) malloc (eiksize);
-  double* eik_gds2_h = (double*) malloc (eiksize);
-  double* eik_gds21_h = (double*) malloc (eiksize);
-  double* eik_gds22_h = (double*) malloc (eiksize);
-  double* eik_gbdrift_h = (double*) malloc (eiksize);
-  double* eik_gbdrift0_h = (double*) malloc (eiksize);
-  double* eik_cvdrift_h = (double*) malloc (eiksize);
-  double* eik_cvdrift0_h = (double*) malloc (eiksize);
-  double* eik_grho_h = (double*) malloc (eiksize);
-  double* eik_jacobian_h = (double*) malloc (eiksize);
+  const int file_samples = grid_geometry_samples(grids->Nz);
+  const size_t eiksize = grid_size_bytes(sizeof(double), file_samples, "Eik geometry samples");
+  std::unique_ptr<double[]> eik_z_h(new double[file_samples]);
+  std::unique_ptr<double[]> eik_bmag_h(new double[file_samples]);
+  std::unique_ptr<double[]> eik_bmagInv_h(new double[file_samples]);
+  std::unique_ptr<double[]> eik_gradpar_h(new double[file_samples]);
+  std::unique_ptr<double[]> eik_gds2_h(new double[file_samples]);
+  std::unique_ptr<double[]> eik_gds21_h(new double[file_samples]);
+  std::unique_ptr<double[]> eik_gds22_h(new double[file_samples]);
+  std::unique_ptr<double[]> eik_gbdrift_h(new double[file_samples]);
+  std::unique_ptr<double[]> eik_gbdrift0_h(new double[file_samples]);
+  std::unique_ptr<double[]> eik_cvdrift_h(new double[file_samples]);
+  std::unique_ptr<double[]> eik_cvdrift0_h(new double[file_samples]);
+  std::unique_ptr<double[]> eik_grho_h(new double[file_samples]);
+  std::unique_ptr<double[]> eik_jacobian_h(new double[file_samples]);
+  double* eik_bgrad_h = nullptr; // optional block, see below
 
   size_t size = sizeof(float)*(grids->Nz); 
   z_h = (float*) malloc (size);
@@ -726,15 +823,8 @@ Eik_geo::Eik_geo(Parameters *pars, Grids *grids)
   cudaMalloc ((void**) &grho, size);
   cudaMalloc ((void**) &jacobian, size);
   
-  FILE * geoFile = fopen(pars->geofilename.c_str(), "r");
-  
-  if (geoFile == NULL) {
-    if(grids->iproc==0) printf("Cannot open file %s \n", pars->geofilename.c_str());
-    exit(0);
-  } else if(grids->iproc==0) DEBUGPRINT("Using igeo = 1. Opened geo file %s \n", pars->geofilename.c_str());
-
   int ntgrid;
-  int oldNz, oldnperiod;
+  int oldNz;
   
   using namespace std;
   string datline;
@@ -742,29 +832,51 @@ Eik_geo::Eik_geo(Parameters *pars, Grids *grids)
   oldNz = grids->Nz;
   int newNz = oldNz;
 
-  if (myfile.is_open())
+  if (!myfile.is_open()) {
+    if(grids->iproc==0) printf("Cannot open file %s \n", pars->geofilename.c_str());
+    exit(1);
+  }
+  else
     {
-      getline (myfile, datline);  // text
+      string heading;
+      getline (myfile, heading);  // column names
       getline (myfile, datline);  
       stringstream ss(datline);      string element;       
       ss >> element; ntgrid         = stoi(element);    
-      ss >> element; nperiod = pars->nperiod  = stoi(element);
+      ss >> element; nperiod = stoi(element);
       ss >> element; newNz          = stoi(element);   
       ss >> element; drhodpsi = pars->drhodpsi = stof(element);
       ss >> element; rmaj = pars->rmaj     = stof(element);
       ss >> element; shat = pars->shat     = stof(element);
       ss >> element; kxfac = pars->kxfac    = stof(element);       
       ss >> element; qsf = pars->qsf      = stof(element);       
-      if (!ss.eof()) { // newer eik.out files may have additional data
-        ss >> element; pars->B_ref    = stof(element);
-        ss >> element; pars->a_ref    = stof(element);
-        ss >> element; pars->grhoavg  = stof(element);
-        ss >> element; pars->surfarea = stof(element);
+      // Optional columns after q are matched by the name the heading gives them (scale, R_geo, rhoc, B_ref, a_ref,
+      // grhoavg, surfarea; others are not used here). Unnamed extra columns are the legacy
+      // B_ref a_ref grhoavg surfarea sequence.
+      vector<string> names, extras;
+      { stringstream hs(heading); string name; while (hs >> name) names.push_back(name); }
+      while (ss >> element) extras.push_back(element);
+      // a heading that names optional columns (more than the 8 required) must name as many as the line has values;
+      // only a heading of the 8 required names marks the legacy unnamed sequence
+      if (names.size() > 8 && names.size() != 8 + extras.size()) {
+        if(grids->iproc==0) printf("ERROR: geometry file %s: the header names %zu columns but its value line has %zu values.\n",
+                                   pars->geofilename.c_str(), names.size(), 8 + extras.size());
+        exit(1);
+      }
+      const vector<string> legacy_names = {"B_ref", "a_ref", "grhoavg", "surfarea"};
+      for (size_t i = 0; i < extras.size(); i++) {
+        string name = names.size() == 8 + extras.size() ? names[8 + i] : (i < legacy_names.size() ? legacy_names[i] : "");
+        if      (name == "scale")    theta_scale = stof(extras[i]);
+        else if (name == "R_geo")    { RBzeta = stof(extras[i]); has_RBzeta = true; }
+        else if (name == "rhoc")     { pars->rhoc = stof(extras[i]); pars->rhoc_set = true; }
+        else if (name == "B_ref")    pars->B_ref    = stof(extras[i]);
+        else if (name == "a_ref")    aminor = pars->a_ref = stof(extras[i]);
+        else if (name == "grhoavg")  pars->grhoavg  = stof(extras[i]);
+        else if (name == "surfarea") pars->surfarea = stof(extras[i]);
       }
 
-      oldnperiod = pars->nperiod;
-
-      newNz = (2*pars->nperiod-1)*newNz;
+      newNz = grid_eik_parallel_points(newNz, nperiod);
+      pars->nperiod = nperiod;
       
       if(grids->iproc==0) DEBUGPRINT("\n\nIN READ_GEO_INPUT:\nntgrid = %d, nperiod = %d, Nz = %d, rmaj = %f, shat = %f\n\n\n",
 		 ntgrid, pars->nperiod, newNz, pars->rmaj, pars->shat);
@@ -776,11 +888,6 @@ Eik_geo::Eik_geo(Parameters *pars, Grids *grids)
         abort();
       }
       int Nz = newNz;
-      if(oldnperiod != pars->nperiod) {
-        if(grids->iproc==0) printf("You must set nperiod in the namelist equal to nperiod in the geofile. Exiting...\n");
-        fflush(stdout);
-        abort();
-      }
       
       getline (myfile, datline);  // text
       for (int idz=0; idz < newNz+1; idz++) {
@@ -835,26 +942,51 @@ Eik_geo::Eik_geo(Parameters *pars, Grids *grids)
 
       if(grids->iproc==0) DEBUGPRINT("gds21[0]: %.7e    gds21[end]: %.7e\n",gds21_h[0],gds21_h[Nz-1]);
       if(grids->iproc==0) DEBUGPRINT("gds22[0]: %.7e    gds22[end]: %.7e\n",gds22_h[0],gds22_h[Nz-1]);
-      
+
+      // optional block from generators that know B analytically: a line "bgrad tgrid", then one row
+      // "<bgrad> <tgrid>" per point, on the tgrid of the blocks above. A file that ends here is read as before.
+      if (getline(myfile, datline)) {
+        stringstream hs(datline);      string w1, w2, w3;
+        hs >> w1 >> w2;
+        if (w1 == "bgrad" && w2 == "tgrid" && !(hs >> w3)) {
+          eik_bgrad_h = (double*) malloc (eiksize);
+          const double ztol = 1.e-6*(abs(eik_z_h[0]) + abs(eik_z_h[newNz]));
+          for (int idz=0; idz < newNz+1; idz++) {
+            string vstr, tstr;
+            bool row_read = static_cast<bool>(getline(myfile, datline));
+            stringstream rs(datline);
+            row_read = row_read && (rs >> vstr >> tstr);
+            if (!row_read || abs(stod(tstr) - eik_z_h[idz]) > ztol) {
+              if(grids->iproc==0) printf("Error: the bgrad block of %s must have %d rows \"<bgrad> <tgrid>\" on the tgrid of the other blocks; row %d does not match.\n",
+                                         pars->geofilename.c_str(), newNz+1, idz);
+              fflush(stdout);
+              abort();
+            }
+            eik_bgrad_h[idz] = stod(vstr);
+          }
+        }
+      }
+
       myfile.close();      
     }
-  else if(grids->iproc==0)  cout << "Failed to open";    
 
   // interpolate to equally-spaced theta grid
   for(int k=0; k<newNz; k++) {
     z_h[k] = 2.*M_PI *pars->Zp *(k-newNz/2)/newNz;
   }
-  interp_to_new_grid(eik_bmag_h, bmag_h, eik_z_h, z_h, newNz+1, newNz);
-  interp_to_new_grid(eik_bmagInv_h, bmagInv_h, eik_z_h, z_h, newNz+1, newNz);
-  interp_to_new_grid(eik_gds2_h, gds2_h, eik_z_h, z_h, newNz+1, newNz);
-  interp_to_new_grid(eik_gds21_h, gds21_h, eik_z_h, z_h, newNz+1, newNz);
-  interp_to_new_grid(eik_gds22_h, gds22_h, eik_z_h, z_h, newNz+1, newNz);
-  interp_to_new_grid(eik_gbdrift_h, gbdrift_h, eik_z_h, z_h, newNz+1, newNz);
-  interp_to_new_grid(eik_gbdrift0_h, gbdrift0_h, eik_z_h, z_h, newNz+1, newNz);
-  interp_to_new_grid(eik_cvdrift_h, cvdrift_h, eik_z_h, z_h, newNz+1, newNz);
-  interp_to_new_grid(eik_cvdrift0_h, cvdrift0_h, eik_z_h, z_h, newNz+1, newNz);
-  interp_to_new_grid(eik_grho_h, grho_h, eik_z_h, z_h, newNz+1, newNz);
-  interp_to_new_grid(eik_jacobian_h, jacobian_h, eik_z_h, z_h, newNz+1, newNz);
+  interp_to_new_grid(eik_bmag_h.get(), bmag_h, eik_z_h.get(), z_h, newNz+1, newNz);
+  interp_to_new_grid(eik_bmagInv_h.get(), bmagInv_h, eik_z_h.get(), z_h, newNz+1, newNz);
+  interp_to_new_grid(eik_gds2_h.get(), gds2_h, eik_z_h.get(), z_h, newNz+1, newNz);
+  interp_to_new_grid(eik_gds21_h.get(), gds21_h, eik_z_h.get(), z_h, newNz+1, newNz);
+  interp_to_new_grid(eik_gds22_h.get(), gds22_h, eik_z_h.get(), z_h, newNz+1, newNz);
+  interp_to_new_grid(eik_gbdrift_h.get(), gbdrift_h, eik_z_h.get(), z_h, newNz+1, newNz);
+  interp_to_new_grid(eik_gbdrift0_h.get(), gbdrift0_h, eik_z_h.get(), z_h, newNz+1, newNz);
+  interp_to_new_grid(eik_cvdrift_h.get(), cvdrift_h, eik_z_h.get(), z_h, newNz+1, newNz);
+  interp_to_new_grid(eik_cvdrift0_h.get(), cvdrift0_h, eik_z_h.get(), z_h, newNz+1, newNz);
+  interp_to_new_grid(eik_grho_h.get(), grho_h, eik_z_h.get(), z_h, newNz+1, newNz);
+  interp_to_new_grid(eik_jacobian_h.get(), jacobian_h, eik_z_h.get(), z_h, newNz+1, newNz);
+  gds21_right_end = eik_gds21_h[newNz];
+  gds22_right_end = eik_gds22_h[newNz];
   
   //copy host variables to device variables
   CP_TO_GPU (z,        z_h,        size);
@@ -876,20 +1008,24 @@ Eik_geo::Eik_geo(Parameters *pars, Grids *grids)
   initializeOperatorArrays(pars, grids);
 
   // calculate bgrad
-  calculate_bgrad(grids);
+  init_bgrad(eik_bgrad_h, eik_bmag_h.get(), eik_z_h.get(), newNz+1, pars->bgrad_opt, bgrad_fallback, grids);
+  free(eik_bgrad_h);
   if(grids->iproc==0) CUDA_DEBUG("calc bgrad: %s \n");
-
-  RBzeta = 0.0; // TODO: FIX
+} catch (const GridSizeError& error) {
+  fprintf(stderr, "ERROR (rank %d): geometry %s: %s\n", pars->iproc, pars->geofilename.c_str(), error.what());
+  fflush(stderr);
+  MPI_Abort(pars->mpcom, 1);
+  std::abort();
 }
 
 void Geometry::initializeOperatorArrays(Parameters* pars, Grids* grids) {
   // set this flag so we know to deallocate
   operator_arrays_allocated_ = true;
 
-  cudaMalloc ((void**) &kperp2, sizeof(float)*grids->NxNycNz);
-  cudaMalloc ((void**) &omegad, sizeof(float)*grids->NxNycNz);
-  cudaMalloc ((void**) &cv_d,   sizeof(float)*grids->NxNycNz);
-  cudaMalloc ((void**) &gb_d,   sizeof(float)*grids->NxNycNz);
+  cudaMalloc ((void**) &kperp2, sizeof(float)*grids->NakyNakxNz);
+  cudaMalloc ((void**) &omegad, sizeof(float)*grids->NakyNakxNz);
+  cudaMalloc ((void**) &cv_d,   sizeof(float)*grids->NakyNakxNz);
+  cudaMalloc ((void**) &gb_d,   sizeof(float)*grids->NakyNakxNz);
   if (pars->nonTwist) {
     cudaMalloc ((void**) &ftwist, sizeof(float)*grids->Nz);
     cudaMalloc ((void**) &m0, sizeof(int)*grids->NycNz); 
@@ -897,10 +1033,10 @@ void Geometry::initializeOperatorArrays(Parameters* pars, Grids* grids) {
   }
   checkCuda  (cudaGetLastError());
 
-  cudaMemset (kperp2, 0., sizeof(float)*grids->NxNycNz);
-  cudaMemset (omegad, 0., sizeof(float)*grids->NxNycNz);
-  cudaMemset (cv_d,   0., sizeof(float)*grids->NxNycNz);
-  cudaMemset (gb_d,   0., sizeof(float)*grids->NxNycNz);
+  cudaMemset (kperp2, 0., sizeof(float)*grids->NakyNakxNz);
+  cudaMemset (omegad, 0., sizeof(float)*grids->NakyNakxNz);
+  cudaMemset (cv_d,   0., sizeof(float)*grids->NakyNakxNz);
+  cudaMemset (gb_d,   0., sizeof(float)*grids->NakyNakxNz);
   if (pars->nonTwist) {
     cudaMemset (ftwist, 0., sizeof(float)*grids->Nz);
     cudaMemset (m0, 0., sizeof(int)*grids->NycNz);
@@ -908,24 +1044,27 @@ void Geometry::initializeOperatorArrays(Parameters* pars, Grids* grids) {
   }
   
   dim3 dimBlock (32, 4, 4);
-  dim3 dimGrid  (1+(grids->Nyc-1)/dimBlock.x, 1+(grids->Nx-1)/dimBlock.y, 1+(grids->Nz-1)/dimBlock.z);
+  dim3 dimGrid  (1+(grids->Naky-1)/dimBlock.x, 1+(grids->Nakx-1)/dimBlock.y, 1+(grids->Nz-1)/dimBlock.z);
+  check_launch_grid(dimGrid, "Geometry dimGrid (geometry.cu)", pars->iproc, pars->mpcom);
 
   // set jtwist and x0, now that we know the final value of shat from geometry
-  pars->set_jtwist_x0(&shat, gds21_h, gds22_h);
+  pars->set_jtwist_x0(&shat, gds21_h[0], gds22_h[0], gds21_right_end, gds22_right_end);
   // initialize k and coordinate arrays
   grids->init_ks_and_coords();
 
   // initialize operator arrays
   if (pars->nonTwist) {
+    stop_on_kernel_limits(ntft_twist_violations(grids->Nz), pars->iproc, pars->mpcom);
     dim3 dimBlock_ntft (32,16);
     dim3 dimGrid_ntft (1+(grids->Nyc-1)/dimBlock.x, 1+(grids->Nz-1)/dimBlock.y);
+    check_launch_grid(dimGrid_ntft, "Geometry dimGrid_ntft (geometry.cu): init_m0", pars->iproc, pars->mpcom);
 
     printf("Using non-twisting flux tube \n"); 
 
     // see (87), (44), and (45) in Ball 2020, respectively
     init_ftwist <<< (1 + (grids->Nz-1)/dimBlock.z), 32 >>> (ftwist, gds21, gds22, shat);
-    init_m0 <<< dimGrid_ntft, dimBlock_ntft >>> (m0, pars->x0, grids->ky, ftwist, shat, pars->kxfac);
-    CP_TO_GPU (grids->m0_h, m0, sizeof(int)*grids->NycNz);
+    init_m0 <<< dimGrid_ntft, dimBlock_ntft >>> (m0, pars->x0, grids->ky, ftwist, shat * gds21_right_end / gds22_right_end);
+    CP_TO_CPU (grids->m0_h, m0, sizeof(int)*grids->NycNz);
     init_deltaKx <<<dimGrid_ntft, dimBlock_ntft >>> (deltaKx, m0, pars->x0, grids->ky, ftwist);
 
 
@@ -933,10 +1072,13 @@ void Geometry::initializeOperatorArrays(Parameters* pars, Grids* grids) {
     init_omegad_ntft GGEO (omegad, cv_d, gb_d, grids->kx, grids->ky, cvdrift, gbdrift, cvdrift0, gbdrift0, shat, m0, pars->x0);
 
     if (!pars->linear) {
+      dim3 dimGrid_fft(1+(grids->Nyc-1)/dimBlock.x, 1+(grids->Nx-1)/dimBlock.y, 1+(grids->Nz-1)/dimBlock.z);
+      check_launch_grid(dimGrid_fft, "Geometry dimGrid_fft (geometry.cu): init_iKx, init_phasefac_ntft", pars->iproc,
+                        pars->mpcom);
       CP_TO_GPU (grids->x, grids->x_h, sizeof(float)*grids->Nx);
-      init_iKx GGEO (grids->iKx, grids->kx, deltaKx);
-      init_phasefac_ntft GGEO (grids->phasefac_ntft, grids->x, deltaKx, true);
-      init_phasefac_ntft GGEO (grids->phasefacminus_ntft, grids->x, deltaKx, false);
+      init_iKx <<< dimGrid_fft, dimBlock >>> (grids->iKx, grids->kx, deltaKx);
+      init_phasefac_ntft <<< dimGrid_fft, dimBlock >>> (grids->phasefac_ntft, grids->x, deltaKx, true);
+      init_phasefac_ntft <<< dimGrid_fft, dimBlock >>> (grids->phasefacminus_ntft, grids->x, deltaKx, false);
     }
   }
   else { 
@@ -962,6 +1104,7 @@ void Geometry::initializeOperatorArrays(Parameters* pars, Grids* grids) {
 
   // compute max values of gbdrift, cvdrift, gbdrift0, cvdrift0
   bmag_max = 0.;
+  bmag_min = abs(bmag_h[0]);
   gbdrift_max = 0.;
   gbdrift0_max = 0.;
   cvdrift_max = 0.;
@@ -972,6 +1115,7 @@ void Geometry::initializeOperatorArrays(Parameters* pars, Grids* grids) {
     cvdrift_max = fmax(cvdrift_max, abs(cvdrift_h[i]));
     cvdrift0_max = fmax(cvdrift0_max, abs(cvdrift0_h[i]));
     bmag_max = fmax(bmag_max, abs(bmag_h[i]));
+    bmag_min = fmin(bmag_min, abs(bmag_h[i]));
   }
 
   if (pars->nonTwist) {
@@ -1006,8 +1150,6 @@ void Geometry::initializeOperatorArrays(Parameters* pars, Grids* grids) {
 // MFM - 07/25/17
 void Geometry::calculate_bgrad(Grids* grids)
 {
-  operator_arrays_allocated_=false;
-
   size_t size = sizeof(float)*grids->Nz;
   bgrad_h = (float*) malloc (size);
 
@@ -1031,3 +1173,47 @@ void Geometry::calculate_bgrad(Grids* grids)
   cudaDeviceSynchronize();
 }
 
+// Under BgradOption::spectral (default), always compute bgrad with calculate_bgrad (stock GX periodic FFT of bmag).
+// Under BgradOption::analytic, use the file's own bgrad when provided; otherwise fall back to calculate_bgrad for
+// periodic tubes or the natural cubic spline derivative for 3D equilibrium tubes.
+void Geometry::init_bgrad(double* file_bgrad, double* bmag_in, double* z_in, int n_in, BgradOption option, BgradFallback fallback, Grids* grids)
+{
+  if (option == BgradOption::spectral) {
+    calculate_bgrad(grids);
+  } else if (file_bgrad) {
+    set_bgrad(file_bgrad, z_in, n_in, grids);
+  } else if (fallback == BgradFallback::Spectral) {
+    calculate_bgrad(grids);
+  } else {
+    bgrad_from_bmag_samples(bmag_in, z_in, n_in, grids);
+  }
+}
+
+// Upload the mirror-force coefficient bgrad = gradpar (dB/dz)/B given at the n_in points z_in of a geometry file,
+// interpolated onto GX's z grid like the other geometric coefficients.
+void Geometry::set_bgrad(double* bgrad_in, double* z_in, int n_in, Grids* grids)
+{
+  size_t size = sizeof(float)*grids->Nz;
+  bgrad_h = (float*) malloc (size);
+  interp_to_new_grid(bgrad_in, bgrad_h, z_in, z_h, n_in, grids->Nz);
+
+  cudaMalloc ((void**) &bgrad, size);
+  CP_TO_GPU (bgrad, bgrad_h, size);
+}
+
+// bgrad from samples of B when the geometry source does not provide it: derivative of the natural cubic spline
+// through the samples (the spline GX already uses to interpolate geometry). Unlike calculate_bgrad it does not assume
+// that B is periodic along the tube, which fails on stellarator tubes where dB/dz changes sign across the tube ends.
+void Geometry::bgrad_from_bmag_samples(double* bmag_in, double* z_in, int n_in, Grids* grids)
+{
+  double* bgrad_in = (double*) malloc (sizeof(double)*n_in);
+  gsl_interp_accel* acc = gsl_interp_accel_alloc ();
+  gsl_spline* spline = gsl_spline_alloc (gsl_interp_cspline, n_in);
+  gsl_spline_init (spline, z_in, bmag_in, n_in);
+  for (int k=0; k<n_in; k++) bgrad_in[k] = gradpar * gsl_spline_eval_deriv (spline, z_in[k], acc) / bmag_in[k];
+  gsl_spline_free (spline);
+  gsl_interp_accel_free (acc);
+
+  set_bgrad(bgrad_in, z_in, n_in, grids);
+  free(bgrad_in);
+}

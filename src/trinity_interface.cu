@@ -1,5 +1,32 @@
 #include "trinity_interface.h"
 #include "run_gx.h"
+#include <limits>
+
+// Marks every flux handed to Trinity as invalid. trin_fluxes_struct has no status field, so NaN is the failure
+// signal Trinity can see.
+static void set_fluxes_nan(trin_fluxes_struct* tfluxes)
+{
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  for (double& q : tfluxes->qflux) q = nan;
+  for (double& p : tfluxes->pflux) p = nan;
+  for (double& h : tfluxes->heat)  h = nan;
+}
+
+// Writes the surface geometry Trinity needs, grho = <|grad rho|> and dV/drho, which come from the geometry alone and
+// so stay valid when the fluxes do not. Returns the surface area A = Int(J |grad rho| dtheta dalpha).
+static double set_surface_geometry(Parameters* pars, Geometry* geo, trin_fluxes_struct* tfluxes)
+{
+  double surfarea = 0.;
+  double dvdrhon = 0.;
+  double dz = 2.*M_PI/pars->nz_in;
+  for (int i=0; i<pars->nz_in; i++) {
+    surfarea += 2.*M_PI*geo->grho_h[i]*geo->jacobian_h[i]*dz;
+    dvdrhon += geo->jacobian_h[i]*dz;
+  }
+  tfluxes->grho = surfarea/dvdrhon;
+  tfluxes->dvdrho = dvdrhon;
+  return surfarea;
+}
 
 void gx_get_fluxes_(trin_parameters_struct* tpars, trin_fluxes_struct* tfluxes, char* run_name, int mpcom_f)
 {
@@ -32,11 +59,19 @@ void gx_get_fluxes_(trin_parameters_struct* tpars, trin_fluxes_struct* tfluxes, 
   cudaDeviceSynchronize();
   checkCuda(cudaGetLastError());
 
-  // run gx calculation using (updated) parameters
-  run_gx(pars, grids, geo);
-
-  // copy time-averaged fluxes to trinity
-  copy_fluxes_to_trinity(pars, geo, tfluxes);
+  // run gx calculation using (updated) parameters, then copy time-averaged fluxes to trinity
+  const int status = run_gx(pars, grids, geo);
+  if (status != 0) {
+    if (iproc == 0) {
+      printf("Error: GX run %s stopped (status %d: 1 = the solution became non-finite, 2 = a timestep was refused, the ExB "
+             "shear limit); passing NaN fluxes to Trinity.\n", run_name, status);
+      fflush(stdout);
+    }
+    set_surface_geometry(pars, geo, tfluxes);
+    set_fluxes_nan(tfluxes);
+  } else {
+    copy_fluxes_to_trinity(pars, geo, tfluxes);
+  }
 
   delete pars;
   delete grids;
@@ -56,6 +91,7 @@ void set_from_trinity(Parameters *pars, trin_parameters_struct *tpars)
    pars->nstep = tpars->nstep;
    pars->navg = tpars->navg;
    pars->rhoc = tpars->rhoc ;
+   pars->rhoc_set = true;
    // Deliberately NOT taken from Trinity: end_time, irho, eps, bishop, nperiod, ntheta.
    // GX uses its own input-file values for these.
 
@@ -76,6 +112,9 @@ void set_from_trinity(Parameters *pars, trin_parameters_struct *tpars)
 
   /*Flow shear*/
    pars->g_exb = tpars->g_exb ;
+   // ExBshear defaults to g_exb != 0, so unless the input set it, it follows Trinity's g_exb; else Trinity's flow
+   // shear would drive the parallel-velocity-gradient term without the ExB shearing
+   pars->derive_exb_flags();
 
   /* Species parameters... I think allowing 20 species should be enough!*/
   int oldnSpecies = pars->nspec;
@@ -186,9 +225,14 @@ void set_from_trinity(Parameters *pars, trin_parameters_struct *tpars)
     // call python geometry module using toml we just created to write the eik.out geo file
     // GX_PATH is defined at compile time via a -D flag
     sprintf(command, "python %s/geometry_modules/miller/gx_geo.py %s %s.eik.out", GX_PATH, fname, fname);
-    printf("%s\n", command);
     pars->geofilename = std::string(fname) + ".eik.out";
-    system(command);
+    // every rank writes the same toml file above; rank 0 runs the script once they all have
+    MPI_Barrier(pars->mpcom);
+    if (pars->iproc == 0) {
+      printf("%s\n", command);
+      run_geometry_script(command, pars->geofilename);
+    }
+    MPI_Barrier(pars->mpcom);
   }
 }
 
@@ -222,20 +266,24 @@ void copy_fluxes_to_trinity(Parameters *pars_, Geometry *geo_, trin_fluxes_struc
   if (retval = nc_inq_varid(ncres, "time", &id_time)) ERR(retval);
   if (retval = nc_get_var(ncres, id_time, time)) ERR(retval);
 
-  // compute the surface area from A=Int(J |grad rho| dtheta dalpha)
-  // and dV/drhon = Int(J dtheta)
-  double surfarea = 0.;
-  double dvdrhon = 0.;
-  double dz = 2.*M_PI/pars_->nz_in;
-  for (int i=0; i<pars_->nz_in; i++) {
-    surfarea += 2.*M_PI*geo_->grho_h[i]*geo_->jacobian_h[i]*dz;
-    dvdrhon += geo_->jacobian_h[i]*dz;
-  }
-  // compute surface-averaged grho and dvdrho
-  double grhoavg = surfarea/dvdrhon;
-  tfluxes->grho = grhoavg;
-  tfluxes->dvdrho = dvdrhon;
+  // surface-averaged grho and dvdrho
+  const double surfarea = set_surface_geometry(pars_, geo_, tfluxes);
 
+  // the average below needs navg/nwrite rows and the row before them
+  const size_t navg_rows = pars_->navg/pars_->nwrite;
+  if (navg_rows == 0 || tlen <= navg_rows) {
+    if (pars_->iproc == 0) {
+      printf("Error: %s has %zu time rows; averaging over navg/nwrite = %zu rows needs at least %zu. Passing NaN fluxes to Trinity.\n",
+             strb, tlen, navg_rows, navg_rows + 1);
+      fflush(stdout);
+    }
+    set_fluxes_nan(tfluxes);
+    free(time);
+    free(qflux);
+    free(pflux);
+    nc_close(ncres);
+    return;
+  }
   
   int is = 1; // counter for trinity ion species
   for(size_t s = 0; s < static_cast<size_t>(pars_->nspec_in); s++) {
@@ -249,7 +297,7 @@ void copy_fluxes_to_trinity(Parameters *pars_, Geometry *geo_, trin_fluxes_struc
     float pflux_sum = 0.; 
     float t_sum = 0.;
     float dt = 0.;
-    for(size_t i = tlen - pars_->navg/pars_->nwrite; i < tlen; i++) {
+    for(size_t i = tlen - navg_rows; i < tlen; i++) {
       dt = time[i] - time[i-1];
       qflux_sum += qflux[i]*dt;
       pflux_sum += pflux[i]*dt;

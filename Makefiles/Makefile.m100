@@ -8,6 +8,7 @@
 #export GK_SYSTEM=m100
 #module load anaconda/2020.11
 #module load hpc-sdk/2022--binary
+# GX needs NCCL >= 2.18 (ncclCommSplit): the NCCL of NVHPC 22.x (hpc-sdk/2022) is older; link a newer one
 #module load spectrum_mpi/10.3.1--binary
 #module load gnu/8.4.0
 #module load zlib/1.2.11--gnu--8.4.0
@@ -27,7 +28,7 @@ MPI_INC = -I ${OMPI_DIR}/include
 MPI_LIB = -L ${OMPI_DIR}/lib -lmpi_ibm 
 
 # paths to cuda added as part of module load
-CUDA_LIB = -L${NVHPC_ROOT}/math_libs/lib64 -lcufft_static -lculibos -lnvToolsExt -lcublas -lcusolver -lcutensor -lcudart -L${NVHPC_ROOT}/comm_libs/nccl/lib -lnccl
+CUDA_LIB = -L${NVHPC_ROOT}/math_libs/lib64 -lcufft_static -lculibos -lnvToolsExt -lcublas -lcusolver -lcudart -L${NVHPC_ROOT}/comm_libs/nccl/lib -lnccl
 
 GSL_INC = -I ${GSL_INCLUDE}
 GSL_LIB = -L ${GSL_ROOT_DIR}/lib -lgsl -lgslcblas

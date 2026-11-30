@@ -21,7 +21,7 @@ GSL_INC = -I ${GSL_ROOT}/include
 GSL_LIB = -L ${GSL_ROOT}/lib -lgsl -lgslcblas
 
 CUDA_INC = -I${HIP_PATH}/include
-CUDA_LIB = -L${HIP_PATH}/lib -lamdhip64 -lhiptensor -lhipfft -lhipblas -lhipsolver -lrccl
+CUDA_LIB = -L${HIP_PATH}/lib -lamdhip64 -lhipfft -lhipblas -lhipsolver -lrccl
 
 OMPI_CC = hipcc
 

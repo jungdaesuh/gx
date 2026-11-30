@@ -17,6 +17,9 @@ int main(int argc, char* argv[])
   int iproc, nprocs;
   MPI_Comm_rank(mpcom, &iproc);
   MPI_Comm_size(mpcom, &nprocs);
+  // netCDF output is serial on one rank (ncdf.h); gx_init_file_io must precede the first netCDF call
+  const bool parallel_io = nprocs > 1;
+  if (!parallel_io) gx_init_file_io();
   
   int nGPUs = 0;
   checkCuda(cudaGetDeviceCount(&nGPUs));
@@ -54,6 +57,7 @@ int main(int argc, char* argv[])
   // 
   Parameters * pars = nullptr;
   pars = new Parameters(iproc, nprocs, mpcom);
+  pars->parallel_io = parallel_io;
   pars->get_nml_vars(run_name);
 
   //
@@ -88,7 +92,7 @@ int main(int argc, char* argv[])
   //
   // Run the calculation
   // 
-  run_gx(pars, grids, geo); 
+  int status = run_gx(pars, grids, geo);
 
   //
   // This way of measuring runtime is only appropriate for large time intervals.
@@ -104,4 +108,5 @@ int main(int argc, char* argv[])
 
   MPI_Finalize();
   cudaDeviceReset();
+  return status;
 }

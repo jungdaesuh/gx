@@ -464,8 +464,9 @@ The **Expert** group is for expert users:
      - Default
    * - **Expert**
      - i_share
-     - An integer related to the shared memory block used for the inner loop of the linear solver.
-     - **8**
+     - An integer related to the shared memory block used for the inner loop of the linear solver. 0 chooses it
+       automatically.
+     - **0**
    * - **Expert**
      - nreal 
      - Enforce the reality condition every nreal timesteps. 

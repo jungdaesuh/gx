@@ -34,7 +34,7 @@ NVHPC_ROOT = /opt/nvidia/hpc_sdk/Linux_x86_64/2023
 NCCL_ROOT = ${NVHPC_ROOT}/comm_libs/nccl
 #CUDA_TARGET = ${NVHPC_ROOT}/cuda/12.3/
 CUDA_INC = -I ${NVHPC_ROOT}/math_libs/include -I ${NCCL_ROOT}/include
-CUDA_LIB = -L ${NVHPC_ROOT}/math_libs/lib64 -lcufft_static -lcublas -lcusolver -lgomp -lcutensor -L ${NCCL_ROOT}/lib -lnccl -L ${NVHPC_ROOT}/cuda/lib64 -lcudart -lculibos -lnvToolsExt -lnvJitLink
+CUDA_LIB = -L ${NVHPC_ROOT}/math_libs/lib64 -lcufft_static -lcublas -lcusolver -lgomp -L ${NCCL_ROOT}/lib -lnccl -L ${NVHPC_ROOT}/cuda/lib64 -lcudart -lculibos -lnvToolsExt -lnvJitLink
 
 # paths to gsl
 # make sure GSL_ROOT environment variable is set, or define it here

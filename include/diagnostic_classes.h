@@ -5,6 +5,7 @@
 #include "linear.h"
 #include "nonlinear.h"
 #include "moments.h"
+#include "g_old_moments.h"
 #include "fields.h"
 #include "ncdf.h"
 #include "reductions.h"
@@ -29,7 +30,7 @@ class SpectraDiagnostic {
   SpectraDiagnostic(Parameters* pars, Grids* grids, Geometry* geo, NetCDF* ncdf);
   ~SpectraDiagnostic() {};
   virtual void calculate_and_write(MomentsG** G, Fields* f, float* tmpG, float* tmpf) = 0;
-  virtual void set_dt_data(MomentsG** G_old, Fields* f_old, float dt) {};
+  virtual void set_dt_data(const GOldMoments* G_old, Fields* f_old, float dt) {};
  protected:
   void add_spectra(SpectraCalc *spectra);
   void write_spectra(float* data);
@@ -159,14 +160,14 @@ class ParticleFluxBparDiagnostic : public SpectraDiagnostic {
 class TurbulentHeatingDiagnostic : public SpectraDiagnostic {
  public:
   TurbulentHeatingDiagnostic(Parameters* pars, Grids* grids, Geometry* geo, Linear* linear, NetCDF* nc, AllSpectraCalcs* allSpectra);
-  void calculate_and_write(MomentsG** G, Fields* f, float* tmpG, float* tmpf);
-  void set_dt_data(MomentsG** G_old, Fields* f_old, float dt);
+  void calculate_and_write(MomentsG** G, Fields* f, float* tmpG, float* tmpf) override;
+  void set_dt_data(const GOldMoments* G_old, Fields* f_old, float dt) override;
 
  private:
   Linear *linear_;
-  MomentsG** G_old_;
-  Fields* f_old_;
-  float dt_;
+  const GOldMoments* G_old_ = nullptr;
+  Fields* f_old_ = nullptr;
+  float dt_ = 0.0f;
 };
 
 class GrowthRateDiagnostic {
@@ -177,7 +178,8 @@ class GrowthRateDiagnostic {
  private:
   void dealias_and_reorder(cuComplex* fold, float* fnew);
 
-  int ndim, N, Nwrite;
+  int ndim;
+  size_t N, Nwrite;
   int dims[6];
   size_t count[6] = {0};
   size_t start[6] = {0};
@@ -202,7 +204,8 @@ class FieldsDiagnostic {
  private:
   void dealias_and_reorder(cuComplex* fold, float* fnew);
 
-  int ndim, N, Nwrite;
+  int ndim;
+  size_t N, Nwrite;
   int dims[6];
   size_t count[6] = {0};
   size_t start[6] = {0};
@@ -227,7 +230,8 @@ class FieldsXYDiagnostic {
  private:
   void dealias_and_reorder(float* fold, float* fnew);
 
-  int ndim, N, Nwrite;
+  int ndim;
+  size_t N;
   int dims[4];
   size_t count[4] = {0};
   size_t start[4] = {0};
@@ -265,7 +269,8 @@ class MomentsDiagnostic {
   void dealias_and_reorder(cuComplex* fold, float* fnew);
   void dealias_and_reorder_XY(float* fold, float* fnew);
 
-  int ndim, N, Nwrite;
+  int ndim;
+  size_t N, Nwrite;
   int dims[6];
   size_t count[6] = {0};
   size_t start[6] = {0};
@@ -273,7 +278,8 @@ class MomentsDiagnostic {
   size_t dummy_start[6] = {0};
   int varid;
 
-  int ndimXY, NXY;
+  int ndimXY;
+  size_t NXY;
   int dimsXY[5];
   size_t countXY[5] = {0};
   size_t startXY[5] = {0};

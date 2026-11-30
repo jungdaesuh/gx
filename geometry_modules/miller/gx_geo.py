@@ -74,6 +74,11 @@ except:
    pass
 Rmaj =  f['Geometry']['Rmaj']
 R_geo = f['Geometry']['R_geo']
+# I = R_geo enters GX's flow-shear drive with its sign, and this module's frame has I > 0 (B_t along +phi); a
+# non-positive R_geo would silently reverse that drive, so it is an input error here.
+if R_geo <= 0:
+   print("ERROR: [Geometry] R_geo = %g; the Miller module needs R_geo > 0 (B_t(R_geo) = B_ref)." % R_geo)
+   sys.exit(1)
 shift = f['Geometry']['shift']
 akappa = f['Geometry']['akappa']
 tri = f['Geometry']['tri']
@@ -579,13 +584,16 @@ A1 = A1[0]
 print("Writing eikfile", eikfile)
 g = open(eikfile, 'w')
 
-headings = ['ntgrid nperiod ntheta drhodpsi rmaj shat kxfac q\n', 'gbdrift gradpar grho tgrid\n', 'cvdrift gds2 bmag tgrid\n',\
+headings = ['ntgrid nperiod ntheta drhodpsi rmaj shat kxfac q R_geo rhoc\n', 'gbdrift gradpar grho tgrid\n', 'cvdrift gds2 bmag tgrid\n',\
             'gds21 gds22 tgrid\n', 'cvdrift0 gbdrift0 tgrid\n']
 
 g.writelines(headings[0])
 
-g.writelines('  %d    %d    %d   %0.3f   %0.1f    %.7e   %.1f   %.4f\n'%((ntheta-1)/2, 1, (ntheta-1), np.abs(1/dpsidrho),\
-             (np.max(Rplot_ball)+np.min(Rplot_ball))/2., shat, abs(qfac/rhoc*dpsidrho), qfac))
+# Full precision: GX reads these header values from this text file (kxfac 1.00503 printed as 1.0 made the
+# nonlinear term 0.5% too weak; rmaj 2.77778 became 2.8). R_geo = I(psi) = R B_zeta/(a B_ref) and rhoc = r/a feed
+# GX's parallel-velocity-gradient (flow shear) drive; GX matches them by their column names.
+g.writelines('  %d    %d    %d   %.17g   %.17g    %.17g   %.17g   %.17g   %.17g   %.17g\n'%((ntheta-1)/2, 1, (ntheta-1), np.abs(1/dpsidrho),\
+             (np.max(Rplot_ball)+np.min(Rplot_ball))/2., shat, abs(qfac/rhoc*dpsidrho), qfac, R_geo, rhoc))
 
 for i in np.arange(1, len(headings)):
     g.writelines(headings[i])
@@ -635,6 +643,7 @@ try:
 	q           = ds.createVariable('q', 'f8', )
 	shat        = ds.createVariable('shat', 'f8', )  
 	R_geo_nc    = ds.createVariable('R_geo', 'f8', )  
+	rhoc_nc     = ds.createVariable('rhoc', 'f8', )
 
 	theta_nc[:]    = theta_ball[:-1]
 	bmag_nc[:]     = B_ball[:-1]
@@ -661,11 +670,12 @@ try:
 	kxfac_nc[0]    = abs(qfac/rhoc*dpsidrho)
 	Rmaj_nc[0]     = Rmaj
 	R_geo_nc[0]    = R_geo
+	rhoc_nc[0]     = rhoc
 	q[0]           = qfac
 	shat[0]        = s_hat_input
 
 	ds.close()
-except ModuleNotFoundError:
+except ImportError:
 	print("No netCDF4 package in your Python environment...Not saving a netCDf input file")
 	pass
 
